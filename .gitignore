@@ -1,0 +1,10 @@
+# Local toolchain and Blood's compiler store
+.tools/
+.blood/
+
+# Build output
+/build/
+
+# Local settings and secrets
+.env
+.env.*
