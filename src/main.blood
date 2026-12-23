@@ -48,8 +48,14 @@ pub enum PeerCommand {
         @cli.Command(positional: true)
         name: str
         /// Another Hako folder on this machine
-        @cli.Command(value_name: "PATH", complete: "dirs")
-        local: str
+        @cli.Command(value_name: "PATH", complete: "dirs", conflicts: "ssh")
+        local: Option<str>
+        /// Another machine, as you would name it to ssh
+        @cli.Command(value_name: "[USER@]HOST")
+        ssh: Option<str>
+        /// With --ssh: the absolute folder there that holds "hako" and its data in "home"
+        @cli.Command(value_name: "DIR", conflicts: "local")
+        remote_dir: Option<str>
         /// What to permit: "send", "return" or both
         @cli.Command(value_name: "send,return", delimiter: ",")
         allow: Vec<str>
@@ -99,7 +105,7 @@ priv fn run(command: Hako) -> u8
             say("ID ${device.id}")
             0
         }
-        .Peer(.Add { name, local, allow }) => peer_add(home, name, local, allow)?,
+        .Peer(.Add { name, local, ssh, remote_dir, allow }) => peer_add(home, name, local, ssh, remote_dir, allow)?,
         .Peer(.Remove(name)) => {
             let _ = open_home(home)?
             remove_peer(home, name)?
@@ -126,7 +132,7 @@ priv fn send(home: str, file: str, to: str) -> u8
     let program = std.sys.Process.self_path()?
     let e = save_outgoing(home, device, file, peer.id, peer.name, .None)?
     say("Saved ${summary(e.item)}")
-    let t = contact(home, device, peer, local_box(program, peer.address), .Some(e.item.id.clone()), PATIENCE_NS)?
+    let t = contact(home, device, peer, peer_command(program, peer)?, .Some(e.item.id.clone()), PATIENCE_NS)?
     if t.waiting { say("Run \"hako sync\" to try again. Expires ${day_text(e.item.expires)}") }
     t.exit_code()
 }
@@ -207,7 +213,9 @@ priv fn report_damaged(a: Listing, b: Listing) -> u8 needs { std.sys.Stdio } {
     if a.damaged.is_empty() && b.damaged.is_empty() { 0 } else { 1 }
 }
 
-priv fn peer_add(home: str, name: str, local: str, allow: Vec<str>) -> u8
+priv fn peer_add(
+    home: str, name: str, local: Option<str>, ssh: Option<str>, remote_dir: Option<str>, allow: Vec<str>,
+) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
@@ -224,29 +232,44 @@ priv fn peer_add(home: str, name: str, local: str, allow: Vec<str>) -> u8
             return 2
         }
     }
-    let address = try {
-        std.sys.Fs.resolve(local)?
-    } catch {
-        std.sys.IoError { .. } => fail Problem { text: "there is no folder at ${printable(local)}" }
+    let candidate = Peer {
+        v: LAYOUT, name: name.clone(), id: "", transport: "ssh", address: "",
+        send: allow.contains("send"), back: allow.contains("return"),
     }
+    if local is .Some(path) {
+        candidate.transport = "local"
+        candidate.address = try {
+            std.sys.Fs.resolve(path)?
+        } catch {
+            std.sys.IoError { .. } => fail Problem { text: "there is no folder at ${printable(path)}" }
+        }
+    } else if ssh is .Some(host) {
+        if !is_ssh_address(host) {
+            complain("--ssh takes [USER@]HOST or an alias from your SSH configuration")
+            return 2
+        }
+        candidate.address = host.clone()
+        if remote_dir is .Some(dir) {
+            if !is_remote_dir(dir) {
+                complain("--remote-dir takes an absolute path of letters, digits, '.', '_' and '-'")
+                return 2
+            }
+            candidate.remote_dir = dir.clone()
+        }
+    } else {
+        complain("say where it is: --ssh HOST or --local PATH")
+        return 2
+    }
+    let cmd = peer_command(std.sys.Process.self_path()?, candidate)?
     let link = Link { buf: std.bytes.Bytes.new(), patience_ns: PATIENCE_NS }
     let tally = Tally {}
     let hello = try {
-        converse(local_box(std.sys.Process.self_path()?, address), device, "", .None, mut link, mut tally)?
+        converse(cmd, device, "", .None, mut link, mut tally)?
     } catch {
         Lost { reason } => fail Problem { text: "could not reach $name ($reason). Nothing was enrolled" }
-        _ => ?
     }
     if hello.id == device.id { fail Problem { text: "that is this device's own folder" } }
-    let peer = Peer {
-        v: LAYOUT,
-        name: name.clone(),
-        id: hello.id.clone(),
-        transport: "local",
-        address,
-        send: allow.contains("send"),
-        back: allow.contains("return"),
-    }
+    let peer = Peer { id: hello.id.clone(), ..candidate }
     say("${hello.name} answered with ID ${hello.id}")
     let resumed: u64 = 0
     for e in list_entries(home, .Out)?.entries {

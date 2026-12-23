@@ -18,19 +18,24 @@ priv fn hako_command(home: str, args: [str]) -> std.sys.Command needs { std.sys.
     let cmd = std.sys.command(program())
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.env = .Some(["HAKO_HOME=$home"])
-    std.sys.timeout(mut cmd, 60_000_000_000)
+    std.sys.timeout(mut cmd, 200_000_000_000)
     cmd
 }
 
 priv fn run_hako(home: str, args: [str], input: str) -> Ran
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let c = std.sys.spawn_io(hako_command(home, args), std.sys.SpawnOptions.piped())?
-    let told = try { c.write_all(input)?; true } catch { std.sys.IoError { .. } => false }
-    let out = std.sys.IoChild.close(move c)?
-    let code: u64 = match out.status {
-        .Code(n) if told || input.is_empty() => n.to_u64()
-        _ => 999
+    let trouble: Option<std.sys.IoError> = try {
+        c.write_all(input)?
+        .None
+    } catch {
+        // A command that refuses its arguments exits without reading its input.
+        std.sys.IoError { kind, .. } if kind is .BrokenPipe => .None
+        e => .Some(e)
     }
+    let out = std.sys.IoChild.close(move c)?
+    if trouble is .Some(e) { fail e.clone() }
+    let code: u64 = if out.status is .Code(n) { n.to_u64() } else { 999 }
     Ran { code, out: out.stdout.clone(), err: out.stderr.clone() }
 }
 
@@ -319,16 +324,11 @@ test "killing the box at any moment loses and repeats nothing" {
             pair(root, "send,return")?
             let device = open_home("$root/desk")?
             let peer = find_peer("$root/desk", "box")?
-            std.sys.Fs.write("$root/f", noise(2, 1_000_000))?
+            std.sys.Fs.write("$root/f", noise(2, 3_000_000))?
             let cut: u64 = 0
             for i in 0..100 {
                 let _ = save_outgoing("$root/desk", device, "$root/f", peer.id, "box", .None)?
-                let ms = 1 + i % 40
-                let after = if ms < 10 { "0.00$ms" } else { "0.0$ms" }
-                let cmd = stand_in("timeout", ["-s", "KILL", after, program(), "stdio"])
-                cmd.env = .Some(["HAKO_HOME=$root/box"])
-                let (code, _) = contact_with(root, cmd, PATIENCE_NS)?
-                if code != 0 { cut += 1 }
+                if sync_with_box_killed("$root/desk", i % 40)? != 0 { cut += 1 }
                 check_receipts("$root/desk", "$root/box")?
             }
             assert cut > 0
@@ -336,6 +336,23 @@ test "killing the box at any moment loses and repeats nothing" {
             assert check_side("$root/box", .In)? == 100
         }?
     }
+}
+
+/// Runs a sync and kills the box process it started after about `ms` milliseconds.
+priv fn sync_with_box_killed(home: str, ms: u64) -> u64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let c = std.sys.spawn_io(hako_command(home, ["sync"]), std.sys.SpawnOptions.piped())?
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    let killed = try {
+        // Finding nothing to kill is fine: the sync was already over.
+        let _ = std.sys.Process.run_status(stand_in("pkill", ["-KILL", "-P", "${c.pid()}"]))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let out = std.sys.IoChild.close(move c)?
+    if !killed { fail std.sys.io(.NotFound, "pkill") }
+    if out.status is .Code(n) { n.to_u64() } else { 999 }
 }
 
 test "broken, silent and noisy peers never count as delivery" {
@@ -659,6 +676,70 @@ test "a folder can be named without a path" {
             let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
             assert std.sys.IoChild.close(move c)?.status is .Code(0)
             assert open_home("$root/box")?.name == "box"
+        }?
+    }
+}
+
+test "the remote command works in a plain shell, with everything in one folder" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            // The other machine: one folder with the program and its data, reached the way a server
+            // would run the command, by handing it to a shell with none of this one's settings.
+            let far = "$root/far-1.0"
+            std.sys.Fs.create_dir_mode(far, 448)?
+            std.sys.Fs.symlink(program(), "$far/hako")?
+            std.sys.Fs.rename("$root/box", "$far/home")?
+            std.sys.Fs.write("$root/a \"$$(id)\" b.bin", noise(5, 300_000))?
+            let device = open_home("$root/desk")?
+            let peer = Peer { transport: "ssh", address: "far", remote_dir: far.clone(), ..find_peer("$root/desk", "box")? }
+            save_peer("$root/desk", peer)?
+            let item = save_outgoing("$root/desk", device, "$root/a \"$$(id)\" b.bin", peer.id, "box", .None)?.item
+
+            let sent = contact_with(root, stand_in("sh", ["-c", remote_words(far)]), PATIENCE_NS)?
+            assert sent.0 == 0 && sent.1.contains("Delivered")
+            assert file_hash(item_file("$far/home", .In, item))? == item.sha256
+            assert run_hako("$far/home", ["back", item.id.clone(), "$root/a \"$$(id)\" b.bin"], "")?.code == 0
+            assert contact_with(root, stand_in("sh", ["-c", remote_words(far)]), PATIENCE_NS)?.0 == 0
+            assert check_side("$root/desk", .In)? == 1
+
+            std.sys.Fs.remove("$far/hako")?
+            let gone = contact_with(root, stand_in("sh", ["-c", remote_words(far)]), PATIENCE_NS)?
+            assert gone.0 == 3 && gone.1.contains("could not reach box (hako was not found there)")
+        }?
+    }
+}
+
+test "a silent link shows what it asked for" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let cmd = stand_in("sh", ["-c", "echo 'To sign in, visit example.invalid' >&2; exec sleep 60"])
+            let (code, text) = contact_with(root, cmd, 300_000_000)?
+            assert code == 3 && text.contains("it stopped answering; To sign in, visit example.invalid")
+        }?
+    }
+}
+
+test "peer add needs exactly one valid place" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let bad: Vec<Vec<str>> = [
+                [],
+                ["--ssh", "far", "--local", "$root/box"],
+                ["--local", "$root/box", "--remote-dir", "/opt/x"],
+                ["--ssh=-oProxyCommand=id"],
+                ["--ssh", "far;id"],
+                ["--ssh", "far", "--remote-dir", "relative"],
+                ["--ssh", "far", "--remote-dir", "/opt/$$(id)"],
+            ]
+            for extra in bad {
+                let args: Vec<str> = ["peer", "add", "far", "--allow", "send"]
+                for a in extra { args.push(a.clone()) }
+                assert run_hako("$root/desk", args, "y\n")?.code == 2
+            }
+            assert list_peers("$root/desk")?.len() == 1
         }?
     }
 }

@@ -21,6 +21,8 @@ pub struct Peer {
     pub id: str
     pub transport: str
     pub address: str
+    /// Over SSH, the folder that holds `hako` and its `home`; empty for `hako` on the `PATH`.
+    pub remote_dir: str = ""
     pub send: bool
     pub back: bool
 }
