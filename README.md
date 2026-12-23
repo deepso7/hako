@@ -2,11 +2,11 @@
 
 Send a file to another of your machines, and get the result back tied to the file it answers. Hako says "delivered" only when the other side has confirmed that it saved the file.
 
-**Status: early.** Hako currently works between two folders on the same machine, which stand in for two machines. SSH between real machines comes next. It is written in [Blood](https://github.com/anomalyco/blood) 0.0.20, which is pre-alpha, so use it with files you can afford to lose.
+**Status: early.** Hako works between machines over SSH, and between two folders on one machine. It is written in [Blood](https://github.com/anomalyco/blood) 0.0.20, which is pre-alpha, so use it with files you can afford to lose.
 
 ## Build
 
-You need Blood 0.0.20 and Clang 16 or later, on x86-64 Linux. Other platforms are untested.
+You need Blood 0.0.20 and Clang 16 or later. Hako is developed on x86-64 Linux, and Blood also supports macOS 15 or later on Apple silicon. Build on each machine: a program built for one system does not run on the other.
 
 ```sh
 blood build hako.main -o build/hako
@@ -14,7 +14,7 @@ blood build hako.main -o build/hako
 
 The examples below assume `build/hako` is on your `PATH` as `hako`.
 
-## Try it
+## Try it on one machine
 
 Set up two folders, `box` and `desk`, and enrol the box from the desk:
 
@@ -44,12 +44,45 @@ box: received fix.patch, reply to crash.log
   /home/you/hako-demo/desk/in/b81c07de-…/file/fix.patch
 ```
 
+## Use it over SSH
+
+The machine you send from, the desk, needs only the system's `ssh`. The other machine, the box, needs a running SSH server and its own `hako`.
+
+1. **Check SSH first.** Run `ssh box true` in a terminal and accept the host key if you recognise it. Then `ssh -o BatchMode=yes box true` must work without a question, because Hako never answers one.
+2. **Put `hako` on the box** and run `hako init --name box` there.
+3. **Enrol it from the desk,** after `hako init --name desk`:
+
+```sh
+hako peer add box --ssh box --allow send,return
+```
+
+`--ssh` takes `[USER@]HOST` or an alias from `~/.ssh/config`. Put a port or key file in that configuration.
+
+The box runs `hako stdio`, so `hako` must be on the `PATH` of a non-interactive SSH session. If it isn't, or to try Hako without installing it, keep the program and its data in one folder and name that folder:
+
+```sh
+ssh box mkdir -p /home/you/hako-trial
+scp hako-built-for-the-box box:/home/you/hako-trial/hako
+ssh box env HAKO_HOME=/home/you/hako-trial/home /home/you/hako-trial/hako init --name box
+hako peer add box --ssh box --remote-dir /home/you/hako-trial --allow send,return
+```
+
+On the box, use the same `HAKO_HOME` for `inbox` and `back`. The folder must be an absolute path of letters, digits, `.`, `_`, `-` and `/`. To remove the trial, run `hako peer remove box` on the desk and delete the folder.
+
+## Trust
+
+- **SSH proves which machine answered.** Hako refuses host keys that you haven't accepted, or that have changed. It also checks that the Hako folder has the ID you enrolled, before sending any file or file name.
+- **The box gets no way back in.** Only the desk connects. Hako turns off agent, X11 and port forwarding for its connection, whatever your SSH configuration says, and doesn't reuse a shared one.
+- **The box can only answer.** The desk accepts a reply only to an item it sent to that same box.
+- **The desk's access is not limited by Hako.** An SSH login is usually a full shell, so `--allow` is no protection for the box.
+- **A device ID is a label, not a password.** Anyone who can write to a Hako folder can forge its contents. The hash catches damage, not tampering.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `hako init --name NAME` | Sets up the Hako folder: `$HAKO_HOME`, or `~/.local/share/hako` |
-| `hako peer add NAME --local PATH --allow send,return` | Shows the other folder's ID, asks you to confirm, then remembers it |
+| `hako peer add NAME --ssh HOST --allow send,return` | Shows the other side's ID, asks you to confirm, then remembers it. Use `--local PATH` for a folder on this machine |
 | `hako peer remove NAME` | Stops all contact |
 | `hako send FILE --to NAME` | Saves a copy, then tries to deliver it |
 | `hako sync` | Retries what is unsettled and collects replies |
@@ -73,7 +106,9 @@ box: received fix.patch, reply to crash.log
 - **Nothing happens in the background.** Items move only when you run `send` or `sync`.
 - **Undelivered items expire after 7 days.** Your copy is kept.
 - **Nothing is cleaned up yet.** Each side keeps its own copy of every item, so disk use only grows.
-- **A device ID is a label, not a password.** Anyone who can write to a Hako folder can forge its contents. The hash catches damage, not tampering.
+- **Slow links need patience.** Over SSH, Hako waits up to 5 minutes for the box to confirm a file after sending its last byte.
+- **Both machines must be awake together** at some point. An unreachable box means "waiting".
+- **On a Mac, received files may not be marked as downloaded,** so macOS might not warn you before you open one.
 
 ## Development
 
@@ -83,10 +118,12 @@ All source, including the tests, is Blood.
 blood check
 blood lint
 blood build hako.main -o build/hako
-blood test
+blood test --timeout 240
 ```
 
-Build before testing: some tests run `build/hako`, or the program named by `$HAKO_BIN`. They also use `cat`, `tail` and `timeout` as misbehaving peers, and need about 1 GB in `$TMPDIR`. A simulated disk covers write errors, a full disk and power cuts.
+The longer timeout matters on macOS, where flushing to disk is slower and Blood's 30-second default is too short for some tests.
+
+Build before testing: some tests run `build/hako`, or the program named by `$HAKO_BIN`. They also use `cat`, `pkill`, `sh`, `sleep` and `tail`, and need about 1 GB in `$TMPDIR`. A simulated disk covers write errors, a full disk and power cuts. The tests check the `ssh` command and run its remote half in a local shell, but they do not connect over SSH.
 
 | File in `src/` | Holds |
 |---|---|
@@ -94,5 +131,6 @@ Build before testing: some tests run `build/hako`, or the program named by `$HAK
 | `store.blood` | The folder layout, saving, and item state |
 | `wire.blood` | The messages between the two sides |
 | `box.blood` | The side that answers, run as `hako stdio` |
+| `link.blood` | How the other side is started: directly, or through `ssh` |
 | `desk.blood` | The side that connects, sends and collects |
 | `main.blood` | Commands and output |

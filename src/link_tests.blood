@@ -1,0 +1,53 @@
+namespace hako
+
+priv fn far_peer() -> Peer {
+    Peer { v: LAYOUT, name: "far", id: BOX, transport: "ssh", address: "me@far.example", send: true, back: true }
+}
+
+priv fn is_refused(peer: Peer) -> bool {
+    try {
+        let _ = peer_command("/x/hako", peer)?
+        false
+    } catch {
+        Problem { .. } => true
+    }
+}
+
+test "SSH addresses cannot be options or shell text" {
+    for good in ["far", "me@far.example", "my-box_2", "me@fd7a:115c::1"] { assert is_ssh_address(good) }
+    for bad in ["", "-oProxyCommand=id", "me@-x", "@far", "me@", "a@b@c", "far box", "far;id", "$$(id)", "far\n", "é"] {
+        assert !is_ssh_address(bad)
+        assert is_refused(Peer { address: bad.clone(), ..far_peer() })
+    }
+}
+
+test "remote folders are absolute and mean the same to every shell" {
+    for good in ["/opt/hako", "/home/me/.local/hako-0.1_x"] { assert is_remote_dir(good) }
+    for bad in ["", "/", "opt", "~/x", "/a b", "/a/../b", "/a/./b", "/a//b", "/a/", "/a;id", "/a$$b", "/a'b", "/a\nb", "/a*"] {
+        assert !is_remote_dir(bad)
+        if !bad.is_empty() { assert is_refused(Peer { remote_dir: bad.clone(), ..far_peer() }) }
+    }
+}
+
+test "ssh runs without questions, forwarding or borrowed connections" {
+    let cmd = peer_command("/x/hako", Peer { remote_dir: "/opt/hako", ..far_peer() })?
+    assert cmd.program == "ssh" && cmd.env.is_none()
+    let line = std.text.join(cmd.args, " ")
+    for option in [
+        "BatchMode=yes", "StrictHostKeyChecking=yes", "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes",
+        "Tunnel=no", "ControlMaster=no", "ControlPath=none", "PermitLocalCommand=no", "RemoteCommand=none",
+    ] {
+        assert line.contains("-o $option ")
+    }
+    assert line.starts_with("-T ")
+    assert line.ends_with(" -- me@far.example env HAKO_HOME=/opt/hako/home /opt/hako/hako stdio")
+    assert std.text.join(peer_command("/x/hako", far_peer())?.args, " ").ends_with(" -- me@far.example hako stdio")
+}
+
+test "peers saved before SSH existed still work" {
+    let old = "{\"v\":1,\"name\":\"box\",\"id\":\"$BOX\",\"transport\":\"local\",\"address\":\"/b\",\"send\":true,\"back\":true}"
+    let peer = std.json.decode<Peer>(old)?
+    let cmd = peer_command("/x/hako", peer)?
+    assert cmd.program == "/x/hako" && std.text.join(cmd.args, " ") == "stdio"
+    assert is_refused(Peer { transport: "pigeon", ..peer })
+}

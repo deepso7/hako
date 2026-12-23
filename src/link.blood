@@ -1,0 +1,94 @@
+namespace hako
+
+// How to start the other side of a conversation. Everything after this is the same for every peer.
+
+/// `[user@]host`, or an alias from the user's SSH configuration. The characters allowed mean
+/// nothing to a shell, and neither part can be read as an option.
+pub fn is_ssh_address(s: str) -> bool {
+    if s.len() > 255 { return false }
+    let start = true
+    let ats: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '@' {
+            if start || ats > 0 { return false }
+            ats += 1
+            start = true
+            continue
+        }
+        if !is_plain(c) && c != ':' && c != '-' { return false }
+        if start && c == '-' { return false }
+        start = false
+    }
+    !start
+}
+
+/// An absolute path that every shell reads as one literal word.
+pub fn is_remote_dir(s: str) -> bool {
+    if s.len() < 2 || s.len() > 255 || s.byte(0) != '/' { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !is_plain(c) && c != '/' && c != '-' { return false }
+    }
+    let parts = s[1..].clone()
+    for part in parts.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn is_plain(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
+/// The command that starts this peer's side. Checked again here because the record is a file.
+pub fn peer_command(program: str, peer: Peer) -> std.sys.Command fails { Problem } {
+    match peer.transport {
+        "local" => local_box(program, peer.address),
+        "ssh" => {
+            if !is_ssh_address(peer.address) || (!peer.remote_dir.is_empty() && !is_remote_dir(peer.remote_dir)) {
+                fail Problem { text: "the SSH settings for ${peer.name} are not valid. Enrol it again" }
+            }
+            ssh_box(peer.address, peer.remote_dir)
+        }
+        _ => fail Problem { text: "${peer.name} is reached in a way this version does not know" },
+    }
+}
+
+/// The box side of a conversation with a second Hako folder on this machine.
+pub fn local_box(program: str, address: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "stdio")
+    cmd.env = .Some(["HAKO_HOME=$address"])
+    cmd
+}
+
+/// The box side on another machine, through the system's own `ssh`.
+priv fn ssh_box(address: str, remote_dir: str) -> std.sys.Command {
+    let cmd = std.sys.command("ssh")
+    std.sys.arg(mut cmd, "-T")
+    for option in [
+        // Never ask a question, and never accept a host key the user has not accepted before.
+        "BatchMode=yes", "StrictHostKeyChecking=yes", "ConnectTimeout=10",
+        "ServerAliveInterval=10", "ServerAliveCountMax=3",
+        // The box gets this conversation and nothing else, whatever the user's configuration says.
+        "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "Tunnel=no",
+        // A connection of its own: a shared one may carry forwardings that were set up earlier.
+        "ControlMaster=no", "ControlPath=none",
+        "PermitLocalCommand=no", "RemoteCommand=none",
+    ] {
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, option)
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, address)
+    std.sys.arg(mut cmd, remote_words(remote_dir))
+    cmd
+}
+
+/// What the other machine's shell runs. Names and other text the user chose travel in messages,
+/// never here.
+pub fn remote_words(remote_dir: str) -> str {
+    if remote_dir.is_empty() { return "hako stdio" }
+    "env HAKO_HOME=$remote_dir/home $remote_dir/hako stdio"
+}
