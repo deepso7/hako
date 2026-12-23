@@ -1,0 +1,143 @@
+namespace hako
+
+pub const LAYOUT: u64 = 1
+pub const MAX_FILE: u64 = 104_857_600
+pub const MAX_RECORD: u64 = 6144
+pub const MAX_NAME: u64 = 200
+pub const MIN_PREFIX: u64 = 8
+pub const LIFETIME_NS: i64 = 604_800_000_000_000
+
+/// A refusal to show the user. Nothing was changed unless the text says otherwise.
+pub struct Problem {
+    pub text: str
+}
+
+/// One delivery. Its JSON text is fixed when the sender publishes it, and both sides keep the same
+/// bytes, so comparing that text is how a retry is told apart from a conflict.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Item {
+    pub v: u64
+    pub id: str
+    pub from: str
+    pub from_name: str
+    pub to: str
+    pub to_name: str
+    pub name: str
+    pub size: u64
+    pub sha256: str
+    pub created: str
+    pub expires: str
+    pub reply_to: Option<str>
+}
+
+pub fn is_id(s: str) -> bool {
+    let id = try { std.Uuid.parse(s)? } catch { std.Malformed { .. } => return false }
+    id.text() == s
+}
+
+/// Control characters, line separators and direction overrides can disguise a name on screen.
+priv fn is_unsafe_char(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0x2028 || c == 0x2029 || (c >= 0x202a && c <= 0x202e)
+        || (c >= 0x2066 && c <= 0x2069)
+}
+
+/// Whether a file name is only a name: one path component that is safe to create and to print.
+pub fn is_file_name(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_NAME || s == "." || s == ".." { return false }
+    for c in s.chars() {
+        if c == '/' || is_unsafe_char(c) { return false }
+    }
+    true
+}
+
+/// Device and peer names appear in file names and messages, so they stay plain.
+pub fn is_device_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !plain && (i == 0 || (c != '-' && c != '.')) { return false }
+    }
+    true
+}
+
+pub fn is_sha256(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn parse_item(text: str) -> Item fails { Problem } {
+    if text.len() > MAX_RECORD { fail Problem { text: "the item record is too long" } }
+    let item = try {
+        std.json.decode<Item>(text)?
+    } catch {
+        std.json.Bad { .. } => fail Problem { text: "the item record is not valid" }
+    }
+    if item.v != LAYOUT { fail Problem { text: "the item uses an unsupported version" } }
+    let reply_ok = if item.reply_to is .Some(id) { is_id(id) } else { true }
+    if !is_id(item.id) || !is_id(item.from) || !is_id(item.to) || !reply_ok {
+        fail Problem { text: "the item has an invalid ID" }
+    }
+    if !is_device_name(item.from_name) || !is_device_name(item.to_name) {
+        fail Problem { text: "the item has an invalid device name" }
+    }
+    if !is_file_name(item.name) { fail Problem { text: "the item has an unsafe file name" } }
+    if item.size > MAX_FILE { fail Problem { text: "the file is larger than 100 MiB" } }
+    if !is_sha256(item.sha256) { fail Problem { text: "the item has an invalid hash" } }
+    let _ = item_time(item.created)?
+    let _ = item_time(item.expires)?
+    item
+}
+
+priv fn item_time(s: str) -> std.time.Timestamp fails { Problem } {
+    try {
+        std.time.parse_rfc3339(s)?
+    } catch {
+        std.Malformed { .. } => fail Problem { text: "the item has an invalid time" }
+    }
+}
+
+pub fn Item.is_expired(item: Item, now: std.time.Timestamp) -> bool {
+    let end = try { std.time.parse_rfc3339(item.expires)? } catch { std.Malformed { .. } => return true }
+    now.ns >= end.ns
+}
+
+pub fn short_id(id: str) -> str {
+    if id.len() > MIN_PREFIX { id[0..MIN_PREFIX].clone() } else { id.clone() }
+}
+
+pub fn size_text(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    if n < 1_000_000 { return "${(n + 500) / 1000} KB" }
+    let tenths = (n + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// The calendar day of an RFC 3339 time.
+pub fn day_text(s: str) -> str {
+    if s.len() < 10 { s.clone() } else { s[0..10].clone() }
+}
+
+/// Makes text from another machine safe to print: one line, no control characters, bounded.
+pub fn printable(s: str) -> str {
+    let out = ""
+    let shown: u64 = 0
+    for c in s.chars() {
+        if shown == 160 {
+            out.push("...")
+            break
+        }
+        if is_unsafe_char(c) {
+            out.push("?")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+        shown += 1
+    }
+    out
+}
