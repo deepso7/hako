@@ -1,0 +1,509 @@
+namespace hako
+
+// These run the built program, so build it first: blood build hako.main -o build/hako
+
+/// The program under test: `$HAKO_BIN`, or `build/hako` in the package folder.
+priv fn program() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("HAKO_BIN") ?? "build/hako"
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => "missing: build hako first" }
+}
+
+priv struct Ran {
+    code: u64
+    out: str
+    err: str
+}
+
+priv fn hako_command(home: str, args: [str]) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let cmd = std.sys.command(program())
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["HAKO_HOME=$home"])
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    cmd
+}
+
+priv fn run_hako(home: str, args: [str], input: str) -> Ran
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.spawn_io(hako_command(home, args), std.sys.SpawnOptions.piped())?
+    let told = try { c.write_all(input)?; true } catch { std.sys.IoError { .. } => false }
+    let out = std.sys.IoChild.close(move c)?
+    let code: u64 = match out.status {
+        .Code(n) if told || input.is_empty() => n.to_u64()
+        _ => 999
+    }
+    Ran { code, out: out.stdout.clone(), err: out.stderr.clone() }
+}
+
+/// Sets up `desk` and `box` under `root` and enrols the box with `allow`.
+priv fn pair(root: str, allow: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts }
+    fails { std.sys.IoError } {
+    assert run_hako("$root/box", ["init", "--name", "box"], "")?.code == 0
+    assert run_hako("$root/desk", ["init", "--name", "desk"], "")?.code == 0
+    let r = run_hako("$root/desk", ["peer", "add", "box", "--local", "$root/box", "--allow", allow.clone()], "y\n")?
+    assert r.code == 0 && r.out.contains("Enrolled box")
+}
+
+/// The first 8 characters of the ID on a "Saved" line.
+priv fn saved_id(r: Ran) -> str {
+    if r.out.starts_with("Saved ") { r.out[6..14].clone() } else { "no-saved-line" }
+}
+
+priv fn file_hash(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(path)?))
+}
+
+/// Repeatable bytes that include every value.
+priv fn noise(seed: u64, size: u64) -> Vec<u8> { std.rand.stream_bytes(seed, size) }
+
+/// Every received item is whole, and there is exactly one per ID.
+priv fn check_side(home: str, side: Side) -> u64
+    needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let found = list_entries(home, side)?
+    assert found.damaged.is_empty()
+    for e in found.entries { assert file_hash(item_file(home, side, e.item))? == e.item.sha256 }
+    found.entries.len()
+}
+
+test "files of every size and name make the round trip" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let sizes: Vec<u64> = [0, 1, 48_213, CHUNK, 5_000_001, MAX_FILE]
+            let names = ["empty", "-rf", "crash lög 日本.log", "a \"b\" $$HOME.bin", "image.png", "limit.bin"]
+            for i in 0..sizes.len() {
+                let path = "$root/${names[i]}"
+                std.sys.Fs.write(path, noise(i, sizes[i]))?
+                let sent = run_hako("$root/desk", ["send", "--to", "box", "--", path.clone()], "")?
+                assert sent.code == 0 && sent.out.contains("Delivered ${names[i]} to box")
+                let id = saved_id(sent)
+                assert run_hako("$root/box", ["inbox"], "")?.out.contains(names[i])
+                assert run_hako("$root/box", ["back", id.clone(), "--", path.clone()], "")?.code == 0
+                let sync = run_hako("$root/desk", ["sync"], "")?
+                assert sync.code == 0
+                assert sync.out.contains("received ${names[i]}, reply to ${names[i]}")
+                assert file_hash(path)? == file_hash("$root/box/in/${find_received("$root/box", id)?.item.id}/file/${names[i]}")?
+            }
+            assert check_side("$root/box", .In)? == sizes.len()
+            assert check_side("$root/desk", .In)? == sizes.len()
+            let again = run_hako("$root/desk", ["sync"], "")?
+            assert again.code == 0 && again.out == ""
+            assert run_hako("$root/box", [], "")?.out.contains("collected")
+        }?
+    }
+}
+
+test "folders and files are private and never executable" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            std.sys.Fs.write("$root/tool", b"#!/bin/sh\n")?
+            assert run_hako("$root/desk", ["send", "$root/tool", "--to", "box"], "")?.code == 0
+            for home in ["$root/desk", "$root/box"] {
+                assert std.sys.Fs.stat(home)?.mode % 512 == 448
+                for w in std.fs_ops.walk_dir(home)? {
+                    let st = std.sys.Fs.stat(std.path.join(home, w.path))?
+                    assert st.mode % 512 == if st.kind is .Dir { 448 } else { 384 }
+                }
+            }
+        }?
+    }
+}
+
+test "a missing box means waiting, then one delivery" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            std.sys.Fs.write("$root/a.log", b"hello")?
+            std.sys.Fs.rename("$root/box", "$root/away")?
+            let sent = run_hako("$root/desk", ["send", "$root/a.log", "--to", "box"], "")?
+            assert sent.code == 3
+            assert sent.out.contains("Waiting: could not reach box") && !sent.out.contains("Delivered")
+            assert run_hako("$root/desk", [], "")?.out.contains("waiting: could not reach box")
+            assert run_hako("$root/desk", ["sync"], "")?.code == 3
+            assert !std.sys.Fs.exists("$root/box")?
+            std.sys.Fs.rename("$root/away", "$root/box")?
+            let sync = run_hako("$root/desk", ["sync"], "")?
+            assert sync.code == 0 && sync.out.contains("Delivered a.log to box")
+            assert check_side("$root/box", .In)? == 1
+        }?
+    }
+}
+
+test "bad sources save nothing" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let big = std.sys.Fs.open("$root/big", .Truncate)?
+            defer std.sys.Fs.close_quiet(move big)
+            std.sys.Fs.truncate(big, MAX_FILE + 1)?
+            for path in ["$root/none", "$root", "$root/big", "/dev/null"] {
+                let r = run_hako("$root/desk", ["send", path.clone(), "--to", "box"], "")?
+                assert r.code == 1 && !r.err.is_empty() && r.out == ""
+            }
+            std.sys.Fs.write("$root/a", b"a")?
+            assert run_hako("$root/desk", ["send", "$root/a", "--to", "nobody"], "")?.code == 1
+            assert run_hako("$root/desk", ["send", "$root/a"], "")?.code == 2
+            assert run_hako("$root/desk", ["back", "12345678", "$root/a"], "")?.code == 1
+            assert std.sys.Fs.list("$root/desk/out")?.is_empty() && std.sys.Fs.list("$root/desk/tmp")?.is_empty()
+        }?
+    }
+}
+
+test "permissions and removal stop contact" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            std.sys.Fs.write("$root/a", b"a")?
+            let id = saved_id(run_hako("$root/desk", ["send", "$root/a", "--to", "box"], "")?)
+            assert run_hako("$root/box", ["back", id, "$root/a"], "")?.code == 0
+            assert run_hako("$root/desk", ["sync"], "")?.out == ""
+            assert check_side("$root/desk", .In)? == 0
+
+            let add = ["peer", "add", "box", "--local", "$root/box", "--allow", "return"]
+            assert run_hako("$root/desk", add, "n\n")?.code == 1
+            assert run_hako("$root/desk", ["sync"], "")?.out == ""
+            assert run_hako("$root/desk", add, "y\n")?.code == 0
+            assert run_hako("$root/desk", ["send", "$root/a", "--to", "box"], "")?.code == 1
+            assert run_hako("$root/desk", ["sync"], "")?.out.contains("received a, reply to a")
+
+            assert run_hako("$root/desk", ["peer", "remove", "box"], "")?.code == 0
+            assert run_hako("$root/desk", ["send", "$root/a", "--to", "box"], "")?.err.contains("not enrolled")
+            assert check_side("$root/box", .In)? == 1
+        }?
+    }
+}
+
+test "a different device at the same address learns nothing" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            std.sys.Fs.rename("$root/box", "$root/real")?
+            assert run_hako("$root/box", ["init", "--name", "box"], "")?.code == 0
+            std.sys.Fs.write("$root/secret", b"s")?
+            let r = run_hako("$root/desk", ["send", "$root/secret", "--to", "box"], "")?
+            assert r.code == 1 && r.err.contains("not the box you enrolled")
+            assert check_side("$root/box", .In)? == 0
+            assert run_hako("$root/desk", [], "")?.out.contains("waiting")
+        }?
+    }
+}
+
+test "syncs at the same time leave one copy and no errors" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            for i in 0..50 {
+                let path = "$root/f$i"
+                std.sys.Fs.write(path, noise(i, 300_000))?
+                std.sys.Fs.rename("$root/box", "$root/away")?
+                let id = saved_id(run_hako("$root/desk", ["send", path.clone(), "--to", "box"], "")?)
+                std.sys.Fs.rename("$root/away", "$root/box")?
+                race_syncs("$root/desk")?
+                assert run_hako("$root/box", ["back", id, path], "")?.code == 0
+                race_syncs("$root/desk")?
+            }
+            assert check_side("$root/box", .In)? == 50
+            assert check_side("$root/desk", .In)? == 50
+            assert std.sys.Fs.list("$root/box/tmp")?.is_empty() && std.sys.Fs.list("$root/desk/tmp")?.is_empty()
+        }?
+    }
+}
+
+priv fn race_syncs(home: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts }
+    fails { std.sys.IoError } {
+    let a = std.sys.spawn_io(hako_command(home, ["sync"]), std.sys.SpawnOptions.piped())?
+    let b = try {
+        std.sys.spawn_io(hako_command(home, ["sync"]), std.sys.SpawnOptions.piped())?
+    } catch {
+        e => {
+            std.sys.IoChild.abort(move a)
+            fail e
+        }
+    }
+    let x = try {
+        std.sys.IoChild.close(move a)?
+    } catch {
+        e => {
+            std.sys.IoChild.abort(move b)
+            fail e
+        }
+    }
+    let y = std.sys.IoChild.close(move b)?
+    assert x.status is .Code(0) && y.status is .Code(0)
+    assert x.stderr == "" && y.stderr == ""
+}
+
+/// Nothing says "delivered" or "collected" unless the other side really has it.
+priv fn check_receipts(from: str, to: str) needs { std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, Problem } {
+    for e in list_entries(from, .Out)?.entries {
+        if read_receipt(from, e.item.id)? is .Some(r) {
+            assert r.stored && std.sys.Fs.exists(item_file(to, .In, e.item))?
+        }
+    }
+}
+
+test "killing the desk at any moment loses and repeats nothing" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            std.sys.Fs.write("$root/f", noise(1, 2_000_000))?
+            std.sys.Fs.write("$root/log", b"")?
+            for i in 0..100 {
+                let options = std.sys.SpawnOptions {
+                    stdout: .File { path: "$root/log", append: true }, ..std.sys.SpawnOptions.piped()
+                }
+                let c = std.sys.spawn_io(hako_command("$root/desk", ["send", "$root/f", "--to", "box"]), options)?
+                std.sys.Clock.sleep(std.time.millis((i % 50).to_i64()))
+                std.sys.IoChild.abort(move c)
+            }
+            check_receipts("$root/desk", "$root/box")?
+            let saved: u64 = 0
+            for line in std.sys.Fs.read_text("$root/log")?.lines() {
+                if line.starts_with("Saved ") {
+                    saved += 1
+                    assert load_by_prefix("$root/desk", line[6..14])?
+                }
+            }
+            assert saved > 0 && saved < 100
+            assert run_hako("$root/desk", ["sync"], "")?.code == 0
+            let kept = check_side("$root/desk", .Out)?
+            assert kept >= saved && check_side("$root/box", .In)? == kept
+
+            // The same for collecting replies.
+            for e in list_entries("$root/box", .In)?.entries {
+                assert run_hako("$root/box", ["back", e.item.id.clone(), "$root/f"], "")?.code == 0
+            }
+            for i in 0..100 {
+                let c = std.sys.spawn_io(hako_command("$root/desk", ["sync"]), std.sys.SpawnOptions.piped())?
+                std.sys.Clock.sleep(std.time.millis((i % 50).to_i64()))
+                std.sys.IoChild.abort(move c)
+            }
+            check_receipts("$root/box", "$root/desk")?
+            assert run_hako("$root/desk", ["sync"], "")?.code == 0
+            assert check_side("$root/desk", .In)? == kept
+            check_receipts("$root/box", "$root/desk")?
+        }?
+    }
+}
+
+priv fn load_by_prefix(home: str, prefix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    list_entries(home, .Out)?.entries.any({ e => e.item.id.starts_with(prefix) })
+}
+
+// Peers that misbehave. Existing programs stand in for them, so no second program is needed.
+
+priv fn stand_in(program: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+/// One contact with `cmd` in place of the box. Answers the exit code and everything it printed.
+priv fn contact_with(root: str, cmd: std.sys.Command, patience_ns: u64) -> (u8, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Problem, std.Malformed } {
+    let home = "$root/desk"
+    let device = open_home(home)?
+    let peer = find_peer(home, "box")?
+    provide { std.sys.Stdio.Capture } {
+        let t = contact(home, device, peer, cmd, .None, patience_ns)?
+        (t.exit_code(), "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}")
+    }
+}
+
+test "killing the box at any moment loses and repeats nothing" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let device = open_home("$root/desk")?
+            let peer = find_peer("$root/desk", "box")?
+            std.sys.Fs.write("$root/f", noise(2, 1_000_000))?
+            let cut: u64 = 0
+            for i in 0..100 {
+                let _ = save_outgoing("$root/desk", device, "$root/f", peer.id, "box", .None)?
+                let ms = 1 + i % 40
+                let after = if ms < 10 { "0.00$ms" } else { "0.0$ms" }
+                let cmd = stand_in("timeout", ["-s", "KILL", after, program(), "stdio"])
+                cmd.env = .Some(["HAKO_HOME=$root/box"])
+                let (code, _) = contact_with(root, cmd, PATIENCE_NS)?
+                if code != 0 { cut += 1 }
+                check_receipts("$root/desk", "$root/box")?
+            }
+            assert cut > 0
+            assert run_hako("$root/desk", ["sync"], "")?.code == 0
+            assert check_side("$root/box", .In)? == 100
+        }?
+    }
+}
+
+test "broken, silent and noisy peers never count as delivery" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let device = open_home("$root/desk")?
+            let box = find_peer("$root/desk", "box")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let id = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?.item.id
+            let hello = to_line(Answer { v: PROTOCOL, op: "hello", id: box.id.clone(), name: "box" })
+            let long = ""
+            for _ in 0..MAX_LINE + 1 { long.push("x") }
+            let scripts = [
+                "", "Welcome to box!\n", "{\"op\":\"hello\"}\n", long, "\u{1b}]0;x\n",
+                "${hello}garbage\n",
+                "$hello${to_line(Answer { op: "stored", id: device.id.clone() })}",
+                "$hello${to_line(Answer { op: "ready", id: id.clone() })}",
+                "$hello${to_line(Answer { op: "ready", id: id.clone() })}${to_line(Answer { op: "ok" })}",
+            ]
+            for script in scripts {
+                std.sys.Fs.write("$root/script", std.bytes.of_str(script))?
+                // `tail -f` prints the script and then stays silent; `cat` hangs up.
+                for cmd in [stand_in("tail", ["-c", "+1", "-f", "$root/script"]), stand_in("cat", ["$root/script"])] {
+                    let (code, text) = contact_with(root, cmd, 200_000_000)?
+                    assert code == 3
+                    assert text.contains("Waiting: ") && !text.contains("Delivered") && !text.contains("\u{1b}")
+                    assert read_receipt("$root/desk", id)?.is_none()
+                }
+            }
+            // It has been offered by now, so the honest answer is that it may have arrived.
+            assert run_hako("$root/desk", [], "")?.out.contains("unknown: may have arrived")
+            let (code, text) = contact_with(root, stand_in("/no/such/program", []), PATIENCE_NS)?
+            assert code == 3 && text.contains("could not reach box")
+            assert run_hako("$root/desk", ["sync"], "")?.code == 0
+            assert check_side("$root/box", .In)? == 1
+        }?
+    }
+}
+
+test "a peer that stops reading is given up on" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let device = open_home("$root/desk")?
+            let box = find_peer("$root/desk", "box")?
+            std.sys.Fs.write("$root/f", noise(3, 1_000_000))?
+            let id = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?.item.id
+            let hello = to_line(Answer { v: PROTOCOL, op: "hello", id: box.id.clone(), name: "box" })
+            std.sys.Fs.write("$root/script", std.bytes.of_str("$hello${to_line(Answer { op: "ready", id })}"))?
+            let (code, text) = contact_with(root, stand_in("tail", ["-c", "+1", "-f", "$root/script"]), 200_000_000)?
+            assert code == 3 && text.contains("stopped reading") && text.contains("may have arrived")
+        }?
+    }
+}
+
+test "forged replies are ignored" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "return")?
+            let device = open_home("$root/desk")?
+            let box = find_peer("$root/desk", "box")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let elsewhere = save_outgoing("$root/desk", device, "$root/f", REPLY, "other", .None)?.item.id
+            let good = Item {
+                from: box.id.clone(), from_name: "box", to: device.id.clone(), to_name: "desk",
+                reply_to: .Some(elsewhere.clone()), ..sample_item(ITEM, "r", b"hi")
+            }
+            let forged = [
+                good.clone(),
+                Item { reply_to: .Some(ITEM), ..good.clone() },
+                Item { reply_to: .None, ..good.clone() },
+                Item { from: REPLY, ..good.clone() },
+                Item { to: REPLY, ..good.clone() },
+                Item { name: "../x", ..good.clone() },
+                Item { name: "/etc/x", ..good.clone() },
+                Item { id: "../../x", ..good.clone() },
+            ]
+            let script = to_line(Answer { v: PROTOCOL, op: "hello", id: box.id.clone(), name: "box" })
+            for item in forged { script.push(to_line(Answer { op: "reply", item: std.json.encode(item) })) }
+            script.push(to_line(Answer { op: "end" }))
+            std.sys.Fs.write("$root/script", std.bytes.of_str(script))?
+            let (code, text) = contact_with(root, stand_in("tail", ["-c", "+1", "-f", "$root/script"]), 200_000_000)?
+            assert code == 1
+            assert text.split("ignored a reply from box").len() == forged.len() + 1
+            assert std.sys.Fs.list("$root/desk/in")?.is_empty() && std.sys.Fs.list("$root/desk/tmp")?.is_empty()
+        }?
+    }
+}
+
+test "a reply that arrives damaged is not kept or confirmed" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let id = saved_id(run_hako("$root/desk", ["send", "$root/f", "--to", "box"], "")?)
+            assert run_hako("$root/box", ["back", id, "$root/f"], "")?.code == 0
+            let reply = list_entries("$root/box", .Out)?.entries[0].clone()
+            let copy = item_file("$root/box", .Out, reply.item)
+            std.sys.Fs.write(copy, b"CONTENT")?
+            let r = run_hako("$root/desk", ["sync"], "")?
+            assert r.code == 1 && r.err.contains("arrived damaged")
+            assert std.sys.Fs.list("$root/desk/in")?.is_empty() && std.sys.Fs.list("$root/desk/tmp")?.is_empty()
+            assert read_receipt("$root/box", reply.item.id)?.is_none()
+            std.sys.Fs.write(copy, b"content")?
+            assert run_hako("$root/desk", ["sync"], "")?.code == 0
+        }?
+    }
+}
+
+test "a lost confirmation is repeated without a second copy" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let id = saved_id(run_hako("$root/desk", ["send", "$root/f", "--to", "box"], "")?)
+            assert run_hako("$root/box", ["back", id, "$root/f"], "")?.code == 0
+            assert run_hako("$root/desk", ["sync"], "")?.code == 0
+            // As if both receipts had been lost on the way.
+            for home in ["$root/desk", "$root/box"] {
+                for e in list_entries(home, .Out)?.entries {
+                    std.sys.Fs.remove("${item_dir(home, .Out, e.item.id)}/receipt.json")?
+                }
+            }
+            let r = run_hako("$root/desk", ["sync"], "")?
+            assert r.code == 0 && r.out.contains("Delivered f") && r.out.contains("already here")
+            assert check_side("$root/box", .In)? == 1 && check_side("$root/desk", .In)? == 1
+            check_receipts("$root/desk", "$root/box")?
+            check_receipts("$root/box", "$root/desk")?
+        }?
+    }
+}
+
+test "expired items stay put and are mentioned once" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let original = saved_id(run_hako("$root/desk", ["send", "$root/f", "--to", "box"], "")?)
+            // Saved in 1970, so both are long past their week.
+            provide { std.sys.Clock.Fixed } {
+                let desk = open_home("$root/desk")?
+                let box = open_home("$root/box")?
+                let full = find_received("$root/box", original)?.item.id
+                let _ = save_outgoing("$root/desk", desk, "$root/f", box.id, "box", .None)?
+                let _ = save_outgoing("$root/box", box, "$root/f", desk.id, "desk", .Some(full))?
+            }
+            let first = run_hako("$root/desk", ["sync"], "")?
+            assert first.code == 1
+            assert first.out.contains("f expired before box confirmed it")
+            assert first.out.contains("expired before it was collected") && first.out.contains("$root/box/out/")
+            let second = run_hako("$root/desk", ["sync"], "")?
+            assert second.code == 0 && second.out == ""
+            assert check_side("$root/box", .In)? == 1 && check_side("$root/desk", .In)? == 0
+            assert check_side("$root/desk", .Out)? == 2 && check_side("$root/box", .Out)? == 1
+        }?
+    }
+}
+
+test "old leftovers are cleared, recent ones are not" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            let _ = init_home("$root/desk", "desk")?
+            let old = new_stage("$root/desk")?
+            let recent = new_stage("$root/desk")?
+            let long_ago = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 2 * 86_400_000_000_000 }
+            std.sys.Fs.set_times(old, .Omit, .At(long_ago))?
+            assert run_hako("$root/desk", ["sync"], "")?.code == 0
+            assert !std.sys.Fs.exists(old)? && std.sys.Fs.exists(recent)?
+        }?
+    }
+}
