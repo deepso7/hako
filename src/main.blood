@@ -261,7 +261,7 @@ priv fn peer_add(
         return 2
     }
     let cmd = peer_command(std.sys.Process.self_path()?, candidate)?
-    let link = Link { buf: std.bytes.Bytes.new(), patience_ns: PATIENCE_NS }
+    let link = Link { buf: std.bytes.Bytes.new(), patience_ns: PATIENCE_NS, receipt_ns: PATIENCE_NS }
     let tally = Tally {}
     let hello = try {
         converse(cmd, device, "", .None, mut link, mut tally)?

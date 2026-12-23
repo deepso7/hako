@@ -106,6 +106,7 @@ On the box, use the same `HAKO_HOME` for `inbox` and `back`. The folder must be 
 - **Nothing happens in the background.** Items move only when you run `send` or `sync`.
 - **Undelivered items expire after 7 days.** Your copy is kept.
 - **Nothing is cleaned up yet.** Each side keeps its own copy of every item, so disk use only grows.
+- **Slow links need patience.** Over SSH, Hako waits up to 5 minutes for the box to confirm a file after sending its last byte.
 - **Both machines must be awake together** at some point. An unreachable box means "waiting".
 - **On a Mac, received files may not be marked as downloaded,** so macOS might not warn you before you open one.
 

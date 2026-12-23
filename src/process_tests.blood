@@ -743,3 +743,32 @@ test "peer add needs exactly one valid place" {
         }?
     }
 }
+
+test "only the receipt for content sent over SSH may take longer" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let device = open_home("$root/desk")?
+            let local = find_peer("$root/desk", "box")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let id = save_outgoing("$root/desk", device, "$root/f", local.id, "box", .None)?.item.id
+            let hello = to_line(Answer { v: PROTOCOL, op: "hello", id: local.id.clone(), name: "box" })
+            let ready = to_line(Answer { op: "ready", id: id.clone() })
+            std.sys.Fs.write("$root/start", std.bytes.of_str("$hello$ready"))?
+            std.sys.Fs.write("$root/end", std.bytes.of_str(to_line(Answer { op: "stored", id: id.clone() })))?
+            let late = stand_in("sh", ["-c", "cat '$root/start'; sleep 2; cat '$root/end'; exec sleep 1"])
+            let patience: u64 = 500_000_000
+
+            let on_this_machine = contact_with(root, late, patience)?
+            assert on_this_machine.0 == 3 && on_this_machine.1.contains("stopped answering")
+
+            save_peer("$root/desk", Peer { transport: "ssh", address: "far", ..local })?
+            // Silence before any content was sent is still given up on early.
+            let since = std.sys.Clock.now()
+            assert contact_with(root, stand_in("sleep", ["60"]), patience)?.0 == 3
+            assert std.sys.Clock.now() - since < 20_000_000_000
+            let over_ssh = contact_with(root, late, patience)?
+            assert over_ssh.0 == 0 && over_ssh.1.contains("Delivered f to box")
+        }?
+    }
+}

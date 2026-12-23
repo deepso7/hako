@@ -1,6 +1,9 @@
 namespace hako
 
 pub const PATIENCE_NS: u64 = 30_000_000_000
+/// SSH takes in a few megabytes before they reach the box, so on a slow link the receipt can come
+/// long after the last byte was written. SSH itself notices a dead link sooner than this.
+priv const SSH_RECEIPT_NS: u64 = 300_000_000_000
 priv const MAX_REPLIES: u64 = 10_000
 
 /// The conversation cannot go on. Whatever was in flight is settled by a later sync.
@@ -45,6 +48,8 @@ pub fn complain(line: str) needs { std.sys.Stdio } {
 pub struct Link {
     pub buf: std.bytes.Bytes
     pub patience_ns: u64
+    /// How long to wait for the answer that follows file content.
+    pub receipt_ns: u64
     /// Whether the peer proved to be the enrolled device.
     pub greeted: bool = false
     pub wrong_device: bool = false
@@ -78,6 +83,15 @@ priv fn hear(mut c: std.sys.IoChild, mut link: Link) -> Answer fails { Lost } {
         fill(mut c, mut link)?
     }
     fail Lost { reason: "" }
+}
+
+/// Waits for the answer to content that may still be on its way.
+priv fn hear_receipt(mut c: std.sys.IoChild, mut link: Link) -> Answer fails { Lost } {
+    let usual = link.patience_ns
+    link.patience_ns = link.receipt_ns
+    let a = hear(mut c, mut link)?
+    link.patience_ns = usual
+    a
 }
 
 priv fn unexpected(got: std.bytes.Bytes) -> str {
@@ -219,7 +233,7 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
         let last = if first.op == "ready" && first.id == item.id {
             mark_offered(e.home, item.id)?
             stream_file(mut c, link, fd, item.size)?
-            hear(mut c, mut link)?
+            hear_receipt(mut c, mut link)?
         } else {
             first.clone()
         }
@@ -452,7 +466,8 @@ pub fn contact(home: str, device: Device, peer: Peer, cmd: std.sys.Command, only
     if items.is_empty() && !collect { return tally }
 
     let errand = Errand { home: home.clone(), peer: peer.clone(), push: items.clone(), collect }
-    let link = Link { buf: std.bytes.Bytes.new(), patience_ns }
+    let receipt_ns = if peer.transport == "ssh" { SSH_RECEIPT_NS } else { patience_ns }
+    let link = Link { buf: std.bytes.Bytes.new(), patience_ns, receipt_ns }
     let lost: Option<str> = try {
         let _ = converse(cmd, device, peer.id, .Some(errand), mut link, mut tally)?
         .None
