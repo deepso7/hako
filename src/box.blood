@@ -1,0 +1,212 @@
+namespace hako
+
+/// Speaks for this folder on standard input and output until the desk hangs up. Standard output
+/// carries only protocol messages and file bytes.
+pub fn serve(home: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Problem } {
+    let device = open_home(home)?
+    let buf = std.bytes.Bytes.new()
+
+    let .Some(hello) = read_ask(mut buf)? else { return }
+    if hello.v != PROTOCOL {
+        answer(Answer { v: PROTOCOL, op: "error", reason: "unsupported protocol version" })?
+        return
+    }
+    if hello.op != "hello" || !is_id(hello.id) || !is_device_name(hello.name) {
+        fail Problem { text: "expected a greeting" }
+    }
+    answer(Answer { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
+
+    while read_ask(mut buf)? is .Some(ask) {
+        match ask.op {
+            "put" => serve_put(home, device, hello.id, ask.item, mut buf)?,
+            "list" => serve_list(home, hello.id)?,
+            "get" => serve_get(home, hello.id, ask.id)?,
+            "ack" => serve_ack(home, hello.id, ask.id)?,
+            _ => fail Problem { text: "unexpected message" },
+        }
+    }
+}
+
+priv fn read_ask(mut buf: std.bytes.Bytes) -> Option<Ask>
+    needs { std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    while true {
+        if take_line(mut buf)? is .Some(line) {
+            return try {
+                .Some(std.json.decode_bytes<Ask>(line)?)
+            } catch {
+                std.json.Bad { .. } => fail Problem { text: "a message was not valid" }
+            }
+        }
+        if std.sys.Stdio.read_in_max(mut buf, MAX_LINE)? == 0 {
+            if !buf.is_empty() { fail Problem { text: "the connection ended in the middle of a message" } }
+            break
+        }
+    }
+    .None
+}
+
+priv fn answer(a: Answer) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(to_line(a))?
+}
+
+priv fn serve_put(home: str, device: Device, desk: str, text: str, mut buf: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, Problem } {
+    let item = try {
+        parse_item(text)?
+    } catch {
+        Problem { text: reason } => {
+            answer(Answer { op: "refused", reason })?
+            return
+        }
+    }
+    let refusal = if item.from != desk || item.to != device.id {
+        "the item is addressed to a different device"
+    } else if item.reply_to is .Some(_) {
+        "replies are collected, not sent"
+    } else {
+        ""
+    }
+    if !refusal.is_empty() {
+        answer(Answer { op: "refused", id: item.id.clone(), reason: refusal })?
+        return
+    }
+    let before = try {
+        Answer { op: if confirm_stored(home, .In, item.id, text)? { "stored" } else { "ready" }, id: item.id.clone() }
+    } catch {
+        Problem { text: reason } => Answer { op: "refused", id: item.id.clone(), reason }
+        std.sys.IoError { kind, .. } => Answer { op: "failed", id: item.id.clone(), reason: storage_reason(kind) }
+    }
+    answer(before)?
+    if before.op != "ready" { return }
+
+    let left = item.size
+    let result = try {
+        receive_put(home, item, text, mut buf, mut left)?
+        Answer { op: "stored", id: item.id.clone() }
+    } catch {
+        CutOff { .. } => fail Problem { text: "the connection ended in the middle of a file" }
+        // A real conflict is refused for good when the desk tries again.
+        Problem { text: reason } => Answer { op: "failed", id: item.id.clone(), reason }
+        Mismatch { .. } => Answer { op: "failed", id: item.id.clone(), reason: "the content arrived damaged" }
+        std.sys.IoError { kind, .. } => Answer { op: "failed", id: item.id.clone(), reason: storage_reason(kind) }
+    }
+    // After a storage failure the rest of the file is still on its way. Read past it so the next
+    // message starts where it should.
+    let skipped = std.bytes.Bytes.new()
+    while left > 0 {
+        skipped.clear()
+        left -= try {
+            read_content(mut buf, left, mut skipped)?
+        } catch {
+            CutOff { .. } => fail Problem { text: "the connection ended in the middle of a file" }
+        }
+    }
+    answer(result)?
+}
+
+@derive(Copy)
+pub struct CutOff {
+    pub at: u64
+}
+
+@derive(Copy)
+pub struct Mismatch {
+    pub size: u64
+}
+
+/// Reads up to `left` more bytes of content; a stream that ends early is cut off, not finished.
+priv fn read_content(mut buf: std.bytes.Bytes, left: u64, mut out: std.bytes.Bytes) -> u64
+    needs { std.sys.Stdio } fails { CutOff } {
+    if left == 0 { return 0 }
+    if !buf.is_empty() { return take_some(mut buf, left, mut out) }
+    let n = try {
+        std.sys.Stdio.read_in_max(mut out, if left < CHUNK { left } else { CHUNK })?
+    } catch {
+        std.sys.IoError { .. } => fail CutOff { at: left }
+    }
+    if n == 0 { fail CutOff { at: left } }
+    n
+}
+
+priv fn receive_put(home: str, item: Item, text: str, mut buf: std.bytes.Bytes, mut left: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, Problem, CutOff, Mismatch } {
+    let dir = new_stage(home)?
+    errdefer { let _ = drop_stage(dir) }
+    let content = stage_content(dir, item.name) { mut chunk =>
+        let n = read_content(mut buf, left, mut chunk)?
+        left -= n
+        n
+    }?
+    if content.size != item.size || content.sha256 != item.sha256 { fail Mismatch { size: content.size } }
+    let _ = publish(home, .In, dir, item, text)?
+}
+
+priv fn serve_list(home: str, desk: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let now = std.sys.Clock.wall()
+    for e in list_entries(home, .Out)?.entries {
+        if e.item.to != desk || e.item.reply_to is .None { continue }
+        if read_receipt(home, e.item.id)? is .Some(r) && r.stored { continue }
+        let path = item_file(home, .Out, e.item)
+        answer(Answer {
+            op: "reply",
+            id: e.item.id.clone(),
+            item: e.text.clone(),
+            path: if path.len() <= 2048 { path } else { "" },
+            expired: e.item.is_expired(now),
+        })?
+    }
+    answer(Answer { op: "end" })?
+}
+
+/// Finds a reply this desk may collect.
+priv fn find_reply(home: str, desk: str, id: str) -> Entry
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !is_id(id) { fail Problem { text: "the ID is not valid" } }
+    let e = load_entry(home, .Out, id)?
+    if e.item.to != desk || e.item.reply_to is .None { fail Problem { text: "there is no such reply" } }
+    e
+}
+
+priv fn serve_get(home: str, desk: str, id: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let e = try {
+        find_reply(home, desk, id)?
+    } catch {
+        Problem { text: reason } => {
+            answer(Answer { op: "refused", reason })?
+            return
+        }
+        _ => ?
+    }
+    if e.item.is_expired(std.sys.Clock.wall()) {
+        answer(Answer { op: "refused", id: id.clone(), reason: "the reply expired" })?
+        return
+    }
+    let fd = std.sys.Fs.open(item_file(home, .Out, e.item), .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.len != e.item.size {
+        answer(Answer { op: "refused", id: id.clone(), reason: "the saved copy is damaged" })?
+        return
+    }
+    answer(Answer { op: "item", id: id.clone(), item: e.text.clone() })?
+    let left = e.item.size
+    let chunk = std.bytes.Bytes.new()
+    while left > 0 {
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut chunk, if left < CHUNK { left } else { CHUNK })?
+        if n == 0 { fail Problem { text: "the saved copy ended early" } }
+        std.sys.Stdio.write_out(chunk)?
+        left -= n
+    }
+}
+
+priv fn serve_ack(home: str, desk: str, id: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let e = find_reply(home, desk, id)?
+    save_receipt(home, e.item.id, true, "")?
+    answer(Answer { op: "ok", id: id.clone() })?
+}
