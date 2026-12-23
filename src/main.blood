@@ -2,7 +2,10 @@ namespace hako
 
 /// Sends files to your other machines and brings the results back.
 @derive(cli.Command)
-@cli.Command(name: "hako", version: "0.1.0")
+@cli.Command(
+    name: "hako", version: "0.1.0", about: "Sends files to your other machines and brings the results back",
+    after_help: "Start with \"hako init --name NAME\". The folder is $$HAKO_HOME, or ~/.local/share/hako.",
+)
 pub enum Hako {
     /// Lists items and their last known state
     @cli.Command(root: true)
@@ -207,6 +210,10 @@ priv fn peer_add(home: str, name: str, local: str, allow: Vec<str>) -> u8
     let device = open_home(home)?
     if !is_device_name(name) {
         fail Problem { text: "a name may use letters, digits, '.', '_' and '-', up to 64 characters" }
+    }
+    if allow.is_empty() {
+        complain("say what to permit: --allow send, --allow return or --allow send,return")
+        return 2
     }
     for a in allow {
         if a != "send" && a != "return" {

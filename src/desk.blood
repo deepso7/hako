@@ -213,9 +213,7 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
         tell(mut c, link, Ask { op: "put", item: entry.text.clone() })?
         let first = hear(mut c, mut link)?
         let last = if first.op == "ready" && first.id == item.id {
-            // Saved before the first byte leaves: after a crash this is what separates "waiting"
-            // from "may have arrived".
-            note_attempt(e.home, item.id, .Some(true), "")?
+            mark_offered(e.home, item.id)?
             stream_file(mut c, link, fd, item.size)?
             hear(mut c, mut link)?
         } else {
@@ -248,6 +246,17 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
             complain(local_reason("${item.name} was not sent", kind))
             tally.failed = true
         }
+    }
+}
+
+/// Saved before the first byte leaves: after a crash this is what separates "waiting" from "may have
+/// arrived". The peer is already waiting for bytes, so failing here ends the conversation too.
+priv fn mark_offered(home: str, id: str) needs { std.sys.Fs } fails { Lost } {
+    try {
+        note_attempt(home, id, .Some(true), "")?
+    } catch {
+        Problem { text } => fail Lost { reason: text }
+        std.sys.IoError { kind, .. } => fail Lost { reason: local_reason("could not save the state", kind) }
     }
 }
 
@@ -341,22 +350,23 @@ priv fn collect_one(
     if a.op != "item" || a.item != offer.item { fail Lost { reason: "unexpected reply to get" } }
 
     let left = item.size
-    let failed: Option<std.sys.IoError> = try {
+    let unsaved: Option<std.sys.IoError> = .None
+    let bad: Option<Problem> = .None
+    try {
         receive_reply(mut c, mut link, e.home, item, offer.item, mut left)?
-        .None
     } catch {
-        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path })
+        std.sys.IoError { kind, path } => unsaved = .Some(std.sys.IoError { kind, path })
+        Problem { text } => bad = .Some(Problem { text })
         _ => ?
     }
-    if failed is .Some(err) {
-        // Read past the rest so the next reply can still be collected.
-        let skipped = std.bytes.Bytes.new()
-        while left > 0 {
-            skipped.clear()
-            left -= hear_bytes(mut c, mut link, left, mut skipped)?
-        }
-        fail err.clone()
+    // Read past the rest so the next reply can still be collected.
+    let skipped = std.bytes.Bytes.new()
+    while left > 0 {
+        skipped.clear()
+        left -= hear_bytes(mut c, mut link, left, mut skipped)?
     }
+    if unsaved is .Some(err) { fail err.clone() }
+    if bad is .Some(problem) { fail problem.clone() }
     say("$from: received ${item.name}, reply to ${original.name}")
     say("  ${item_file(e.home, .In, item)}")
     acknowledge(mut c, mut link, item.id)?
