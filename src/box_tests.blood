@@ -1,0 +1,263 @@
+namespace hako
+
+priv const REPLY: str = "44444444-4444-4444-8444-444444444444"
+
+/// A box folder with a known identity, without going through `init`.
+priv fn seed_box() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/box", "/box/tmp", "/box/peers", "/box/in", "/box/out"] {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+    }
+    let device = Device { v: LAYOUT, id: BOX, name: "box" }
+    std.sys.Fs.write("/box/device.json", std.bytes.of_str(std.json.encode(device)))?
+}
+
+priv fn feed_hello() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.feed_text(to_line(Ask { v: PROTOCOL, op: "hello", id: DESK, name: "desk" }))
+}
+
+priv fn feed_put(item: Item, content: [u8]) needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.feed_text(to_line(Ask { op: "put", item: std.json.encode(item) }))
+    std.sys.Stdio.Capture.feed(content)
+}
+
+/// Runs one session and names each answer, skipping the greeting. Ends with "stopped" when the box
+/// gave up on the conversation.
+priv fn session() -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random }
+    fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    let ops: Vec<str> = []
+    let stopped = try {
+        serve("/box")?
+        false
+    } catch {
+        Problem { .. } => true
+        std.sys.IoError { .. } => true
+    }
+    for line in std.sys.Stdio.Capture.stdout_text()?.lines() {
+        if line.is_empty() { continue }
+        let a = try { std.json.decode<Answer>(line)? } catch { std.json.Bad { .. } => Answer { op: "garbage" } }
+        if a.op != "hello" { ops.push(a.op.clone()) }
+    }
+    if stopped { ops.push("stopped") }
+    std.text.join(ops, " ")
+}
+
+priv fn inbox_names() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let found = list_entries("/box", .In)?
+    for e in found.entries {
+        let bytes = std.sys.Fs.read(item_file("/box", .In, e.item))?
+        let whole = bytes.len() == e.item.size && std.enc.hex_32(std.crypto.sha256(bytes)) == e.item.sha256
+        names.push(if whole { e.item.name.clone() } else { "PARTIAL" })
+    }
+    for d in found.damaged { names.push("DAMAGED $d") }
+    std.text.join(names, " ")
+}
+
+test "a sent item is stored once however often it is sent" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        seed_box()?
+        let item = sample_item(ITEM, "a.bin", b"\x00\n\xff\n")
+        feed_hello()
+        feed_put(item, b"\x00\n\xff\n")
+        feed_put(item, b"")
+        assert session()? == "ready stored stored"
+        feed_hello()
+        feed_put(item, b"")
+        assert session()? == "stored"
+        assert inbox_names()? == "a.bin"
+        assert std.sys.Fs.list("/box/tmp")?.is_empty()
+    }
+}
+
+test "the same ID with different content is refused and the first copy kept" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        seed_box()?
+        feed_hello()
+        feed_put(sample_item(ITEM, "a.log", b"one"), b"one")
+        feed_put(sample_item(ITEM, "b.log", b"two"), b"")
+        assert session()? == "ready stored refused"
+        assert inbox_names()? == "a.log"
+    }
+}
+
+test "damaged or short content is not stored" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        seed_box()?
+        let item = sample_item(ITEM, "a.log", b"hello")
+        feed_hello()
+        feed_put(item, b"jello")
+        // The conversation is still in step after the failure.
+        feed_put(sample_item(REPLY, "b.log", b"fine"), b"fine")
+        assert session()? == "ready failed ready stored"
+        feed_hello()
+        feed_put(item, b"hel")
+        assert session()? == "ready stopped"
+        assert inbox_names()? == "b.log"
+        assert std.sys.Fs.list("/box/tmp")?.is_empty()
+    }
+}
+
+test "items for or from another device are refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        seed_box()?
+        let item = sample_item(ITEM, "a.log", b"")
+        feed_hello()
+        feed_put(Item { to: DESK, ..item.clone() }, b"")
+        feed_put(Item { from: BOX, ..item.clone() }, b"")
+        feed_put(Item { reply_to: .Some(REPLY), ..item.clone() }, b"")
+        feed_put(Item { name: "../../x", ..item.clone() }, b"")
+        assert session()? == "refused refused refused refused"
+        assert inbox_names()? == ""
+    }
+}
+
+test "malformed messages end the session" {
+    let long = ""
+    for _ in 0..MAX_LINE { long.push("x") }
+    for bad in ["nonsense\n", "{\"op\":\"put\"", "{\"op\":\"dance\"}\n", "\n", long] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            seed_box()?
+            feed_hello()
+            std.sys.Stdio.Capture.feed_text(bad)
+            assert session()? == "stopped"
+            assert inbox_names()? == ""
+        }
+    }
+}
+
+test "nothing happens before a proper greeting" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        seed_box()?
+        feed_put(sample_item(ITEM, "a.log", b"x"), b"x")
+        assert session()? == "error"
+        assert inbox_names()? == ""
+    }
+}
+
+test "a reply is handed only to its desk, until confirmed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        seed_box()?
+        std.sys.Fs.write("/fix.patch", b"patch")?
+        let box = open_home("/box")?
+        let mine = save_outgoing("/box", box, "/fix.patch", DESK, "desk", .Some(ITEM))?.item.id
+        let other = save_outgoing("/box", box, "/fix.patch", REPLY, "else", .Some(ITEM))?.item.id
+        feed_hello()
+        std.sys.Stdio.Capture.feed_text(to_line(Ask { op: "list" }))
+        std.sys.Stdio.Capture.feed_text(to_line(Ask { op: "get", id: other.clone() }))
+        std.sys.Stdio.Capture.feed_text(to_line(Ask { op: "get", id: "../../device.json" }))
+        std.sys.Stdio.Capture.feed_text(to_line(Ask { op: "ack", id: mine.clone() }))
+        std.sys.Stdio.Capture.feed_text(to_line(Ask { op: "list" }))
+        std.sys.Stdio.Capture.feed_text(to_line(Ask { op: "ack", id: mine.clone() }))
+        std.sys.Stdio.Capture.feed_text(to_line(Ask { op: "ack", id: other.clone() }))
+        assert session()? == "reply end refused refused ok end ok stopped"
+    }
+}
+
+// Power loss and disk errors
+
+layer InterruptedPut: std.sim.CutSweepTarget needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random
+} {
+    fn setup() fails { std.sys.IoError } { seed_box()? }
+    fn run() fails { std.sys.IoError } {
+        feed_hello()
+        feed_put(sample_item(ITEM, "a.log", b"hello"), b"hello")
+        let got = session() ?? "garbage"
+        // Unread input must not leak into the next run.
+        let rest = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut rest)? > 0 {}
+        if got != "ready stored" { fail std.sys.io(.Invalid, got) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        // Absent or whole, and sending it again always ends with one whole copy.
+        let now = inbox_names()?
+        if now != "" && now != "a.log" { return false }
+        run_again()? && inbox_names()? == "a.log"
+    }
+}
+
+priv fn run_again() -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let stored = inbox_names()? == "a.log"
+    let content: Vec<u8> = if stored { [] } else { b"hello" }
+    feed_hello()
+    feed_put(sample_item(ITEM, "a.log", b"hello"), content)
+    let got = session() ?? "garbage"
+    got == if stored { "stored" } else { "ready stored" }
+}
+
+test "a power cut anywhere while receiving leaves nothing or everything" {
+    provide {
+        std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live, InterruptedPut
+    } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 5
+        assert sweep.passed()
+    }
+}
+
+test "whatever the box called stored survives a power cut" {
+    for seed in 0..64 {
+        provide {
+            std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live
+        } {
+            seed_box()?
+            feed_hello()
+            feed_put(sample_item(ITEM, "a.log", b"hello"), b"hello")
+            assert session()? == "ready stored"
+            std.sim.Disk.crash(seed)
+            assert inbox_names()? == "a.log"
+        }
+    }
+}
+
+test "every single disk error is survived, even with a power cut after the retry" {
+    let failures: u64 = 0
+    for at in 1..10 {
+        for seed in 0..64 {
+            provide {
+                std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live
+            } {
+                seed_box()?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                feed_hello()
+                feed_put(sample_item(ITEM, "a.log", b"hello"), b"hello")
+                let first = session()?
+                assert first == "ready stored" || first == "ready failed"
+                if first == "ready failed" { failures += 1 }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert run_again()?
+                // The retry may only have found what the failed try left behind.
+                std.sim.Disk.crash(seed)
+                assert inbox_names()? == "a.log"
+            }
+        }
+    }
+    assert failures > 100
+}
+
+test "a full disk fails the item, keeps the conversation, and recovers" {
+    provide {
+        std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live
+    } {
+        seed_box()?
+        let big = [7u8; 4096]
+        let item = sample_item(ITEM, "big.bin", big)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 2000 })
+        feed_hello()
+        feed_put(item, big)
+        std.sys.Stdio.Capture.feed_text(to_line(Ask { op: "list" }))
+        assert session()? == "ready failed end"
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("out of space")
+        assert inbox_names()? == ""
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        feed_hello()
+        feed_put(item, big)
+        assert session()? == "ready stored"
+        assert inbox_names()? == "big.bin"
+    }
+}

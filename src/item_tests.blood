@@ -1,0 +1,88 @@
+namespace hako
+
+priv const DESK: str = "11111111-1111-4111-8111-111111111111"
+priv const BOX: str = "22222222-2222-4222-8222-222222222222"
+priv const ITEM: str = "33333333-3333-4333-8333-333333333333"
+
+/// An item from the desk to the box that holds `content`.
+priv fn sample_item(id: str, name: str, content: [u8]) -> Item {
+    Item {
+        v: LAYOUT,
+        id: id.clone(),
+        from: DESK,
+        from_name: "desk",
+        to: BOX,
+        to_name: "box",
+        name: name.clone(),
+        size: content.len(),
+        sha256: std.enc.hex_32(std.crypto.sha256(content)),
+        created: "1970-01-01T00:00:00Z",
+        expires: "1970-01-08T00:00:00Z",
+        reply_to: .None,
+    }
+}
+
+priv fn is_item(text: str) -> bool {
+    try {
+        let _ = parse_item(text)?
+        true
+    } catch {
+        Problem { .. } => false
+    }
+}
+
+test "file names are single safe components" {
+    for good in ["crash.log", "a b.txt", "crash lög 日本.bin", "..x", "-rf", "$$HOME;x"] {
+        assert is_file_name(good)
+    }
+    for bad in ["", ".", "..", "../x", "/etc/x", "a/b", "a\nb", "a\tb", "a\u{7f}b", "a\u{9b}b", "a\u{202e}b"] {
+        assert !is_file_name(bad)
+    }
+    let long = ""
+    for _ in 0..MAX_NAME { long.push("x") }
+    assert is_file_name(long)
+    long.push("x")
+    assert !is_file_name(long)
+}
+
+test "device names stay plain" {
+    assert is_device_name("box") && is_device_name("my-box_2.lan")
+    for bad in ["", ".x", "-x", "a b", "a/b", "é"] { assert !is_device_name(bad) }
+}
+
+test "an item survives its own text" {
+    let text = std.json.encode(sample_item(ITEM, "a \"b\" é.log", b"hi"))
+    let back = parse_item(text)?
+    assert back.name == "a \"b\" é.log" && back.size == 2 && back.reply_to.is_none()
+    assert std.json.encode(back) == text
+}
+
+test "every truncated item is refused" {
+    let text = std.json.encode(sample_item(ITEM, "a.log", b"hi"))
+    for n in 0..text.len() { assert !is_item(text[0..n]) }
+}
+
+test "invalid items are refused" {
+    let good = sample_item(ITEM, "a.log", b"hi")
+    assert is_item(std.json.encode(good))
+    assert !is_item(std.json.encode(Item { v: 2, ..good.clone() }))
+    assert !is_item(std.json.encode(Item { id: "AAAAAAAA-3333-4333-8333-333333333333", ..good.clone() }))
+    assert !is_item(std.json.encode(Item { id: "../../etc", ..good.clone() }))
+    assert !is_item(std.json.encode(Item { name: "../x", ..good.clone() }))
+    assert !is_item(std.json.encode(Item { size: MAX_FILE + 1, ..good.clone() }))
+    assert !is_item(std.json.encode(Item { sha256: "abc", ..good.clone() }))
+    assert !is_item(std.json.encode(Item { expires: "soon", ..good.clone() }))
+    assert !is_item(std.json.encode(Item { reply_to: .Some("x"), ..good.clone() }))
+    assert !is_item(std.json.encode(good).replace("\"v\":1", "\"v\":1,\"extra\":true"))
+}
+
+test "expiry starts exactly at its time" {
+    let item = sample_item(ITEM, "a.log", b"hi")
+    let end = std.time.parse_rfc3339(item.expires)?.ns
+    assert !item.is_expired(std.time.Timestamp { ns: end - 1 })
+    assert item.is_expired(std.time.Timestamp { ns: end })
+}
+
+test "text from elsewhere prints on one harmless line" {
+    assert printable("a\u{1b}[31mb\nc") == "a?[31mb?c"
+}

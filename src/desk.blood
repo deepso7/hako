@@ -1,0 +1,518 @@
+namespace hako
+
+pub const PATIENCE_NS: u64 = 30_000_000_000
+priv const MAX_REPLIES: u64 = 10_000
+
+/// The conversation cannot go on. Whatever was in flight is settled by a later sync.
+pub struct Lost {
+    pub reason: str
+}
+
+/// How a command went overall, which decides its exit code.
+@derive(Copy)
+pub struct Tally {
+    pub failed: bool = false
+    pub waiting: bool = false
+}
+
+pub fn Tally.exit_code(t: Tally) -> u8 {
+    if t.failed { 1 } else if t.waiting { 3 } else { 0 }
+}
+
+/// What to do with a peer once it has proved to be the enrolled device.
+pub struct Errand {
+    pub home: str
+    pub peer: Peer
+    pub push: Vec<Entry>
+    pub collect: bool
+}
+
+/// Prints one line. The transfer matters more than the message when the reader has gone away.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$line\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => complain("could not print a message: ${kind.message()}")
+    }
+}
+
+pub fn complain(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hako: $line")
+}
+
+/// The box side of a conversation with a second Hako folder on this machine.
+pub fn local_box(program: str, address: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "stdio")
+    cmd.env = .Some(["HAKO_HOME=$address"])
+    cmd
+}
+
+// The link: a child process, and the bytes it sent that nobody has read yet
+
+pub struct Link {
+    pub buf: std.bytes.Bytes
+    pub patience_ns: u64
+    /// Whether the peer proved to be the enrolled device.
+    pub greeted: bool = false
+    pub wrong_device: bool = false
+}
+
+/// Waits for more bytes from the child, for as long as the link's patience lasts.
+priv fn fill(mut c: std.sys.IoChild, mut link: Link) fails { Lost } {
+    let n = try {
+        c.read_stdout_within(mut link.buf, link.patience_ns)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => fail Lost { reason: "it stopped answering" }
+        std.sys.IoError { kind, .. } => fail Lost { reason: kind.message() }
+    }
+    if n == 0 { fail Lost { reason: "" } }
+}
+
+priv fn hear(mut c: std.sys.IoChild, mut link: Link) -> Answer fails { Lost } {
+    while true {
+        let line = try {
+            take_line(mut link.buf)?
+        } catch {
+            Problem { .. } => fail Lost { reason: unexpected(link.buf) }
+        }
+        if line is .Some(got) {
+            return try {
+                std.json.decode_bytes<Answer>(got)?
+            } catch {
+                std.json.Bad { .. } => fail Lost { reason: unexpected(got) }
+            }
+        }
+        fill(mut c, mut link)?
+    }
+    fail Lost { reason: "" }
+}
+
+priv fn unexpected(got: std.bytes.Bytes) -> str {
+    let n = if got.len() > 60 { 60 } else { got.len() }
+    "unexpected reply: ${printable(std.text.from_utf8_lossy(got.view_range(0, n)))}"
+}
+
+/// Writes everything, giving up when the child accepts nothing for the link's patience.
+priv fn tell_bytes(mut c: std.sys.IoChild, link: Link, bytes: [u8]) needs { std.sys.Clock } fails { Lost } {
+    let at: u64 = 0
+    let since = std.sys.Clock.now()
+    while at < bytes.len() {
+        let n = try {
+            c.write_some(bytes[at..])?
+        } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => 0
+            std.sys.IoError { kind, .. } if kind is .BrokenPipe => fail Lost { reason: "" }
+            std.sys.IoError { kind, .. } => fail Lost { reason: kind.message() }
+        }
+        if n > 0 {
+            at += n
+            since = std.sys.Clock.now()
+            continue
+        }
+        if std.sys.Clock.now() - since > link.patience_ns { fail Lost { reason: "it stopped reading" } }
+        // Also keeps the child's own output moving, so neither side waits for the other.
+        let _ = try {
+            c.wait_within(1_000_000)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Lost { reason: kind.message() }
+        }
+    }
+}
+
+priv fn tell(mut c: std.sys.IoChild, link: Link, ask: Ask) needs { std.sys.Clock } fails { Lost } {
+    tell_bytes(mut c, link, std.bytes.of_str(to_line(ask)))?
+}
+
+/// The last thing the child wrote to standard error, which usually says why it stopped.
+priv fn last_words(mut c: std.sys.IoChild) -> str {
+    let err = std.bytes.Bytes.new()
+    while err.len() < MAX_LINE {
+        let n = try { c.read_stderr_within(mut err, 1_000_000_000)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    let text = std.text.from_utf8_lossy(err.view_of()).trim()
+    let last = ""
+    for line in text.lines() {
+        if !line.trim().is_empty() { last = line.trim() }
+    }
+    if last.starts_with("hako: ") { last = last[6..].clone() }
+    printable(last)
+}
+
+/// Says hello and learns who answered. `expected` is the pinned ID, or empty while enrolling.
+priv fn greet(mut c: std.sys.IoChild, mut link: Link, device: Device, expected: str) -> Answer
+    needs { std.sys.Clock } fails { Lost } {
+    tell(mut c, link, Ask { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
+    let hello = hear(mut c, mut link)?
+    if hello.op == "error" { fail Lost { reason: printable(hello.reason) } }
+    if hello.op != "hello" || !is_id(hello.id) || !is_device_name(hello.name) {
+        fail Lost { reason: "unexpected reply to the greeting" }
+    }
+    if hello.v != PROTOCOL { fail Lost { reason: "unsupported protocol version" } }
+    if !expected.is_empty() && hello.id != expected {
+        link.wrong_device = true
+        fail Lost { reason: "a different device answered" }
+    }
+    link.greeted = true
+    hello
+}
+
+/// Starts the peer, checks who it is, runs the errand and always cleans up the child.
+pub fn converse(
+    cmd: std.sys.Command, device: Device, expected: str, errand: Option<Errand>, mut link: Link, mut tally: Tally,
+) -> Answer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Lost } {
+    let c = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Lost { reason: "could not start ${cmd.program}: ${kind.message()}" }
+    }
+    let result: Result<Answer, str> = try {
+        let hello = greet(mut c, mut link, device, expected)?
+        if errand is .Some(e) {
+            for entry in e.push {
+                push_item(mut c, mut link, e, entry, mut tally)?
+            }
+            if e.collect { collect(mut c, mut link, device, e, mut tally)? }
+        }
+        .Ok(hello)
+    } catch {
+        Lost { reason } => .Err(reason)
+    }
+    c.close_stdin()
+    match result {
+        .Ok(hello) => {
+            let _ = try { c.wait_within(5_000_000_000)?.is_some() } catch { std.sys.IoError { .. } => false }
+            std.sys.IoChild.abort(move c)
+            hello.clone()
+        }
+        .Err(reason) => {
+            let words = if reason.is_empty() { last_words(mut c) } else { reason.clone() }
+            std.sys.IoChild.abort(move c)
+            fail Lost { reason: if words.is_empty() { "the connection closed" } else { words } }
+        }
+    }
+}
+
+// Sending
+
+priv fn local_reason(what: str, kind: std.sys.IoKind) -> str { "$what: ${storage_reason(kind)}" }
+
+/// Offers one item. Only trouble with the conversation itself fails; trouble with this item is
+/// reported and the next one gets its turn.
+priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entry, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Lost } {
+    let item = entry.item
+    let to = e.peer.name
+    try {
+        let fd = std.sys.Fs.open(item_file(e.home, .Out, item), .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)?.len != item.size { fail Problem { text: "the saved copy is damaged" } }
+
+        tell(mut c, link, Ask { op: "put", item: entry.text.clone() })?
+        let first = hear(mut c, mut link)?
+        let last = if first.op == "ready" && first.id == item.id {
+            mark_offered(e.home, item.id)?
+            stream_file(mut c, link, fd, item.size)?
+            hear(mut c, mut link)?
+        } else {
+            first.clone()
+        }
+        match last.op {
+            "stored" if last.id == item.id => {
+                save_receipt(e.home, item.id, true, "")?
+                say("Delivered ${item.name} to $to")
+            }
+            "refused" => {
+                save_receipt(e.home, item.id, false, last.reason)?
+                complain("$to refused ${item.name}: ${printable(last.reason)}")
+                tally.failed = true
+            }
+            "failed" => {
+                note_attempt(e.home, item.id, false, last.reason)?
+                say("Waiting: $to did not confirm ${item.name} (${printable(last.reason)})")
+                tally.waiting = true
+            }
+            _ => fail Lost { reason: "unexpected reply: ${printable(last.op)}" }
+        }
+    } catch {
+        Lost { reason } => fail Lost { reason }
+        Problem { text } => {
+            complain("${item.name} was not sent: $text")
+            tally.failed = true
+        }
+        std.sys.IoError { kind, .. } => {
+            complain(local_reason("${item.name} was not sent", kind))
+            tally.failed = true
+        }
+    }
+}
+
+/// Saved before the first byte leaves: after a crash this is what separates "waiting" from "may have
+/// arrived". The peer is already waiting for bytes, so failing here ends the conversation too.
+priv fn mark_offered(home: str, id: str) needs { std.sys.Fs } fails { Lost } {
+    try {
+        note_attempt(home, id, true, "")?
+    } catch {
+        Problem { text } => fail Lost { reason: text }
+        std.sys.IoError { kind, .. } => fail Lost { reason: local_reason("could not save the state", kind) }
+    }
+}
+
+/// A local failure part way through leaves the peer waiting for bytes, so it ends the conversation.
+priv fn stream_file(mut c: std.sys.IoChild, link: Link, fd: std.os.Fd, size: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { Lost } {
+    let left = size
+    let chunk = std.bytes.Bytes.new()
+    while left > 0 {
+        chunk.clear()
+        let n = try {
+            std.sys.Fs.read_some_max(fd, mut chunk, if left < CHUNK { left } else { CHUNK })?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Lost { reason: local_reason("could not read the saved copy", kind) }
+        }
+        if n == 0 { fail Lost { reason: "the saved copy ended early" } }
+        tell_bytes(mut c, link, chunk)?
+        left -= n
+    }
+}
+
+// Collecting
+
+priv fn collect(mut c: std.sys.IoChild, mut link: Link, device: Device, e: Errand, mut tally: Tally)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Lost } {
+    tell(mut c, link, Ask { op: "list" })?
+    let offers: Vec<Answer> = []
+    while true {
+        let a = hear(mut c, mut link)?
+        if a.op == "end" { break }
+        if a.op != "reply" || offers.len() == MAX_REPLIES { fail Lost { reason: "unexpected reply to list" } }
+        offers.push(a)
+    }
+    for offer in offers {
+        try {
+            collect_one(mut c, mut link, device, e, offer, mut tally)?
+        } catch {
+            Lost { reason } => fail Lost { reason }
+            Problem { text } => {
+                complain("ignored a reply from ${e.peer.name}: $text")
+                tally.failed = true
+            }
+            std.sys.IoError { kind, .. } => {
+                complain(local_reason("could not save a reply, which stays on ${e.peer.name}", kind))
+                tally.failed = true
+            }
+        }
+    }
+}
+
+/// A box may only answer what this desk sent to that same box. Returns the item it answers.
+pub fn check_reply(home: str, device: Device, peer: Peer, item: Item) -> Item
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if item.from != peer.id || item.to != device.id {
+        fail Problem { text: "it is addressed between different devices" }
+    }
+    let .Some(id) = item.reply_to else { fail Problem { text: "it does not answer anything" } }
+    let original = try {
+        load_entry(home, .Out, id)?
+    } catch {
+        Problem { .. } => fail Problem { text: "it answers an item this device did not send" }
+        _ => ?
+    }
+    if original.item.to != peer.id { fail Problem { text: "it answers an item sent to a different device" } }
+    original.item.clone()
+}
+
+priv fn collect_one(
+    mut c: std.sys.IoChild, mut link: Link, device: Device, e: Errand, offer: Answer, mut tally: Tally,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Lost, std.sys.IoError, Problem } {
+    let from = e.peer.name
+    let item = parse_item(offer.item)?
+    let original = check_reply(e.home, device, e.peer, item)?
+    if confirm_stored(e.home, .In, item.id, offer.item)? {
+        // An earlier confirmation was lost.
+        acknowledge(mut c, mut link, item.id)?
+        say("$from: confirmed ${item.name}, which was already here")
+        return
+    }
+    if offer.expired {
+        if first_notice(e.home, item.id)? {
+            say("$from: ${item.name}, reply to ${original.name}, expired before it was collected")
+            if !offer.path.is_empty() { say("  it is still on $from at ${printable(offer.path)}") }
+            tally.failed = true
+        }
+        return
+    }
+    tell(mut c, link, Ask { op: "get", id: item.id.clone() })?
+    let a = hear(mut c, mut link)?
+    if a.op == "refused" { fail Problem { text: "$from could not hand over ${item.name}: ${printable(a.reason)}" } }
+    if a.op != "item" || a.item != offer.item { fail Lost { reason: "unexpected reply to get" } }
+
+    let left = item.size
+    let unsaved: Option<std.sys.IoError> = .None
+    let bad: Option<Problem> = .None
+    try {
+        receive_reply(mut c, mut link, e.home, item, offer.item, mut left)?
+    } catch {
+        std.sys.IoError { kind, path } => unsaved = .Some(std.sys.IoError { kind, path })
+        Problem { text } => bad = .Some(Problem { text })
+        _ => ?
+    }
+    // Read past the rest so the next reply can still be collected.
+    let skipped = std.bytes.Bytes.new()
+    while left > 0 {
+        skipped.clear()
+        left -= hear_bytes(mut c, mut link, left, mut skipped)?
+    }
+    if unsaved is .Some(err) { fail err.clone() }
+    if bad is .Some(problem) { fail problem.clone() }
+    say("$from: received ${item.name}, reply to ${original.name}")
+    say("  ${item_file(e.home, .In, item)}")
+    acknowledge(mut c, mut link, item.id)?
+}
+
+priv fn receive_reply(
+    mut c: std.sys.IoChild, mut link: Link, home: str, item: Item, text: str, mut left: u64,
+) needs { std.sys.Fs, std.sys.Random } fails { Lost, std.sys.IoError, Problem } {
+    let dir = new_stage(home)?
+    errdefer { let _ = drop_stage(dir) }
+    let content = stage_content(dir, item.name) { mut chunk =>
+        let n = hear_bytes(mut c, mut link, left, mut chunk)?
+        left -= n
+        n
+    }?
+    if content.size != item.size || content.sha256 != item.sha256 {
+        fail Problem { text: "${item.name} arrived damaged" }
+    }
+    let _ = publish(home, .In, dir, item, text)?
+}
+
+/// Takes up to `left` bytes of content from the link.
+priv fn hear_bytes(mut c: std.sys.IoChild, mut link: Link, left: u64, mut out: std.bytes.Bytes) -> u64 fails { Lost } {
+    if left == 0 { return 0 }
+    if link.buf.is_empty() { fill(mut c, mut link)? }
+    take_some(mut link.buf, left, mut out)
+}
+
+priv fn acknowledge(mut c: std.sys.IoChild, mut link: Link, id: str) needs { std.sys.Clock } fails { Lost } {
+    tell(mut c, link, Ask { op: "ack", id: id.clone() })?
+    let a = hear(mut c, mut link)?
+    if a.op != "ok" || a.id != id { fail Lost { reason: "unexpected reply to ack" } }
+}
+
+// Whole commands
+
+/// Unsettled items for `to`, telling the user once about each one that has expired.
+priv fn pending(home: str, to: str, only: Option<str>, mut tally: Tally) -> Vec<Entry>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let out: Vec<Entry> = []
+    for e in list_entries(home, .Out)?.entries {
+        if e.item.to != to || e.item.reply_to is .Some(_) { continue }
+        if only is .Some(id) && id != e.item.id { continue }
+        try {
+            match item_state(home, e.item)? {
+                .Delivered | .Refused { .. } => {}
+                .Waiting { .. } | .Unknown { .. } => out.push(e.clone())
+                .Expired(offered) => {
+                    if first_notice(home, e.item.id)? {
+                        let maybe = if offered { "; it may have arrived earlier" } else { "" }
+                        say("${e.item.name} expired before ${e.item.to_name} confirmed it$maybe. Your copy is kept")
+                        tally.failed = true
+                    }
+                }
+            }
+        } catch {
+            Problem { text } => {
+                complain("${e.item.name}: $text")
+                tally.failed = true
+            }
+            _ => ?
+        }
+    }
+    out
+}
+
+/// Contacts one peer: delivers what is unsettled, or just the item `only`, and collects replies.
+pub fn contact(home: str, device: Device, peer: Peer, cmd: std.sys.Command, only: Option<str>, patience_ns: u64) -> Tally
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, Problem } {
+    let tally = Tally {}
+    let items = pending(home, peer.id, only, mut tally)?
+    if !peer.send && items.len() > 0 {
+        say("Waiting: sending to ${peer.name} is not allowed, so ${items.len()} item(s) stay here")
+        tally.waiting = true
+        items = []
+    }
+    let collect = peer.back && only is .None
+    if items.is_empty() && !collect { return tally }
+
+    let errand = Errand { home: home.clone(), peer: peer.clone(), push: items.clone(), collect }
+    let link = Link { buf: std.bytes.Bytes.new(), patience_ns }
+    let lost: Option<str> = try {
+        let _ = converse(cmd, device, peer.id, .Some(errand), mut link, mut tally)?
+        .None
+    } catch {
+        Lost { reason } => .Some(reason)
+    }
+    let .Some(reason) = lost else { return tally }
+
+    let what = if link.wrong_device {
+        "this is not the ${peer.name} you enrolled, so nothing was sent"
+    } else if link.greeted {
+        "lost contact with ${peer.name} ($reason)"
+    } else {
+        "could not reach ${peer.name} ($reason)"
+    }
+    if link.wrong_device {
+        complain(what)
+        tally.failed = true
+    } else {
+        say("Waiting: $what")
+        tally.waiting = true
+    }
+    for e in items {
+        match item_state(home, e.item)? {
+            .Waiting { .. } => {
+                note_attempt(home, e.item.id, false, what)?
+                say("  ${e.item.name} is saved and waiting")
+            }
+            .Unknown { .. } => {
+                note_attempt(home, e.item.id, false, what)?
+                say("  ${e.item.name} may have arrived; the next sync will check")
+            }
+            _ => {}
+        }
+    }
+    tally
+}
+
+pub fn sync_all(home: str, program: str) -> Tally
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, Problem } {
+    let device = open_home(home)?
+    clear_stale_stages(home)?
+    let total = Tally {}
+    let peers = list_peers(home)?
+    for peer in peers {
+        let t = contact(home, device, peer, local_box(program, peer.address), .None, PATIENCE_NS)?
+        total.failed = total.failed || t.failed
+        total.waiting = total.waiting || t.waiting
+    }
+    let sent = list_entries(home, .Out)?
+    for e in sent.entries {
+        if e.item.reply_to is .Some(_) || peers.any({ p => p.id == e.item.to }) { continue }
+        match item_state(home, e.item)? {
+            .Waiting { .. } | .Unknown { .. } => {
+                say("Waiting: ${e.item.to_name} is not enrolled, so ${e.item.name} was not sent")
+                total.waiting = true
+            }
+            _ => {}
+        }
+    }
+    for text in sent.damaged {
+        complain("damaged item $text")
+        total.failed = true
+    }
+    total
+}

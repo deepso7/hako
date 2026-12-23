@@ -1,0 +1,277 @@
+namespace hako
+
+/// Sends files to your other machines and brings the results back.
+@derive(cli.Command)
+@cli.Command(
+    name: "hako", version: "0.1.0", about: "Sends files to your other machines and brings the results back",
+    after_help: "Start with \"hako init --name NAME\". The folder is $$HAKO_HOME, or ~/.local/share/hako.",
+)
+pub enum Hako {
+    /// Lists items and their last known state
+    @cli.Command(root: true)
+    Status
+    /// Sets up the Hako folder on this machine
+    Init {
+        /// What other machines call this one
+        name: str
+    }
+    /// Enrols or removes another machine
+    Peer { action: PeerCommand }
+    /// Saves a copy of a file and delivers it
+    Send {
+        @cli.Command(positional: true, complete: "files")
+        file: str
+        /// The enrolled machine to send to
+        to: str
+    }
+    /// Retries unsettled items and collects replies
+    Sync
+    /// Lists received items with their paths
+    Inbox
+    /// Saves a reply to a received item
+    Back {
+        /// The item's ID, or at least its first 8 characters
+        @cli.Command(positional: true)
+        id: str
+        @cli.Command(positional: true, complete: "files")
+        file: str
+    }
+    /// Speaks the Hako protocol. Started by the other side
+    @cli.Command(hidden: true)
+    Stdio
+}
+
+@derive(cli.Command)
+pub enum PeerCommand {
+    /// Contacts a machine, shows its ID and enrols it once you agree
+    Add {
+        @cli.Command(positional: true)
+        name: str
+        /// Another Hako folder on this machine
+        @cli.Command(value_name: "PATH", complete: "dirs")
+        local: str
+        /// What to permit: "send", "return" or both
+        @cli.Command(value_name: "send,return", delimiter: ",")
+        allow: Vec<str>
+    }
+    /// Stops all contact with a machine
+    Remove {
+        @cli.Command(positional: true)
+        name: str
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    std.sys.Process.ignore_sigpipe()
+    cli.run<Hako> { command =>
+        try {
+            run(command)?
+        } catch {
+            Problem { text } => {
+                complain(text)
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                complain("${printable(path)}: ${storage_reason(kind)}")
+                1
+            }
+        }
+    }
+}
+
+priv fn home_path() -> str needs { std.sys.Env } fails { Problem } {
+    if std.sys.Env.var("HAKO_HOME") is .Some(path) && !path.is_empty() {
+        return if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    }
+    let .Some(user) = std.sys.home_dir() else { fail Problem { text: "HOME is not set" } }
+    "$user/.local/share/hako"
+}
+
+priv fn run(command: Hako) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Problem } {
+    let home = home_path()?
+    match command {
+        .Status => status(home)?,
+        .Init(name) => {
+            let device = init_home(home, name)?
+            say("Set up $home as ${device.name}")
+            say("ID ${device.id}")
+            0
+        }
+        .Peer(.Add { name, local, allow }) => peer_add(home, name, local, allow)?,
+        .Peer(.Remove(name)) => {
+            let _ = open_home(home)?
+            remove_peer(home, name)?
+            say("Removed $name")
+            0
+        }
+        .Send { file, to } => send(home, file, to)?,
+        .Sync => sync_all(home, std.sys.Process.self_path()?)?.exit_code(),
+        .Inbox => inbox(home)?,
+        .Back { id, file } => back(home, id, file)?,
+        .Stdio => {
+            serve(home)?
+            0
+        }
+    }
+}
+
+priv fn send(home: str, file: str, to: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Problem } {
+    let device = open_home(home)?
+    let peer = find_peer(home, to)?
+    if !peer.send { fail Problem { text: "sending to ${peer.name} is not allowed. Nothing was saved" } }
+    let program = std.sys.Process.self_path()?
+    let e = save_outgoing(home, device, file, peer.id, peer.name, .None)?
+    say("Saved ${summary(e.item)}")
+    let t = contact(home, device, peer, local_box(program, peer.address), .Some(e.item.id.clone()), PATIENCE_NS)?
+    if t.waiting { say("Run \"hako sync\" to try again. Expires ${day_text(e.item.expires)}") }
+    t.exit_code()
+}
+
+priv fn back(home: str, id: str, file: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
+    let device = open_home(home)?
+    let original = find_received(home, id)?.item
+    if original.reply_to is .Some(_) { fail Problem { text: "${original.name} is itself a reply" } }
+    let e = save_outgoing(home, device, file, original.from, original.from_name, .Some(original.id.clone()))?
+    say("Saved ${summary(e.item)}, reply to ${original.name}")
+    say("Waiting for ${original.from_name} to collect it")
+    0
+}
+
+priv fn summary(item: Item) -> str {
+    "${short_id(item.id)}  ${item.name}  ${size_text(item.size)}"
+}
+
+priv fn status(home: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let device = open_home(home)?
+    let sent = list_entries(home, .Out)?
+    let received = list_entries(home, .In)?
+    if sent.entries.is_empty() && received.entries.is_empty() { say("${device.name} has no items yet") }
+    for e in sent.entries {
+        let to = e.item.to_name
+        let state = match item_state(home, e.item)? {
+            .Delivered => if e.item.reply_to is .Some(_) { "collected" } else { "delivered" }
+            .Refused(reason) => "refused: $reason"
+            .Expired(offered) => if offered { "expired; may have arrived" } else { "expired" }
+            .Unknown(error) => {
+                let why = if error.is_empty() { "" } else { " ($error)" }
+                "unknown: may have arrived$why; run \"hako sync\" to check"
+            }
+            .Waiting(error) => if e.item.reply_to is .Some(_) {
+                "waiting for $to to collect it"
+            } else if error.is_empty() {
+                "waiting"
+            } else {
+                "waiting: $error"
+            }
+        }
+        say("${summary(e.item)}  to $to  $state")
+    }
+    for e in received.entries {
+        say("${summary(e.item)}  from ${e.item.from_name}  received${answers(home, e.item)}")
+    }
+    report_damaged(sent, received)
+}
+
+/// Names the item a reply belongs to, when this device still has it.
+priv fn answers(home: str, item: Item) -> str needs { std.sys.Fs } {
+    let .Some(id) = item.reply_to else { return "" }
+    let original = try {
+        load_entry(home, .Out, id)?.item.name.clone()
+    } catch {
+        Problem { .. } => short_id(id)
+        std.sys.IoError { .. } => short_id(id)
+    }
+    ", reply to $original"
+}
+
+priv fn inbox(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let _ = open_home(home)?
+    let received = list_entries(home, .In)?
+    if received.entries.is_empty() { say("Nothing received yet") }
+    for e in received.entries {
+        say("${summary(e.item)}  from ${e.item.from_name}${answers(home, e.item)}")
+        say("  ${item_file(home, .In, e.item)}")
+    }
+    report_damaged(received, Listing { entries: [], damaged: [] })
+}
+
+priv fn report_damaged(a: Listing, b: Listing) -> u8 needs { std.sys.Stdio } {
+    for text in a.damaged { complain("damaged item $text") }
+    for text in b.damaged { complain("damaged item $text") }
+    if a.damaged.is_empty() && b.damaged.is_empty() { 0 } else { 1 }
+}
+
+priv fn peer_add(home: str, name: str, local: str, allow: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Problem } {
+    let device = open_home(home)?
+    if !is_device_name(name) {
+        fail Problem { text: "a name may use letters, digits, '.', '_' and '-', up to 64 characters" }
+    }
+    if allow.is_empty() {
+        complain("say what to permit: --allow send, --allow return or --allow send,return")
+        return 2
+    }
+    for a in allow {
+        if a != "send" && a != "return" {
+            complain("--allow takes \"send\", \"return\" or \"send,return\"")
+            return 2
+        }
+    }
+    let address = try {
+        std.sys.Fs.resolve(local)?
+    } catch {
+        std.sys.IoError { .. } => fail Problem { text: "there is no folder at ${printable(local)}" }
+    }
+    let link = Link { buf: std.bytes.Bytes.new(), patience_ns: PATIENCE_NS }
+    let tally = Tally {}
+    let hello = try {
+        converse(local_box(std.sys.Process.self_path()?, address), device, "", .None, mut link, mut tally)?
+    } catch {
+        Lost { reason } => fail Problem { text: "could not reach $name ($reason). Nothing was enrolled" }
+        _ => ?
+    }
+    if hello.id == device.id { fail Problem { text: "that is this device's own folder" } }
+    let peer = Peer {
+        v: LAYOUT,
+        name: name.clone(),
+        id: hello.id.clone(),
+        transport: "local",
+        address,
+        send: allow.contains("send"),
+        back: allow.contains("return"),
+    }
+    say("${hello.name} answered with ID ${hello.id}")
+    let resumed: u64 = 0
+    for e in list_entries(home, .Out)?.entries {
+        if e.item.to != peer.id || e.item.reply_to is .Some(_) { continue }
+        match item_state(home, e.item)? {
+            .Waiting { .. } | .Unknown { .. } => resumed += 1
+            _ => {}
+        }
+    }
+    if resumed > 0 { say("$resumed unsettled item(s) will be sent to it on the next sync") }
+    std.sys.Stdio.write_out("Enrol it as $name? [y/N] ")?
+    if !read_yes()? {
+        say("Nothing was enrolled")
+        return 1
+    }
+    save_peer(home, peer)?
+    say("Enrolled $name")
+    0
+}
+
+priv fn read_yes() -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let typed = std.bytes.Bytes.new()
+    while typed.len() < 64 && std.bytes.find_byte(typed.view_of(), 0, typed.len(), '\n') == typed.len() {
+        if std.sys.Stdio.read_in_max(mut typed, 64)? == 0 { break }
+    }
+    let word = std.text.from_utf8_lossy(typed.view_of()).trim()
+    word == "y" || word == "Y" || word == "yes"
+}
