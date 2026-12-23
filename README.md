@@ -67,7 +67,7 @@ box: received fix.patch, reply to crash.log
 ## What to expect
 
 - **Retries are safe.** An item can be sent many times and is stored once. If contact is lost mid-transfer, run `hako sync` again.
-- **Uncertainty is shown.** If contact is lost after a file was offered, its state is "may have arrived" until the next sync settles it.
+- **Uncertainty is shown.** If a transfer fails after a file was offered, its state is "may have arrived" until the next sync settles it.
 - **Received files are inert.** They are never opened or run, and are saved without execute permission.
 - **One regular file per item, up to 100 MiB.** No folders yet.
 - **Nothing happens in the background.** Items move only when you run `send` or `sync`.

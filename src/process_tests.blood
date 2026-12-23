@@ -606,3 +606,59 @@ test "disk errors, a full disk and power cuts on the desk never lose a reply" {
         }?
     }
 }
+
+test "a box that cannot check its copy leaves the item unknown, not waiting" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            std.sys.Fs.write("$root/f", b"content")?
+            assert run_hako("$root/desk", ["send", "$root/f", "--to", "box"], "")?.code == 0
+            let item = list_entries("$root/desk", .Out)?.entries[0].item.clone()
+            // The receipt was lost, and now the box cannot read what it stored.
+            std.sys.Fs.remove("${item_dir("$root/desk", .Out, item.id)}/receipt.json")?
+            let record = "${item_dir("$root/box", .In, item.id)}/item.json"
+            std.sys.Fs.rename(record, "$root/record")?
+            std.sys.Fs.create_dir_mode(record, 448)?
+            assert run_hako("$root/desk", ["sync"], "")?.code == 3
+            let status = run_hako("$root/desk", [], "")?.out
+            assert status.contains("unknown: may have arrived (") && status.contains("directory")
+            let late = Item { expires: item.created.clone(), ..item.clone() }
+            assert item_state("$root/desk", late)? is .Expired(true)
+            std.sys.Fs.remove_tree(record)?
+            std.sys.Fs.rename("$root/record", record)?
+            assert run_hako("$root/desk", ["sync"], "")?.code == 0
+            assert check_side("$root/box", .In)? == 1
+        }?
+    }
+}
+
+test "one unreadable reply does not hold back the others" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let id = saved_id(run_hako("$root/desk", ["send", "$root/f", "--to", "box"], "")?)
+            for _ in 0..2 { assert run_hako("$root/box", ["back", id.clone(), "$root/f"], "")?.code == 0 }
+            // Replies are handed over in this order, so the broken one comes first.
+            let first = list_entries("$root/box", .Out)?.entries[0].item.clone()
+            std.sys.Fs.remove(item_file("$root/box", .Out, first))?
+            let r = run_hako("$root/desk", ["sync"], "")?
+            assert r.code == 1 && r.out.contains("received f") && r.err.contains("could not hand over f")
+            assert !r.err.contains(root)
+            assert check_side("$root/desk", .In)? == 1
+            assert read_receipt("$root/box", first.id)?.is_none()
+        }?
+    }
+}
+
+test "a folder can be named without a path" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            let cmd = hako_command("box", ["init", "--name", "box"])
+            std.sys.in_dir(mut cmd, root)
+            let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            assert std.sys.IoChild.close(move c)?.status is .Code(0)
+            assert open_home("$root/box")?.name == "box"
+        }?
+    }
+}

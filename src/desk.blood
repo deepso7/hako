@@ -230,8 +230,8 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
                 tally.failed = true
             }
             "failed" => {
-                note_attempt(e.home, item.id, .Some(false), last.reason)?
-                say("Waiting: $to could not store ${item.name} (${printable(last.reason)})")
+                note_attempt(e.home, item.id, false, last.reason)?
+                say("Waiting: $to did not confirm ${item.name} (${printable(last.reason)})")
                 tally.waiting = true
             }
             _ => fail Lost { reason: "unexpected reply: ${printable(last.op)}" }
@@ -253,7 +253,7 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
 /// arrived". The peer is already waiting for bytes, so failing here ends the conversation too.
 priv fn mark_offered(home: str, id: str) needs { std.sys.Fs } fails { Lost } {
     try {
-        note_attempt(home, id, .Some(true), "")?
+        note_attempt(home, id, true, "")?
     } catch {
         Problem { text } => fail Lost { reason: text }
         std.sys.IoError { kind, .. } => fail Lost { reason: local_reason("could not save the state", kind) }
@@ -474,11 +474,11 @@ pub fn contact(home: str, device: Device, peer: Peer, cmd: std.sys.Command, only
     for e in items {
         match item_state(home, e.item)? {
             .Waiting { .. } => {
-                note_attempt(home, e.item.id, .None, what)?
+                note_attempt(home, e.item.id, false, what)?
                 say("  ${e.item.name} is saved and waiting")
             }
             .Unknown { .. } => {
-                note_attempt(home, e.item.id, .None, what)?
+                note_attempt(home, e.item.id, false, what)?
                 say("  ${e.item.name} may have arrived; the next sync will check")
             }
             _ => {}

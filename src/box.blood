@@ -180,15 +180,34 @@ priv fn serve_get(home: str, desk: str, id: str)
             answer(Answer { op: "refused", reason })?
             return
         }
-        _ => ?
+        std.sys.IoError { kind, .. } => {
+            answer(Answer { op: "refused", id: id.clone(), reason: storage_reason(kind) })?
+            return
+        }
     }
     if e.item.is_expired(std.sys.Clock.wall()) {
         answer(Answer { op: "refused", id: id.clone(), reason: "the reply expired" })?
         return
     }
-    let fd = std.sys.Fs.open(item_file(home, .Out, e.item), .ReadNonBlockNoFollow)?
+    // Trouble found before `item` is answered concerns this reply only, not the conversation.
+    let fd = try {
+        std.sys.Fs.open(item_file(home, .Out, e.item), .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            answer(Answer { op: "refused", id: id.clone(), reason: storage_reason(kind) })?
+            return
+        }
+    }
     defer std.sys.Fs.close_quiet(move fd)
-    if std.sys.Fs.stat_fd(fd)?.len != e.item.size {
+    let size = try {
+        std.sys.Fs.stat_fd(fd)?.len
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            answer(Answer { op: "refused", id: id.clone(), reason: storage_reason(kind) })?
+            return
+        }
+    }
+    if size != e.item.size {
         answer(Answer { op: "refused", id: id.clone(), reason: "the saved copy is damaged" })?
         return
     }

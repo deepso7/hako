@@ -158,7 +158,10 @@ priv fn status(home: str) -> u8
             .Delivered => if e.item.reply_to is .Some(_) { "collected" } else { "delivered" }
             .Refused(reason) => "refused: $reason"
             .Expired(offered) => if offered { "expired; may have arrived" } else { "expired" }
-            .Unknown { .. } => "unknown: may have arrived; run \"hako sync\" to check"
+            .Unknown(error) => {
+                let why = if error.is_empty() { "" } else { " ($error)" }
+                "unknown: may have arrived$why; run \"hako sync\" to check"
+            }
             .Waiting(error) => if e.item.reply_to is .Some(_) {
                 "waiting for $to to collect it"
             } else if error.is_empty() {
