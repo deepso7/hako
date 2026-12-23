@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      BLOOD_CC: /usr/lib/llvm-21/bin/clang
+      # Run the verified download below; never fetch another version.
+      BLOOD_TOOLCHAIN: local
+      BLOOD_TOOLCHAIN_AUTO: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No caches: Blood 0.0.x can reuse stale objects and test results.
+      - name: Download Blood
+        working-directory: ${{ runner.temp }}
+        run: curl -fsSLO --proto '=https' --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-x86_64.tar.gz
+      - name: Verify Blood checksum
+        working-directory: ${{ runner.temp }}
+        run: sha256sum --check "$GITHUB_WORKSPACE/.github/blood.sha256"
+      - name: Verify Blood release attestation
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release verify-asset v0.0.20 blood-0.0.20-linux-x86_64.tar.gz -R anomalyco/blood
+      - name: Create Blood folder
+        run: mkdir "$RUNNER_TEMP/blood"
+      - name: Unpack Blood
+        run: tar -xzf "$RUNNER_TEMP/blood-0.0.20-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/blood"
+      - name: Add Blood to PATH
+        run: echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - run: '"$BLOOD_CC" --version'
+      - run: blood check
+      - run: blood lint
+      # Some tests run build/hako, so build first.
+      - run: blood build hako.main -o build/hako
+      - run: blood test --timeout 240 --slowest 10
