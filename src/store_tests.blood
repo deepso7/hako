@@ -1,0 +1,65 @@
+namespace hako
+
+/// Prints each new file, folder flush and rename once it succeeds. The power cut tests notice a
+/// missing file flush, but not a missing flush of the folders in a stage.
+layer PrintedSteps: std.sys.Fs needs { std.sys.Fs, std.sys.Stdio } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        std.sys.Stdio.eprintln("create ${path.display_safe()}")
+        fd
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.sync_dir_os(dir)?
+        std.sys.Stdio.eprintln("flush ${dir.display_safe()}")
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(from, to)?
+        std.sys.Stdio.eprintln("rename $from $to")
+    }
+    ..
+}
+
+/// Whether `steps` happened in this order, whatever else happened in between.
+priv fn in_order(steps: [str]) -> bool needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let next: u64 = 0
+    for line in std.sys.Stdio.Capture.stderr_text()?.lines() {
+        if next < steps.len() && line == steps[next] { next += 1 }
+    }
+    next == steps.len()
+}
+
+test "an item is moved into place only after its folders are flushed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live, PrintedSteps } {
+        seed_box()?
+        let item = sample_item(ITEM, "a.log", b"hello")
+        let stage = new_stage("/box")?
+        let left = "hello"
+        let _ = stage_content(stage, item.name) { mut chunk =>
+            let n = left.len()
+            chunk.push_str(left)
+            left = ""
+            n
+        }?
+        assert publish("/box", .In, stage, item, std.json.encode(item))? == .New
+        let moved = "rename $stage ${item_dir("/box", .In, ITEM)}"
+        assert in_order(["create $stage/file/a.log", "flush $stage/file", moved.clone()])?
+        assert in_order(["create $stage/item.json", "flush $stage", moved.clone()])?
+        assert in_order([moved, "flush /box/in"])?
+    }
+}
+
+test "a stored receipt is never replaced" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for dir in ["/desk", "/desk/out", item_dir("/desk", .Out, ITEM)] { std.sys.Fs.create_dir_mode(dir, 448)? }
+        let item = sample_item(ITEM, "a.log", b"hello")
+        save_receipt("/desk", ITEM, false, "no room")?
+        assert item_state("/desk", item)? is .Refused(_)
+        save_receipt("/desk", ITEM, true, "")?
+        assert item_state("/desk", item)? is .Delivered
+        let path = "${item_dir("/desk", .Out, ITEM)}/receipt.json"
+        let stored = std.sys.Fs.read_text(path)?
+        save_receipt("/desk", ITEM, false, "no room")?
+        assert item_state("/desk", item)? is .Delivered
+        assert std.sys.Fs.read_text(path)? == stored
+    }
+}
