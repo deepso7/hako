@@ -1,0 +1,7 @@
+Package {
+    name: "hako"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Fs, .Process, .Clock, .Random]
+    test_caps: [.Env, .Stdio]
+}

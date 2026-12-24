@@ -211,7 +211,7 @@ test "messages are written with the names old programs read" {
 
 /// Sends literal lines and file bytes to the box and answers with its output, one message per line.
 priv fn old_desk_says(input: str) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Stdio.CaptureControl, Connection, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem, std.Malformed } {
     std.sys.Stdio.Capture.clear_stdout()
     std.sys.Stdio.Capture.feed_text(input)
@@ -220,7 +220,7 @@ priv fn old_desk_says(input: str) -> Vec<str>
 }
 
 test "an old desk can send, collect and confirm" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
         old_box()?
         let got = old_desk_says("$HELLO_LINE\n$PUT_LINE\nhello$PUT_LINE\n$LIST_LINE\n$GET_LINE\n$ACK_LINE\n$LIST_LINE\n")?
         let want = [
@@ -267,10 +267,13 @@ test "an old box can receive, hand over and be told" {
             ]
             put_text("$root/answers", "${std.text.join(answers, "\n")}\n")?
             // Stands in for the old box: gives its answers, then keeps everything the desk sent.
-            let old_box = stand_in("sh", ["-c", "cat '$root/answers'; exec cat > '$root/asked'"])
+            let old_box = std.sys.command("sh")
+            for a in ["-c", "cat '$root/answers'; exec cat > '$root/asked'"] { std.sys.arg(mut old_box, a) }
+            let device = open_home("$root/desk")?
+            let peer = find_peer("$root/desk", "box")?
             // A fixed clock, so the item never expires.
-            provide { std.sys.Clock.Fixed } {
-                assert contact_with(root, old_box, 5_000_000_000)?.0 == 0
+            provide { std.sys.Clock.Fixed, Report.Silent } {
+                assert contact("$root/desk", device, peer, old_box, .None, 5_000_000_000)?.exit_code() == 0
             }
 
             let asked = std.sys.Fs.read_text("$root/asked")?.trim().lines()
@@ -291,7 +294,7 @@ test "an old box can receive, hand over and be told" {
 }
 
 test "an old desk is told what went wrong" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
         old_box()?
         let elsewhere = PUT_LINE.replace(r#"\"to\":\"2222"#, r#"\"to\":\"4444"#)
         let got = old_desk_says("$HELLO_LINE\n$PUT_LINE\nHELLO$elsewhere\n")?

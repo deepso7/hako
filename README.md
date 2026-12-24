@@ -127,14 +127,38 @@ The longer timeout matters on macOS, where flushing to disk is slower and Blood'
 
 Build before testing: some tests run `build/hako`, or the program named by `$HAKO_BIN`. They also use `cat`, `pkill`, `sh`, `sleep` and `tail`, and need about 1 GB in `$TMPDIR`. A simulated disk covers write errors, a full disk and power cuts. The tests check the `ssh` command and run its remote half in a local shell, but they do not connect over SSH.
 
-| File in `src/` | Holds |
+The rules, the folder and the conversation are a library, `hako`, in `core/`. The command is a separate package, `hako.cli`, at the root. It adds the arguments, the text and the exit codes. The library never prints: it tells typed events, and `Stdio` is not among its permissions.
+
+| File in `core/src/` | Holds |
 |---|---|
 | `item.blood` | The item record and its checks |
 | `store.blood` | The folder layout, saving, and item state |
 | `wire.blood` | The messages between the two sides |
-| `box.blood` | The side that answers, run as `hako stdio` |
+| `connection.blood` | What the answering side reads from and writes to |
+| `box.blood` | The side that answers |
 | `link.blood` | How the other side is started: directly, or through `ssh` |
 | `desk.blood` | The side that connects, sends and collects |
 | `report.blood` | The events the desk tells while it works |
+
+| File in `src/` | Holds |
+|---|---|
+| `stdio.blood` | The box's connection over standard input and output, for `hako stdio` |
 | `print.blood` | The line printed for each event |
 | `main.blood` | Commands and their output |
+
+Tests that run the built program are in `src/`; the library's own are in `core/src/`.
+
+Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file and collects a reply through the library alone, and prints nothing. To run it on the current commit, from this folder after a build:
+
+```sh
+hako=$PWD
+git tag outside-check
+cp -R outside /tmp/hako-outside && cd /tmp/hako-outside
+blood pkg add "file://$hako" --tag outside-check --path core --name hako --caps Clock,Fs,Process,Random
+blood check
+blood build outside.main -o build/outside
+HAKO_BIN=$hako/build/hako blood test
+git -C "$hako" tag -d outside-check
+```
+
+The library has no release yet, and its names can still change.

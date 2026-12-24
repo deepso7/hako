@@ -2,6 +2,14 @@ namespace hako
 
 priv const REPLY: str = "44444444-4444-4444-8444-444444444444"
 
+/// Feeds the box from captured input and keeps its answers with the captured output.
+layer CapturedConnection: Connection needs { std.sys.Stdio } {
+    fn read_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in_max(mut into, max_bytes)?
+    }
+    fn write(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out(bytes)? }
+}
+
 /// A box folder with a known identity, without going through `init`.
 priv fn seed_box() needs { std.sys.Fs } fails { std.sys.IoError } {
     for dir in ["/box", "/box/tmp", "/box/peers", "/box/in", "/box/out"] {
@@ -23,7 +31,7 @@ priv fn feed_put(item: Item, content: [u8]) needs { std.sys.Stdio.CaptureControl
 /// Runs one session and names each answer, skipping the greeting. Ends with "stopped" when the box
 /// gave up on the conversation.
 priv fn session() -> str
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Stdio.CaptureControl, Connection, std.sys.Clock, std.sys.Random }
     fails { std.Malformed } {
     std.sys.Stdio.Capture.clear_stdout()
     let ops: Vec<str> = []
@@ -56,7 +64,7 @@ priv fn inbox_names() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "a sent item is stored once however often it is sent" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
         seed_box()?
         let item = sample_item(ITEM, "a.bin", b"\x00\n\xff\n")
         feed_hello()
@@ -72,7 +80,7 @@ test "a sent item is stored once however often it is sent" {
 }
 
 test "the same ID with different content is refused and the first copy kept" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
         seed_box()?
         feed_hello()
         feed_put(sample_item(ITEM, "a.log", b"one"), b"one")
@@ -83,7 +91,7 @@ test "the same ID with different content is refused and the first copy kept" {
 }
 
 test "damaged or short content is not stored" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
         seed_box()?
         let item = sample_item(ITEM, "a.log", b"hello")
         feed_hello()
@@ -100,7 +108,7 @@ test "damaged or short content is not stored" {
 }
 
 test "items for or from another device are refused" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
         seed_box()?
         let item = sample_item(ITEM, "a.log", b"")
         feed_hello()
@@ -117,7 +125,7 @@ test "malformed messages end the session" {
     let long = ""
     for _ in 0..MAX_LINE { long.push("x") }
     for bad in ["nonsense\n", "{\"op\":\"put\"", "{\"op\":\"dance\"}\n", "\n", long] {
-        provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
             seed_box()?
             feed_hello()
             std.sys.Stdio.Capture.feed_text(bad)
@@ -128,7 +136,7 @@ test "malformed messages end the session" {
 }
 
 test "nothing happens before a proper greeting" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
         seed_box()?
         feed_put(sample_item(ITEM, "a.log", b"x"), b"x")
         assert session()? == "error"
@@ -137,7 +145,7 @@ test "nothing happens before a proper greeting" {
 }
 
 test "a reply is handed only to its desk, until confirmed" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
         seed_box()?
         std.sys.Fs.write("/fix.patch", b"patch")?
         let box = open_home("/box")?
@@ -158,7 +166,7 @@ test "a reply is handed only to its desk, until confirmed" {
 // Power loss and disk errors
 
 layer InterruptedPut: std.sim.CutSweepTarget needs {
-    std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random
+    std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, Connection, std.sys.Clock, std.sys.Random
 } {
     fn setup() fails { std.sys.IoError } { seed_box()? }
     fn run() fails { std.sys.IoError } {
@@ -179,7 +187,7 @@ layer InterruptedPut: std.sim.CutSweepTarget needs {
 }
 
 priv fn run_again() -> bool
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Stdio.CaptureControl, Connection, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError } {
     let stored = inbox_names()? == "a.log"
     let content: Vec<u8> = if stored { [] } else { b"hello" }
@@ -191,7 +199,8 @@ priv fn run_again() -> bool
 
 test "a power cut anywhere while receiving leaves nothing or everything" {
     provide {
-        std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live, InterruptedPut
+        std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed,
+        std.sys.Random.Live, InterruptedPut
     } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline()
@@ -203,7 +212,8 @@ test "a power cut anywhere while receiving leaves nothing or everything" {
 test "whatever the box called stored survives a power cut" {
     for seed in 0..64 {
         provide {
-            std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live
+            std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed,
+            std.sys.Random.Live
         } {
             seed_box()?
             feed_hello()
@@ -220,7 +230,8 @@ test "every single disk error is survived, even with a power cut after the retry
     for at in 1..10 {
         for seed in 0..64 {
             provide {
-                std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live
+                std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed,
+                std.sys.Random.Live
             } {
                 seed_box()?
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
@@ -242,7 +253,8 @@ test "every single disk error is survived, even with a power cut after the retry
 
 test "a full disk fails the item, keeps the conversation, and recovers" {
     provide {
-        std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live
+        std.sim.SimDisk(), std.sys.SimFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed,
+        std.sys.Random.Live
     } {
         seed_box()?
         let big = [7u8; 4096]

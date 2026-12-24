@@ -52,3 +52,23 @@ jobs:
       # Some tests run build/hako, so build first.
       - run: blood build hako.main -o build/hako
       - run: blood test --timeout 240 --slowest 10
+
+      # A program outside this workspace fetches the library from the commit under test. Only then
+      # does Blood hold the library to its own list of permissions, which has no `.Stdio`.
+      - name: Tag this commit in the local checkout only
+        run: git tag outside-check
+      - name: Copy the outside program out of the workspace
+        run: cp -R outside "$RUNNER_TEMP/outside"
+      - name: Fetch the library as another project would
+        working-directory: ${{ runner.temp }}/outside
+        run: blood pkg add "file://$GITHUB_WORKSPACE" --tag outside-check --path core --name hako --caps Clock,Fs,Process,Random
+      - run: blood check
+        working-directory: ${{ runner.temp }}/outside
+      - run: blood lint
+        working-directory: ${{ runner.temp }}/outside
+      - run: blood build outside.main -o build/outside
+        working-directory: ${{ runner.temp }}/outside
+      - run: blood test
+        working-directory: ${{ runner.temp }}/outside
+        env:
+          HAKO_BIN: ${{ github.workspace }}/build/hako

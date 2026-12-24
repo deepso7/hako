@@ -1,9 +1,9 @@
 namespace hako
 
-/// Speaks for this folder on standard input and output until the desk hangs up. Standard output
-/// carries only protocol messages and file bytes.
+/// Speaks for this folder over the connection until the desk hangs up. The connection carries only
+/// protocol messages and file bytes.
 pub fn serve(home: str)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     let buf = std.bytes.Bytes.new()
@@ -27,7 +27,7 @@ pub fn serve(home: str)
 }
 
 priv fn serve_asks(home: str, device: Device, desk: str, mut buf: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem } {
     while read_ask(mut buf)? is .Some(ask) {
         match ask.op {
@@ -41,7 +41,7 @@ priv fn serve_asks(home: str, device: Device, desk: str, mut buf: std.bytes.Byte
 }
 
 priv fn read_ask(mut buf: std.bytes.Bytes) -> Option<Ask>
-    needs { std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    needs { Connection } fails { std.sys.IoError, Problem } {
     while true {
         if take_line(mut buf)? is .Some(line) {
             return try {
@@ -50,7 +50,7 @@ priv fn read_ask(mut buf: std.bytes.Bytes) -> Option<Ask>
                 std.json.Bad { .. } => fail Problem { text: "a message was not valid" }
             }
         }
-        if std.sys.Stdio.read_in_max(mut buf, MAX_LINE)? == 0 {
+        if Connection.read_max(mut buf, MAX_LINE)? == 0 {
             if !buf.is_empty() { fail Problem { text: "the connection ended in the middle of a message" } }
             break
         }
@@ -58,12 +58,12 @@ priv fn read_ask(mut buf: std.bytes.Bytes) -> Option<Ask>
     .None
 }
 
-priv fn answer(a: Answer) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(to_line(a))?
+priv fn answer(a: Answer) needs { Connection } fails { std.sys.IoError } {
+    Connection.write(to_line(a))?
 }
 
 priv fn serve_put(home: str, device: Device, desk: str, text: str, mut buf: std.bytes.Bytes)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, Problem } {
+    needs { std.sys.Fs, Connection, std.sys.Random } fails { std.sys.IoError, Problem } {
     let item = try {
         parse_item(text)?
     } catch {
@@ -134,11 +134,11 @@ pub struct Mismatch {
 
 /// Reads up to `left` more bytes of content; a stream that ends early is cut off, not finished.
 priv fn read_content(mut buf: std.bytes.Bytes, left: u64, mut out: std.bytes.Bytes) -> u64
-    needs { std.sys.Stdio } fails { CutOff } {
+    needs { Connection } fails { CutOff } {
     if left == 0 { return 0 }
     if !buf.is_empty() { return take_some(mut buf, left, mut out) }
     let n = try {
-        std.sys.Stdio.read_in_max(mut out, if left < CHUNK { left } else { CHUNK })?
+        Connection.read_max(mut out, if left < CHUNK { left } else { CHUNK })?
     } catch {
         std.sys.IoError { .. } => fail CutOff { at: left }
     }
@@ -147,7 +147,7 @@ priv fn read_content(mut buf: std.bytes.Bytes, left: u64, mut out: std.bytes.Byt
 }
 
 priv fn receive_put(home: str, item: Item, text: str, mut buf: std.bytes.Bytes, mut left: u64)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    needs { std.sys.Fs, Connection, std.sys.Random }
     fails { std.sys.IoError, Problem, CutOff, Mismatch } {
     let dir = new_stage(home)?
     errdefer { let _ = drop_stage(dir) }
@@ -161,7 +161,7 @@ priv fn receive_put(home: str, item: Item, text: str, mut buf: std.bytes.Bytes, 
 }
 
 priv fn serve_list(home: str, desk: str)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError } {
     let now = std.sys.Clock.wall()
     for e in list_entries(home, .Out)?.entries {
         if e.item.to != desk || e.item.reply_to is .None { continue }
@@ -201,7 +201,7 @@ priv fn find_reply(home: str, desk: str, id: str) -> Entry
 }
 
 priv fn serve_get(home: str, desk: str, id: str)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let e = try {
         find_reply(home, desk, id)?
     } catch {
@@ -247,13 +247,13 @@ priv fn serve_get(home: str, desk: str, id: str)
         chunk.clear()
         let n = std.sys.Fs.read_some_max(fd, mut chunk, if left < CHUNK { left } else { CHUNK })?
         if n == 0 { fail Problem { text: "the saved copy ended early" } }
-        std.sys.Stdio.write_out(chunk)?
+        Connection.write(chunk)?
         left -= n
     }
 }
 
 priv fn serve_ack(home: str, desk: str, id: str)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let e = find_reply(home, desk, id)?
     try {
         save_receipt(home, e.item.id, true, "")?

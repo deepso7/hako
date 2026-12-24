@@ -1,0 +1,27 @@
+namespace outside
+
+// Runs the built programs: build/outside, and hako as named by $HAKO_BIN.
+
+priv fn run(program: str, home: str, args: [str]) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["HAKO_HOME=$home"])
+    std.sys.IoChild.close(move std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)?
+}
+
+test "a separate program sends and collects without printing" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("outside") { root =>
+            let hako = std.sys.Env.var("HAKO_BIN") ?? "HAKO_BIN is not set"
+            let trip = run(std.sys.Fs.resolve("build/outside")?, root, [hako.clone(), root.clone()])?
+            assert trip.stderr == "" && trip.stdout == ""
+            assert trip.status is .Code(0)
+            // The command agrees with what the library did.
+            let status = run(hako, "$root/desk", [])?
+            assert status.status is .Code(0)
+            assert status.stdout.contains("  question  8 B  to box  delivered")
+            assert status.stdout.contains("  answer  6 B  from box  received, reply to question")
+        }?
+    }
+}
