@@ -1,0 +1,40 @@
+namespace hako
+
+/// Writes to a program that never reads, until that fails. Answers why, and after how long.
+priv fn write_until_stopped() -> (std.sys.IoKind, u64)
+    needs { std.sys.Process, std.sys.Clock } fails { Lost } {
+    let cmd = std.sys.command("sleep")
+    std.sys.arg(mut cmd, "60")
+    let peer = Peer { v: LAYOUT, name: "box", id: BOX, transport: "local", address: "/box", send: true, back: true }
+    let chunk = std.rand.stream_bytes(1, CHUNK)
+    let since = std.sys.Clock.now()
+    provide { Transport.Processes(.Command(cmd)) } {
+        Transport.open(peer)?
+        defer Transport.close()
+        while true {
+            try {
+                let _ = Transport.write_within(chunk, PATIENCE_NS)?
+            } catch {
+                std.sys.IoError { kind, .. } => return (kind, std.sys.Clock.now() - since)
+            }
+        }
+        fail Lost { reason: "" }
+    }
+}
+
+test "a cancelled task stops writing to a program that does not read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (kind, took) = scope {
+            let work = fork { write_until_stopped()? }
+            // Long enough for the pipe to fill up. Cancelling sooner has to end the same way.
+            std.sys.Clock.sleep(std.time.millis(300))
+            std.tasks.scope_token().cancel()
+            match std.tasks.Task.join(move work) {
+                .Ok(r) => r
+                .Err(_) => (std.sys.IoKind.NotFound, 0u64)
+            }
+        }
+        assert kind == std.sys.io_of(std.os.EINTR, "").kind
+        assert took < PATIENCE_NS / 2
+    }
+}
