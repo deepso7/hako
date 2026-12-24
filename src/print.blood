@@ -25,6 +25,9 @@ pub layer Report.Print: Report needs { std.sys.Stdio } {
             .Refused { item, peer, reason } => complain("$peer refused ${item.name}: $reason")
             .NotConfirmed { item, peer, reason } => say("Waiting: $peer did not confirm ${item.name} ($reason)")
             .LocalFailure { item, reason } => complain("${item.name} was not sent: $reason")
+            .AnswerNotSaved { item, peer, reason } => {
+                complain("could not save what $peer answered about ${item.name}: $reason")
+            }
             .Expired { item, offered } => {
                 let maybe = if offered { "; it may have arrived earlier" } else { "" }
                 say("${item.name} expired before ${item.to_name} confirmed it$maybe. Your copy is kept")

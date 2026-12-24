@@ -204,12 +204,21 @@ pub fn converse(
 
 priv fn local_reason(what: str, kind: std.sys.IoKind) -> str { "$what: ${storage_reason(kind)}" }
 
+priv fn local_trouble(item: Item, peer: str, answered: bool, reason: str) -> Event {
+    if answered {
+        .AnswerNotSaved { item: item.clone(), peer: peer.clone(), reason: reason.clone() }
+    } else {
+        .LocalFailure { item: item.clone(), reason: reason.clone() }
+    }
+}
+
 /// Offers one item. Only trouble with the conversation itself fails; trouble with this item is
 /// reported and the next one gets its turn.
 priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entry, mut tally: Tally)
     needs { std.sys.Fs, std.sys.Clock, Report } fails { Lost } {
     let item = entry.item
     let to = e.peer.name
+    let answered = false
     try {
         let fd = std.sys.Fs.open(item_file(e.home, .Out, item), .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -224,6 +233,8 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
             last = hear_receipt(mut c, mut link)?
             verdict = judge(last, item.id, true)
         }
+        // From here on the peer may have the item, whatever goes wrong on this device.
+        answered = true
         match verdict {
             .Stored => {
                 save_receipt(e.home, item.id, true, "")?
@@ -244,11 +255,11 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
     } catch {
         Lost { reason } => fail Lost { reason }
         Problem { text } => {
-            Report.tell(.LocalFailure { item: item.clone(), reason: text })
+            Report.tell(local_trouble(item, to, answered, text))
             tally.failed = true
         }
         std.sys.IoError { kind, .. } => {
-            Report.tell(.LocalFailure { item: item.clone(), reason: storage_reason(kind) })
+            Report.tell(local_trouble(item, to, answered, storage_reason(kind)))
             tally.failed = true
         }
     }

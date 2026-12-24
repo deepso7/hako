@@ -9,8 +9,11 @@ pub enum Event {
     Refused { item: Item, peer: str, reason: str }
     /// The peer could not say that it saved the item. A later sync tries again.
     NotConfirmed { item: Item, peer: str, reason: str }
-    /// Trouble on this device while sending. The peer may have the item all the same.
+    /// Trouble on this device before the item was offered in this contact. The peer may still have it
+    /// from an earlier one.
     LocalFailure { item: Item, reason: str }
+    /// The peer answered, but this device could not save the answer. The peer may have the item.
+    AnswerNotSaved { item: Item, peer: str, reason: str }
     /// Told once for each item.
     Expired { item: Item, offered: bool }
     /// What is known about the item cannot be read, so it was passed over.
