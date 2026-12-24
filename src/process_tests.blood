@@ -308,42 +308,9 @@ priv fn stand_in(program: str, args: [str]) -> std.sys.Command {
     cmd
 }
 
-/// The exit code, once what the report lists agrees with it.
-priv fn checked_code(r: SyncReport) -> u8 needs { std.test.Asserts } {
-    let failed = !r.damaged.is_empty()
-    let waiting = false
-    let expired = false
-    for p in r.peers {
-        match p.outcome {
-            .NoContact(.WrongDevice) | .BadRecord { .. } => failed = true
-            .NoContact { .. } => waiting = true
-            .NotContacted | .Finished => {}
-        }
-    }
-    for s in r.sent {
-        match s.outcome {
-            .Refused { .. } | .LocalFailure { .. } => failed = true
-            .Waiting(why) | .Unknown(why) => if !(why is .NoContact) { waiting = true }
-            .Expired { .. } => expired = true
-            .Delivered => {}
-        }
-    }
-    for reply in r.replies {
-        match reply.outcome {
-            .Failed { .. } => failed = true
-            .Expired { .. } => expired = true
-            .Received { .. } | .AlreadyHere { .. } => {}
-        }
-    }
-    // An expired item counts only the first time, which the report does not say.
-    assert r.tally.failed == failed || (expired && r.tally.failed)
-    assert r.tally.waiting == waiting
-    r.tally.exit_code()
-}
-
 /// One contact with `cmd` in place of the box. Answers the exit code and everything it printed.
 priv fn contact_with(root: str, cmd: std.sys.Command, patience_ns: u64) -> (u8, str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.test.Asserts }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, Problem, std.Malformed } {
     let home = "$root/desk"
     let device = open_home(home)?
@@ -351,7 +318,7 @@ priv fn contact_with(root: str, cmd: std.sys.Command, patience_ns: u64) -> (u8, 
     let (code, text) = provide { std.sys.Stdio.Capture, Report.Print } {
         let report = SyncReport {}
         contact(home, device, peer, cmd, patience_ns, mut report)?
-        (checked_code(report), "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}")
+        (Tally.of(report).exit_code(), "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}")
     }
     // For --show-output.
     std.sys.Stdio.eprintln(text)
@@ -645,12 +612,12 @@ priv fn seed_desk(device: Device, peer: Peer, sent: Option<Entry>) needs { std.s
 }
 
 priv fn quiet_contact(device: Device, peer: Peer, cmd: std.sys.Command) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Problem } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem } {
     provide { Report.Silent } {
         try {
             let report = SyncReport {}
             contact("/desk", device, peer, cmd, 5_000_000_000, mut report)?
-            checked_code(report)
+            Tally.of(report).exit_code()
         } catch {
             std.sys.IoError { .. } => 1
             _ => ?

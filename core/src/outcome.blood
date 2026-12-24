@@ -11,7 +11,6 @@ pub struct SyncReport {
     pub replies: Vec<ReplyReport> = []
     /// Items whose record cannot be read, so not even their peer is known.
     pub damaged: Vec<Damaged> = []
-    pub tally: Tally = Tally {}
 }
 
 pub struct PeerReport {
@@ -43,7 +42,8 @@ pub enum SentOutcome {
     Waiting { why: Held }
     /// Content was offered, now or earlier, so it may have arrived. A later call checks.
     Unknown { why: Held }
-    /// Final. After `offered` it may still have arrived.
+    /// Final. After `offered` it may still have arrived. Listed by every call that meets the item, so
+    /// each program decides for itself whether its user knows.
     Expired { offered: bool }
     /// Trouble with this device's own files. The peer may have the item, now or from earlier.
     LocalFailure { reason: str }
@@ -72,19 +72,8 @@ pub enum ReplyOutcome {
     /// It was here before, and now the peer knows.
     AlreadyHere { item: Item, original: Item }
     /// Listed for as long as the peer offers it. `path` is where the peer says it keeps the file, or
-    /// empty.
+    /// empty. It is not checked, so make it `printable` before showing it.
     Expired { item: Item, original: Item, path: str }
     /// Not accepted or not saved, so it stays on the peer. `id` is what the peer called it, unchecked.
     Failed { id: str, reason: str }
-}
-
-/// How a command went overall, which decides its exit code.
-@derive(Copy)
-pub struct Tally {
-    pub failed: bool = false
-    pub waiting: bool = false
-}
-
-pub fn Tally.exit_code(t: Tally) -> u8 {
-    if t.failed { 1 } else if t.waiting { 3 } else { 0 }
 }

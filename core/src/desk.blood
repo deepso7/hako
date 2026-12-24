@@ -166,7 +166,7 @@ pub fn converse(
         let hello = greet(mut c, mut link, device, expected)?
         if errand is .Some(e) {
             for entry in e.push {
-                let outcome = push_item(mut c, mut link, e, entry, mut report.tally)?
+                let outcome = push_item(mut c, mut link, e, entry)?
                 add_sent(mut report, entry.item, move outcome)
             }
             if e.collect { collect(mut c, mut link, device, e, mut report)? }
@@ -204,7 +204,7 @@ priv fn local_trouble(item: Item, peer: str, answered: bool, reason: str) -> Eve
 
 /// Offers one item. Only trouble with the conversation itself fails; trouble with this item is
 /// reported and the next one gets its turn.
-priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entry, mut tally: Tally) -> SentOutcome
+priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entry) -> SentOutcome
     needs { std.sys.Fs, std.sys.Clock, Report } fails { Lost } {
     let item = entry.item
     let to = e.peer.name
@@ -237,13 +237,11 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
             .Refused => {
                 save_receipt(e.home, item.id, false, last.reason)?
                 Report.tell(.Refused { item: item.clone(), peer: to.clone(), reason: reason.clone() })
-                tally.failed = true
                 return .Refused(reason)
             }
             .Failed => {
                 let offered = note_attempt(e.home, item.id, false, last.reason)?
                 Report.tell(.NotConfirmed { item: item.clone(), peer: to.clone(), reason: reason.clone() })
-                tally.waiting = true
                 return held(offered, move .NotConfirmed(reason))
             }
             .Ready | .Unexpected => fail Lost { reason: "unexpected reply: ${printable(last.op)}" }
@@ -254,7 +252,6 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
         std.sys.IoError { kind, .. } => storage_reason(kind)
     }
     Report.tell(local_trouble(item, to, answered, trouble))
-    tally.failed = true
     .LocalFailure(trouble)
 }
 
@@ -320,7 +317,6 @@ priv fn collect(mut c: std.sys.IoChild, mut link: Link, device: Device, e: Erran
             }
         }
         add_reply(mut report, e.peer, move .Failed { id: printable(offer.id), reason: trouble })
-        report.tally.failed = true
     }
 }
 
@@ -361,12 +357,6 @@ priv fn collect_one(
         return
     }
     if offer.expired {
-        if first_notice(e.home, item.id)? {
-            Report.tell(.ReplyExpired {
-                item: item.clone(), original: original.clone(), peer: from.clone(), path: offer.path.clone(),
-            })
-            report.tally.failed = true
-        }
         add_reply(mut report, e.peer, move .Expired { item, original, path: offer.path.clone() })
         return
     }
@@ -566,7 +556,6 @@ priv fn state_or_report(home: str, item: Item, mut report: SyncReport) -> Option
         .Ok(state) => .Some(state.clone())
         .Err(reason) => {
             add_sent(mut report, item, move .LocalFailure(reason.clone()))
-            report.tally.failed = true
             .None
         }
     }
@@ -589,18 +578,11 @@ priv fn pending(home: str, peer: Peer, mut report: SyncReport) -> Vec<Entry>
                 add_sent(mut report, e.item, move held(offered, move .NotAllowed))
                 barred.push(e.item.id.clone())
             }
-            .Expired(offered) => {
-                add_sent(mut report, e.item, move .Expired(offered))
-                if first_notice(home, e.item.id)? {
-                    Report.tell(.Expired { item: e.item.clone(), offered })
-                    report.tally.failed = true
-                }
-            }
+            .Expired(offered) => add_sent(mut report, e.item, move .Expired(offered))
         }
     }
     if !barred.is_empty() {
         Report.tell(.NotAllowed { peer: peer.name.clone(), ids: barred })
-        report.tally.waiting = true
     }
     out
 }
@@ -653,7 +635,6 @@ priv fn run_errand(e: Errand, device: Device, cmd: std.sys.Command, patience_ns:
         .Unreachable { reason }
     }
     let what = trouble.text(peer.name)
-    if link.wrong_device { report.tally.failed = true } else { report.tally.waiting = true }
     add_peer(mut report, peer, move .NoContact(trouble.clone()))
     Report.tell(.NoContact { peer: peer.name.clone(), trouble })
     for i in 0..e.push.len() {
@@ -661,10 +642,7 @@ priv fn run_errand(e: Errand, device: Device, cmd: std.sys.Command, patience_ns:
         // Items the conversation got through are listed already, in the same order.
         let listed = first + i < report.sent.len()
         let outcome: SentOutcome = match readable_state(e.home, item) {
-            .Err(reason) => {
-                report.tally.failed = true
-                .LocalFailure(reason.clone())
-            }
+            .Err(reason) => .LocalFailure(reason.clone())
             .Ok(state) if state is .Waiting { .. } | .Unknown { .. } => {
                 let offered = note_attempt(e.home, item.id, false, what)?
                 Report.tell(if offered { .MayHaveArrived(item.clone()) } else { .StillWaiting(item.clone()) })
@@ -688,14 +666,12 @@ priv fn run_errand(e: Errand, device: Device, cmd: std.sys.Command, patience_ns:
 priv fn skip_peer(mut report: SyncReport, name: str, reason: str) needs { Report } {
     Report.tell(.PeerSkipped { peer: name.clone(), reason: reason.clone() })
     report.peers.push(PeerReport { name: name.clone(), id: "", outcome: .BadRecord(reason.clone()) })
-    report.tally.failed = true
 }
 
 /// Lists and tells about an item that no usable peer can take.
 priv fn hold_unenrolled(mut report: SyncReport, item: Item, offered: bool, skipped: bool) needs { Report } {
     Report.tell(.NotEnrolled { item: item.clone(), skipped })
     add_sent(mut report, item, move held(offered, move .NotEnrolled))
-    report.tally.waiting = true
 }
 
 /// Delivers one saved item to its device, under whatever name that is enrolled now, and does nothing
@@ -721,7 +697,6 @@ pub fn deliver(home: str, program: str, id: str) -> SyncReport
         .Refused(reason) => {
             Report.tell(.Refused { item: item.clone(), peer: item.to_name.clone(), reason: reason.clone() })
             add_sent(mut report, item, move .Refused(reason.clone()))
-            report.tally.failed = true
             return report
         }
         .Expired(offered) => {
@@ -756,7 +731,6 @@ pub fn deliver(home: str, program: str, id: str) -> SyncReport
         add_peer(mut report, peer, move .NotContacted)
         add_sent(mut report, item, move held(offered, move .NotAllowed))
         Report.tell(.NotAllowed { peer: peer.name.clone(), ids: [item.id.clone()] })
-        report.tally.waiting = true
         return report
     }
     let cmd = peer_command(program, peer)?
@@ -804,7 +778,6 @@ pub fn sync_all(home: str, program: str) -> SyncReport
     }
     for d in sent.damaged {
         Report.tell(.ItemDamaged { id: d.id.clone(), reason: d.reason.clone() })
-        report.tally.failed = true
         report.damaged.push(d.clone())
     }
     report

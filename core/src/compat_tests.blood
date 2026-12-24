@@ -112,10 +112,6 @@ test "saved attempts and receipts still say what happened" {
 
         put_text("$dir/receipt.json", r#"{"v":1,"id":"33333333-3333-4333-8333-333333333333","stored":true,"reason":"","at":"2026-12-24T14:50:32.963555384Z"}"#)?
         assert item_state("/desk", item)? is .Delivered
-
-        std.sys.Fs.make_dir_all("/desk/notices/33333333-3333-4333-8333-333333333333")?
-        assert !first_notice("/desk", ITEM)?
-        assert first_notice("/desk", REPLY)?
     }
 }
 
@@ -150,7 +146,6 @@ test "new folders keep the names old programs look for" {
         let receipt = std.sys.Fs.read_text("/desk/out/$id/receipt.json")?
         assert has_fields(receipt, r#"{"v":1,"stored":false,"reason":"not wanted","at":"1970-01-01T00:00:00Z"}"#)?
         assert has_fields(receipt, "{\"id\":\"$id\"}")?
-        assert first_notice("/desk", id)? && std.sys.Fs.exists("/desk/notices/$id")?
     }
 }
 
@@ -275,7 +270,8 @@ test "an old box can receive, hand over and be told" {
             provide { std.sys.Clock.Fixed, Report.Silent } {
                 let report = SyncReport {}
                 contact("$root/desk", device, peer, old_box, 5_000_000_000, mut report)?
-                assert report.tally.exit_code() == 0
+                assert report.peers[0].outcome is .Finished && report.sent[0].outcome is .Delivered
+                assert report.replies.len() == 1 && report.replies[0].outcome is .Received { .. }
             }
 
             let asked = std.sys.Fs.read_text("$root/asked")?.trim().lines()

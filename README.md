@@ -107,7 +107,7 @@ On the box, use the same `HAKO_HOME` for `inbox` and `back`. The folder must be 
 - **Received files are inert.** They are never opened or run, and are saved without execute permission.
 - **One regular file per item, up to 100 MiB.** No folders yet.
 - **Nothing happens in the background.** Items move only when you run `send` or `sync`.
-- **Undelivered items expire after 7 days.** Your copy is kept.
+- **Undelivered items expire after 7 days.** Your copy is kept. `hako sync` says so once, after everything else it prints, and exits `1` that time. For a device that is not enrolled, it says so once the device is back. If Hako cannot save that it told you, `hako sync` still delivers and collects first, then prints the storage error and exits `1`. A later sync tells you.
 - **Nothing is cleaned up yet.** Each side keeps its own copy of every item, so disk use only grows.
 - **Slow links need patience.** Over SSH, Hako waits up to 5 minutes for the box to confirm a file after sending its last byte.
 - **Both machines must be awake together** at some point. An unreachable box means "waiting".
@@ -146,6 +146,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 |---|---|
 | `stdio.blood` | The box's connection over standard input and output, for `hako stdio` |
 | `print.blood` | The line printed for each event |
+| `finish.blood` | News of expired items, told once, and the exit code |
 | `main.blood` | Commands and their output |
 
 Tests that run the built program are in `src/`; the library's own are in `core/src/`.
@@ -179,5 +180,7 @@ The library has no release yet, and its names can still change. These are the ca
 `probe`, `deliver` and `sync_all` need the path of a `hako` program, and tell events to a `Report`; `Report.Silent` ignores them.
 
 `deliver` and `sync_all` return a `SyncReport`: one outcome for each peer, item and reply that the call handled. A call that does not fail may still have delivered nothing, so read `sent`. For example, an item whose device is no longer enrolled is listed as `Waiting` or `Unknown`, with `NotEnrolled` as the reason. A report says what that call learned and `item_state` says what is known now, so the two can differ.
+
+Every report lists the expired items it met, again each time, so your program keeps its own record of what its user has seen. The command keeps its record in `notices/` in the Hako folder. The library never reads or writes that, so your program cannot use up the command's notices.
 
 A refusal is a `Problem` with a `text` to show and a `code` to act on. Trouble with a file or the disk is a `std.sys.IoError`. `outside/src/main.blood` shows most of this in use.

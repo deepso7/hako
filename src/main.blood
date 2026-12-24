@@ -115,7 +115,7 @@ priv fn run(command: Hako) -> u8
             0
         }
         .Send { file, to } => send(home, file, to)?,
-        .Sync => sync_all(home, std.sys.Process.self_path()?)?.tally.exit_code(),
+        .Sync => finish(home, sync_all(home, std.sys.Process.self_path()?)?)?.exit_code(),
         .Inbox => inbox(home)?,
         .Back { id, file } => back(home, id, file)?,
         .Stdio => {
@@ -131,7 +131,7 @@ priv fn send(home: str, file: str, to: str) -> u8
     let program = std.sys.Process.self_path()?
     let e = save(home, to, file)?
     say("Saved ${summary(e.item)}")
-    let t = deliver(home, program, e.item.id)?.tally
+    let t = finish(home, deliver(home, program, e.item.id)?)?
     if t.waiting { say("Run \"hako sync\" to try again. Expires ${day_text(e.item.expires)}") }
     t.exit_code()
 }

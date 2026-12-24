@@ -124,7 +124,7 @@ test "deliver answers for one item without contact when there is nothing to do" 
             ]
             for (item, code, line) in known {
                 let r = deliver_quietly(root, "/no/such/program", item.id)?
-                assert sent_lines(r) == line && r.peers.is_empty() && checked_code(r) == code
+                assert sent_lines(r) == line && r.peers.is_empty() && Tally.of(r).exit_code() == code
             }
             // The user has not been told, so the command still has to.
             assert !std.sys.Fs.exists("$home/notices/${late.id}")?
@@ -144,7 +144,7 @@ test "deliver goes by the item's device, whatever happened to its peer" {
             save_peer(home, Peer { send: false, ..box.clone() })?
             let barred = deliver_quietly(root, program(), first.id)?
             assert sent_lines(barred) == "f waiting not allowed" && peer_lines(barred) == "box not contacted"
-            assert checked_code(barred) == 3
+            assert Tally.of(barred).exit_code() == 3
 
             let synced = provide { Report.Silent } { sync_all(home, program())? }
             assert sent_lines(synced) == "f waiting not allowed\ng waiting not allowed"
@@ -156,11 +156,12 @@ test "deliver goes by the item's device, whatever happened to its peer" {
             save_peer(home, Peer { id: stranger.id.clone(), address: "$root/new", ..box.clone() })?
             let _ = note_attempt(home, first.id, true, "")?
             let gone = deliver_quietly(root, program(), first.id)?
-            assert sent_lines(gone) == "f unknown not enrolled" && gone.peers.is_empty() && checked_code(gone) == 3
+            assert sent_lines(gone) == "f unknown not enrolled" && gone.peers.is_empty()
+            assert Tally.of(gone).exit_code() == 3
             std.sys.Fs.write("$home/peers/bad.json", b"{")?
             let unsure = deliver_quietly(root, program(), first.id)?
             assert sent_lines(unsure) == "f unknown not enrolled" && peer_lines(unsure) == "bad bad record"
-            assert checked_code(unsure) == 1
+            assert Tally.of(unsure).exit_code() == 1
 
             // The item's device is back under another name. A peer that cannot be read is not its concern.
             std.sys.Fs.remove("$home/peers/bad.json")?
@@ -170,7 +171,7 @@ test "deliver goes by the item's device, whatever happened to its peer" {
             let far = open_home("$root/box")?
             let answer = save_outgoing("$root/box", far, "$root/f", desk, "desk", .Some(other.id.clone()))?
             let r = deliver_quietly(root, program(), first.id)?
-            assert sent_lines(r) == "f delivered" && peer_lines(r) == "attic finished" && checked_code(r) == 0
+            assert sent_lines(r) == "f delivered" && peer_lines(r) == "attic finished" && Tally.of(r).exit_code() == 0
             assert r.replies.is_empty() && read_receipt("$root/box", answer.item.id)?.is_none()
             assert item_state(home, other)? is .Waiting { .. }
             assert check_side("$root/box", .In)? == 1 && check_side("$root/new", .In)? == 0
@@ -185,9 +186,9 @@ test "a refusal is reported by the call that heard it and not again" {
             let item = put_out(root, "f", find_peer("$root/desk", "box")?.id)?
             let no = says(Answer { op: "refused", id: item.id.clone(), reason: "no\u{1b}" })
             let r = contact_script(root, "${greets(root)?}$no exec cat >/dev/null")?
-            assert sent_lines(r) == "f refused (no?)" && peer_lines(r) == "box finished" && checked_code(r) == 1
+            assert sent_lines(r) == "f refused (no?)" && peer_lines(r) == "box finished" && Tally.of(r).exit_code() == 1
             let again = contact_script(root, "exit 1")?
-            assert again.sent.is_empty() && peer_lines(again) == "box not contacted" && checked_code(again) == 0
+            assert again.sent.is_empty() && peer_lines(again) == "box not contacted" && Tally.of(again).exit_code() == 0
         }?
     }
 }
@@ -201,7 +202,8 @@ test "a call that lost contact does not claim what another sync delivered" {
             let receipt = std.json.encode(Receipt { v: LAYOUT, id: item.id.clone(), stored: true, reason: "", at: "" })
             let r = contact_script(root, "printf '%s' '$receipt' > \"$$1/out/${item.id}/receipt.json\"")?
             assert item_state("$root/desk", item)? is .Delivered
-            assert sent_lines(r) == "f unknown no contact" && peer_lines(r) == "box unreachable" && checked_code(r) == 3
+            assert sent_lines(r) == "f unknown no contact" && peer_lines(r) == "box unreachable"
+            assert Tally.of(r).exit_code() == 3
         }?
     }
 }
@@ -230,7 +232,7 @@ test "each item has one outcome even when contact is lost part way" {
                 "a delivered", "b local failure", "c waiting not confirmed (busy)", "d unknown no contact",
                 "e waiting no contact",
             ], "\n")
-            assert peer_lines(r) == "box lost" && checked_code(r) == 1
+            assert peer_lines(r) == "box lost" && Tally.of(r).exit_code() == 1
             assert item_state(home, items[3])? is .Unknown { .. }
         }?
     }
@@ -252,7 +254,7 @@ test "a sync reports every peer, item and damaged record" {
             let r = provide { Report.Silent } { sync_all(home, program())? }
             assert sent_lines(r) == "f delivered\norphan waiting not enrolled"
             assert peer_lines(r) == "bad bad record\nbox finished"
-            assert r.damaged.len() == 1 && r.damaged[0].id == broken.id && checked_code(r) == 1
+            assert r.damaged.len() == 1 && r.damaged[0].id == broken.id && Tally.of(r).exit_code() == 1
         }?
     }
 }
@@ -283,7 +285,7 @@ test "every reply the peer offered has an outcome" {
             let failed = "${gone.id} failed (box could not hand over gone: "
             let first = provide { Report.Silent } { sync_all(home, program())? }
             assert reply_lines(first).starts_with("late expired for question\ngood received for question\n$failed")
-            assert first.replies.len() == 3 && checked_code(first) == 1
+            assert first.replies.len() == 3 && Tally.of(first).exit_code() == 1
             assert first.replies[1].outcome is .Received { path, .. } && path == item_file(home, .In, good)
 
             // The confirmation is lost, and the expired reply is still on offer.
@@ -311,7 +313,7 @@ test "a reply is reported as received when only its confirmation is lost" {
             script.push("printf content; read -r _; read -r _; read -r _")
             let r = contact_script(root, script)?
             assert reply_lines(r) == "x? failed (the item record is not valid)\nf received for f"
-            assert peer_lines(r) == "box lost" && checked_code(r) == 1
+            assert peer_lines(r) == "box lost" && Tally.of(r).exit_code() == 1
             assert check_side("$root/desk", .In)? == 1 && read_receipt("$root/box", reply.item.id)?.is_none()
         }?
     }

@@ -42,7 +42,7 @@ test "the desk tells what happened only once it is saved" {
             provide { std.sys.Stdio.Capture, FolderCheck(home.clone()) } {
                 let report = SyncReport {}
                 contact(home, device, box, local_box(program(), "$root/box"), PATIENCE_NS, mut report)?
-                assert checked_code(report) == 1
+                assert Tally.of(report).exit_code() == 1
                 let told = std.sys.Stdio.Capture.stderr_text()?
                 assert told == "delivered $good true\nrefused ${taken.id} true\nreceived $reply for $first true\n"
             }

@@ -1,0 +1,128 @@
+namespace hako
+
+/// Saves a file called `name` for `to` that expired long ago.
+priv fn put_expired(root: str, name: str, to: str) -> Item
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem } {
+    provide { std.sys.Clock.Fixed } { put_out(root, name, to)? }
+}
+
+test "an expired item for a removed peer is mentioned once the peer is back" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let home = "$root/desk"
+            let _ = put_expired(root, "f", find_peer(home, "box")?.id)?
+            assert run_hako(home, ["peer", "remove", "box"], "")?.code == 0
+            let gone = run_hako(home, ["sync"], "")?
+            assert gone.code == 0 && gone.out == "" && gone.err == ""
+
+            let add = ["peer", "add", "box", "--local", "$root/box", "--allow", "return"]
+            assert run_hako(home, add, "y\n")?.code == 0
+            let back = run_hako(home, ["sync"], "")?
+            assert back.code == 1 && back.out == "f expired before box confirmed it. Your copy is kept\n"
+            let after = run_hako(home, ["sync"], "")?
+            assert after.code == 0 && after.out == ""
+        }?
+    }
+}
+
+test "sending one item does not use up the notice for another" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let home = "$root/desk"
+            let old = put_expired(root, "old", find_peer(home, "box")?.id)?
+            let _ = note_attempt(home, old.id, true, "")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let sent = run_hako(home, ["send", "$root/f", "--to", "box"], "")?
+            assert sent.code == 0 && !sent.out.contains("expired")
+            let sync = run_hako(home, ["sync"], "")?
+            assert sync.code == 1
+            assert sync.out == "old expired before box confirmed it; it may have arrived earlier. Your copy is kept\n"
+        }?
+    }
+}
+
+test "another program's syncs do not use up the command's notices" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let far = open_home("$root/box")?
+            let sent = put_out(root, "question", far.id)?
+            assert run_hako(home, ["sync"], "")?.code == 0
+            let desk = open_home(home)?.id
+            std.sys.Fs.write("$root/answer", b"content")?
+            let reply = provide { std.sys.Clock.Fixed } {
+                save_outgoing("$root/box", far, "$root/answer", desk, "desk", .Some(sent.id))?.item
+            }
+            let _ = put_expired(root, "old", far.id)?
+
+            for _ in 0..2 {
+                let r = provide { Report.Silent } { sync_all(home, program())? }
+                assert sent_lines(r) == "old expired false" && reply_lines(r) == "answer expired for question"
+            }
+            assert !std.sys.Fs.exists("$home/notices")?
+
+            let kept = item_file("$root/box", .Out, reply)
+            let told = run_hako(home, ["sync"], "")?
+            assert told.code == 1 && told.err == "" && told.out == std.text.join([
+                "old expired before box confirmed it. Your copy is kept",
+                "box: answer, reply to question, expired before it was collected",
+                "  it is still on box at $kept", "",
+            ], "\n")
+            let after = run_hako(home, ["sync"], "")?
+            assert after.code == 0 && after.out == ""
+        }?
+    }
+}
+
+test "news of expired items comes last and does not depend on contact" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let box = find_peer(home, "box")?.id
+            let _ = put_expired(root, "old", box)?
+            let _ = put_out(root, "f", box)?
+            let news = "old expired before box confirmed it. Your copy is kept\n"
+            let sync = run_hako(home, ["sync"], "")?
+            assert sync.code == 1 && sync.out == "Delivered f to box\n$news"
+
+            std.sys.Fs.remove_tree("$home/notices")?
+            std.sys.Fs.rename("$root/box", "$root/away")?
+            let lost = run_hako(home, ["sync"], "")?
+            assert lost.code == 1 && lost.out.starts_with("Waiting: could not reach box") && lost.out.ends_with(news)
+            // Only the first sync after that has news. This one is waiting for the box.
+            assert run_hako(home, ["sync"], "")?.code == 3
+        }?
+    }
+}
+
+test "a notice that cannot be saved does not hold back the sync and is told later" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let home = "$root/desk"
+            let box = find_peer(home, "box")?.id
+            let _ = put_expired(root, "old", box)?
+            let _ = put_out(root, "f", box)?
+            std.sys.Fs.write("$home/notices", b"")?
+            let r = run_hako(home, ["sync"], "")?
+            assert r.code == 1 && r.out == "Delivered f to box\n" && r.err.contains("$home/notices")
+
+            std.sys.Fs.remove("$home/notices")?
+            let told = run_hako(home, ["sync"], "")?
+            assert told.code == 1 && told.err == "" && told.out.starts_with("old expired")
+        }?
+    }
+}
+
+test "notices an earlier version saved still count" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/desk/notices/$ITEM")?
+        assert !first_notice("/desk", ITEM)?
+        assert first_notice("/desk", REPLY)? && std.sys.Fs.exists("/desk/notices/$REPLY")?
+        assert !first_notice("/desk", REPLY)?
+    }
+}
