@@ -109,3 +109,45 @@ test "a damaged receipt on the box does not hold back its other replies" {
         }?
     }
 }
+
+test "after the greeting the box never names its own paths" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/box"
+            std.sys.Fs.write("$root/f", b"content")?
+            let id = saved_id(run_hako("$root/desk", ["send", "$root/f", "--to", "box"], "")?)
+            assert run_hako(home, ["back", id, "$root/f"], "")?.code == 0
+            let reply = list_entries(home, .Out)?.entries[0].clone()
+            let dir = item_dir(home, .Out, reply.item.id)
+            let hello = to_line(Ask { v: PROTOCOL, op: "hello", id: reply.item.to.clone(), name: "desk" })
+            let get = to_line(Ask { op: "get", id: reply.item.id.clone() })
+            let ack = to_line(Ask { op: "ack", id: reply.item.id.clone() })
+
+            for (record, ask) in [("item", get.clone()), ("item", ack.clone()), ("receipt", ack)] {
+                for way in 0..4 {
+                    let path = "$dir/$record.json"
+                    if record == "item" { std.sys.Fs.remove(path)? }
+                    damage_record(path, way)?
+                    let r = run_hako(home, ["stdio"], "$hello$ask")?
+                    assert if ask == get { r.out.contains("refused") } else { r.code == 1 && !r.err.is_empty() }
+                    assert !r.out.contains(root) && !r.err.contains(root)
+                    std.sys.Fs.remove_tree(path)?
+                    if record == "item" { std.sys.Fs.write(path, std.bytes.of_str(reply.text))? }
+                }
+            }
+
+            // The desk shows what the box printed last when the box gives up.
+            std.sys.Fs.rename("$home/out", "$root/away")?
+            let lost = run_hako("$root/desk", ["sync"], "")?
+            assert lost.code == 3 && lost.out.contains("lost contact with box (")
+            assert !lost.out.contains(root) && !lost.err.contains(root)
+            std.sys.Fs.rename("$root/away", "$home/out")?
+            assert run_hako("$root/desk", ["sync"], "")?.out.contains("received f, reply to f")
+
+            // Before the greeting, the path helps with setting the box up.
+            std.sys.Fs.rename(home, "$root/moved")?
+            assert run_hako("$root/desk", ["sync"], "")?.out.contains("there is no Hako folder at $home")
+        }?
+    }
+}

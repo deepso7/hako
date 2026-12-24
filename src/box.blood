@@ -17,13 +17,24 @@ pub fn serve(home: str)
         fail Problem { text: "expected a greeting" }
     }
     answer(Answer { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
+    try {
+        serve_asks(home, device, hello.id, mut buf)?
+    } catch {
+        // The desk may show why this side stopped, so from here on no reason names a path.
+        std.sys.IoError { kind, .. } => fail Problem { text: storage_reason(kind) }
+        _ => ?
+    }
+}
 
+priv fn serve_asks(home: str, device: Device, desk: str, mut buf: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Problem } {
     while read_ask(mut buf)? is .Some(ask) {
         match ask.op {
-            "put" => serve_put(home, device, hello.id, ask.item, mut buf)?,
-            "list" => serve_list(home, hello.id)?,
-            "get" => serve_get(home, hello.id, ask.id)?,
-            "ack" => serve_ack(home, hello.id, ask.id)?,
+            "put" => serve_put(home, device, desk, ask.item, mut buf)?,
+            "list" => serve_list(home, desk)?,
+            "get" => serve_get(home, desk, ask.id)?,
+            "ack" => serve_ack(home, desk, ask.id)?,
             _ => fail Problem { text: "unexpected message" },
         }
     }
@@ -179,7 +190,12 @@ priv fn serve_list(home: str, desk: str)
 priv fn find_reply(home: str, desk: str, id: str) -> Entry
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if !is_id(id) { fail Problem { text: "the ID is not valid" } }
-    let e = load_entry(home, .Out, id)?
+    let e = try {
+        load_entry(home, .Out, id)?
+    } catch {
+        Problem { .. } => fail Problem { text: "the reply's record is missing or damaged" }
+        _ => ?
+    }
     if e.item.to != desk || e.item.reply_to is .None { fail Problem { text: "there is no such reply" } }
     e
 }
@@ -239,6 +255,11 @@ priv fn serve_get(home: str, desk: str, id: str)
 priv fn serve_ack(home: str, desk: str, id: str)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let e = find_reply(home, desk, id)?
-    save_receipt(home, e.item.id, true, "")?
+    try {
+        save_receipt(home, e.item.id, true, "")?
+    } catch {
+        Problem { .. } => fail Problem { text: "the reply's receipt is damaged" }
+        _ => ?
+    }
     answer(Answer { op: "ok", id: id.clone() })?
 }
