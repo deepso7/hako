@@ -19,9 +19,15 @@ priv fn hako_program() -> str needs { std.sys.Env, std.sys.Fs } { program("hako"
 /// assertion ends the test process without any cleanup, so a watcher ends the daemon then.
 priv fn start(root: str, home: str, hako_path: str) -> std.sys.IoChild
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    start_with(root, home, hako_path, ["--every", "1", "--longest", "2"])?
+}
+
+priv fn start_with(root: str, home: str, hako_path: str, args: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(testkit())
     for a in ["watch", program("hakod", "HAKOD_BIN")] { std.sys.arg(mut cmd, a) }
-    for a in ["--every", "1", "--longest", "2", "--hako", hako_path.clone()] { std.sys.arg(mut cmd, a) }
+    for a in ["--hako", hako_path.clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
     cmd.env = .Some(["HAKO_HOME=$home"])
     let options = std.sys.SpawnOptions {
         stdout: .File { path: "$root/log", append: true }, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped()
@@ -117,7 +123,7 @@ test "files and replies make the round trip with nobody running a sync" {
             assert hako.list_entries("$root/box", .In)?.entries.len() == 2
             assert hako.list_entries("$root/desk", .In)?.entries.len() == 2
             assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
-            assert log(root)?.ends_with("\nstopped\n")
+            assert log(root)?.ends_with("\nstopped\n") && !log(root)?.contains("presence")
         }?
     }
 }
@@ -141,6 +147,96 @@ test "a box that was away gets its item once it is back" {
             assert soon() { is_delivered("$root/desk", item)? }?
             assert soon() { log(root)?.contains("in contact with box\ndelivered ${hako.short_id(item.id)} late to box\n") }?
             assert hako.list_entries("$root/box", .In)?.entries.len() == 1
+        }?
+    }
+}
+
+priv fn is_number(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+    }
+    !s.is_empty()
+}
+
+/// The lines about presence, with every number as `N`.
+priv fn presence_lines(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in log(root)?.lines() {
+        if !line.starts_with("presence: ") { continue }
+        let words: Vec<str> = []
+        for word in line[10..].clone().split(" ") {
+            words.push(if is_number(word) { "N" } else { word.clone() })
+        }
+        out.push(std.text.join(words, " "))
+    }
+    out
+}
+
+/// Whether the latest line about presence is `line`. A slow machine can add changes before it.
+priv fn is_now(root: str, line: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lines = presence_lines(root)?
+    !lines.is_empty() && lines[lines.len() - 1] == line
+}
+
+test "presence follows a box that goes away, comes back, is replaced and is removed" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let (desk, reached) = ("$root/desk", "box recently reached, N s ago")
+            let _ = hako.init_home("$root/new", "box")?
+            // Set aside, so that at first there is nothing to send.
+            let item = save(root, "f")?
+            let queued = hako.item_dir(desk, .Out, item.id)
+            std.sys.Fs.rename(queued, "$root/later")?
+            let daemon = start_with(root, desk, hako_program(), ["--presence", "--every", "1", "--longest", "2"])?
+            defer finish(move daemon)
+            assert soon() { is_now(root, reached)? }?
+            std.sys.Fs.rename("$root/box", "$root/away")?
+            assert soon() { is_now(root, "box last reached N s ago")? }?
+            std.sys.Fs.rename("$root/away", "$root/box")?
+            assert soon() { is_now(root, reached)? }?
+
+            // The desk cannot lock a folder to note the failed try, so this sync ends with no report.
+            std.sys.Fs.rename("$root/box", "$root/away")?
+            std.sys.Fs.rename("$desk/lock", "$root/lock")?
+            std.sys.Fs.create_dir_mode("$desk/lock", 448)?
+            std.sys.Fs.rename("$root/later", queued)?
+            std.sys.Fs.rename("$root/new", "$root/box")?
+            assert soon() { is_now(root, "box last reached N s ago, and a different device answered since")? }?
+            let text = log(root)?
+            assert text.contains("sync failed") && !text.contains("this is not the box")
+
+            std.sys.Fs.rename("$desk/lock", "$root/no-lock")?
+            std.sys.Fs.rename("$root/lock", "$desk/lock")?
+            std.sys.Fs.rename("$root/box", "$root/new")?
+            std.sys.Fs.rename("$root/away", "$root/box")?
+            assert soon() { is_now(root, reached)? }?
+            hako.remove_peer(desk, "box")?
+            // Longer than it would have stayed recent.
+            std.sys.Clock.sleep(std.time.seconds(4))
+            assert is_now(root, reached)?
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+        }?
+    }
+}
+
+test "presence contacts no device that a sync leaves alone" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            // Only sending is allowed, so without an item there is no reason to contact it.
+            let box = hako.find_peer("$root/desk", "box")?
+            hako.save_peer("$root/desk", hako.Peer { back: false, ..box })?
+            let daemon = start_with(root, "$root/desk", hako_program(), ["--presence", "--every", "1", "--longest", "2"])?
+            defer finish(move daemon)
+            std.sys.Clock.sleep(std.time.seconds(2))
+            let start = "a device counts as recently reached for N s"
+            assert presence_lines(root)? == [start.clone()]
+            let item = save(root, "f")?
+            // It is still there, but once it has the item nobody asks it any more.
+            assert soon() { is_now(root, "box last reached N s ago")? }?
+            assert presence_lines(root)? == [start, "box recently reached, N s ago", "box last reached N s ago"]
+            assert is_delivered("$root/desk", item)?
         }?
     }
 }

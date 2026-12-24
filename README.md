@@ -86,6 +86,20 @@ build/hakod
 - **It connects to local folders and over SSH only.** A device that another program enrolled over a connection of its own stays enrolled, and `hakod` logs once that it leaves the device to that program.
 - **It uses the `hako` program beside it** for a folder on this machine, or the one named by `--hako PATH`.
 
+With `--presence` it also logs when each device was last reached:
+
+```text
+presence: box recently reached, 0 s ago
+presence: box last reached 91 s ago
+```
+
+- **Reached means it answered as the device you enrolled.** Neither enrolling a device nor what became of a file counts. If a different device answers in its place, it stops being recent at once.
+- **It logs changes only.** A device is recent for three times `--every`, so 90 seconds unless you change that. A busy sync can delay a line until it ends. If waits or syncs take longer than that time, a device that always answers can go back and forth.
+- **"Last reached" does not mean off.** `hakod` makes no extra contact for this. A device that you only send to is contacted only when something is waiting for it, so it soon stops being recent.
+- **A device that has not answered since the start has no line,** and neither does one that you remove. Nothing is saved, so a restart begins again.
+- **The age counts from just before connecting,** so it can be a little too long. After the machine slept or its clock was changed, a device is not recent until it answers again.
+- **It covers contact from this side only,** and nothing else can ask `hakod` for it. If a sync fails as a whole, the devices it reached are not counted, but a different device in the place of one still is.
+
 ## Trust
 
 - **SSH proves which machine answered.** Hako refuses host keys that you haven't accepted, or that have changed. It also checks that the Hako folder has the ID you enrolled, before sending any file or file name.
@@ -174,6 +188,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | File in `hakod/src/` | Holds |
 |---|---|
 | `round.blood` | What to log about a sync, and how long to wait for the next one |
+| `presence.blood` | When each device last answered, and when to log that |
 | `main.blood` | The options, the lock, the loop and stopping |
 
 `hakod/testkit/` is a program for those tests only. It ends a daemon whose test died, and stands in for a `hako` that hangs.

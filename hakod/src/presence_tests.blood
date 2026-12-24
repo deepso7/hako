@@ -1,0 +1,159 @@
+namespace hakod
+
+priv const RECENT: u64 = 90 * SECOND
+
+priv fn enrolled(name: str, id: str) -> hako.Peer {
+    hako.Peer { v: hako.LAYOUT, name: name.clone(), id: id.clone(), transport: "ssh", address: name.clone(), send: true, back: true }
+}
+
+/// Both clocks `seconds` after the start, with the wall clock `jump` seconds further.
+priv fn at(seconds: u64, jump: i64) -> Moment {
+    Moment { ticks: seconds * SECOND, wall: (seconds.to_i64() + jump) * SECOND.to_i64() }
+}
+
+/// What one sync that contacted `p` after `seconds` adds.
+priv fn hear(mut seen: Vec<Seen>, p: hako.Peer, seconds: u64, move outcome: hako.PeerOutcome) {
+    let contacts: Vec<Contact> = [Contact { peer: p.clone(), began: at(seconds, 0), mismatched: outcome is .NoContact(.WrongDevice) }]
+    let r = hako.SyncReport { peers: [hako.PeerReport { name: p.name.clone(), id: p.id.clone(), outcome }] }
+    learn(mut seen, r, contacts)
+    doubt(mut seen, contacts)
+}
+
+test "only an accepted greeting counts as reaching a device" {
+    let box = enrolled("box", "1")
+    let off = hako.PeerOutcome.NoContact(.Unreachable { reason: "off" })
+    let lost = hako.PeerOutcome.NoContact(.Lost { reason: "gone" })
+    let bad = hako.PeerOutcome.BadRecord { reason: "why" }
+    let outcomes: Vec<(hako.PeerOutcome, bool)> = [
+        (.Finished, true), (lost, true), (off, false), (.NoContact(.WrongDevice), false), (.NotContacted, false), (bad, false),
+    ]
+    for (outcome, reached) in outcomes {
+        let seen: Vec<Seen> = []
+        hear(mut seen, box, 0, outcome.clone())
+        assert changes(mut seen, RECENT, at(2, 0)) == if reached { ["presence: box recently reached, 2 s ago"] } else { [] }
+        // Whatever the first try did, a failed one neither renews nor ends what is known.
+        hear(mut seen, box, 50, .NoContact(.Unreachable { reason: "off" }))
+        assert changes(mut seen, RECENT, at(60, 0)).is_empty()
+        assert changes(mut seen, RECENT, at(90, 0)) == if reached { ["presence: box last reached 90 s ago"] } else { [] }
+    }
+    // A delivered file proves nothing here, not even beside a contact.
+    let seen: Vec<Seen> = []
+    let item = item("f")
+    let r = hako.SyncReport { sent: [hako.SentReport { item, outcome: .Delivered }] }
+    learn(mut seen, r, [Contact { peer: box, began: at(0, 0) }])
+    assert seen.is_empty()
+}
+
+test "a device is logged only when it becomes recent or stops being so" {
+    let (a, b) = (enrolled("a", "1"), enrolled("b", "2"))
+    let seen: Vec<Seen> = []
+    assert next_lapse(seen, RECENT, at(0, 0)).is_none()
+    hear(mut seen, a, 0, .Finished)
+    hear(mut seen, b, 30, .Finished)
+    assert changes(mut seen, RECENT, at(30, 0)).len() == 2
+    assert next_lapse(seen, RECENT, at(40, 0)) == .Some(50 * SECOND)
+    hear(mut seen, a, 60, .Finished)
+    assert changes(mut seen, RECENT, at(119, 0)).is_empty()
+    assert next_lapse(seen, RECENT, at(119, 0)) == .Some(SECOND)
+    assert changes(mut seen, RECENT, at(120, 0)) == ["presence: b last reached 90 s ago"]
+    assert next_lapse(seen, RECENT, at(120, 0)) == .Some(30 * SECOND)
+    assert changes(mut seen, RECENT, at(200, 0)) == ["presence: a last reached 140 s ago"]
+    assert next_lapse(seen, RECENT, at(200, 0)).is_none()
+    hear(mut seen, b, 210, .Finished)
+    assert changes(mut seen, RECENT, at(210, 0)) == ["presence: b recently reached, 0 s ago"]
+    // A sync can take so long that its own contact is old by the time it ends.
+    let late: Vec<Seen> = []
+    hear(mut late, a, 0, .Finished)
+    assert changes(mut late, RECENT, at(300, 0)) == ["presence: a last reached 300 s ago"]
+}
+
+test "another device at the same place ends it at once, until the right one answers" {
+    let box = enrolled("box", "1")
+    let seen: Vec<Seen> = []
+    hear(mut seen, box, 0, .Finished)
+    assert changes(mut seen, RECENT, at(0, 0)).len() == 1
+    hear(mut seen, box, 10, .NoContact(.WrongDevice))
+    assert changes(mut seen, RECENT, at(10, 0)) == [
+        "presence: box last reached 10 s ago, and a different device answered since",
+    ]
+    for outcome in [hako.PeerOutcome.NoContact(.WrongDevice), hako.PeerOutcome.NoContact(.Unreachable { reason: "off" })] {
+        hear(mut seen, box, 20, outcome.clone())
+        assert changes(mut seen, RECENT, at(20, 0)).is_empty()
+    }
+    hear(mut seen, box, 30, .Finished)
+    assert changes(mut seen, RECENT, at(30, 0)) == ["presence: box recently reached, 0 s ago"]
+}
+
+test "a mismatch is noted for the contact under way, without a report" {
+    let (a, b) = (enrolled("a", "1"), enrolled("b", "2"))
+    let contacts: Mutex<Vec<Contact>> = Mutex.new([])
+    defer drop_contacts(move contacts)
+    provide { Watched(contacts) } {
+        // Nothing to mark yet.
+        hako.Report.tell(.NoContact { peer: "a", trouble: .WrongDevice })
+        for (p, trouble) in [(a.clone(), hako.Trouble.WrongDevice), (b.clone(), hako.Trouble.Lost { reason: "gone" })] {
+            contacts.with { mut c => c.push(Contact { peer: p.clone(), began: at(5, 0) }) }
+            hako.Report.tell(.NoContact { peer: p.name.clone(), trouble: trouble.clone() })
+        }
+    }
+    let seen: Vec<Seen> = []
+    for p in [a, b] { hear(mut seen, p, 0, .Finished) }
+    assert changes(mut seen, RECENT, at(0, 0)).len() == 2
+    contacts.with { mut c => doubt(mut seen, c) }
+    assert changes(mut seen, RECENT, at(6, 0)) == ["presence: a last reached 6 s ago, and a different device answered since"]
+}
+
+test "an age that the clocks disagree on is never recent" {
+    // Slept for an hour, and set back by an hour.
+    let jumps: Vec<(i64, u64)> = [(3600, 3610), (-3600, 10)]
+    for (jump, ago) in jumps {
+        let seen: Vec<Seen> = []
+        hear(mut seen, enrolled("box", "1"), 0, .Finished)
+        assert changes(mut seen, RECENT, at(0, 0)).len() == 1
+        // Small corrections to the wall clock are normal.
+        assert changes(mut seen, RECENT, at(10, 5)).is_empty() && changes(mut seen, RECENT, at(10, -5)).is_empty()
+        assert changes(mut seen, RECENT, at(10, jump)) == [
+            "presence: box last reached about $ago s ago, but the clock jumped or the machine slept",
+        ]
+    }
+}
+
+test "a device that was removed or moved is forgotten, and a new name is used" {
+    let box = enrolled("box", "1")
+    let seen: Vec<Seen> = []
+    hear(mut seen, box, 0, .Finished)
+    assert changes(mut seen, RECENT, at(0, 0)).len() == 1
+    keep_enrolled(mut seen, [enrolled("other", "2"), hako.Peer { name: "renamed", ..box.clone() }])
+    assert changes(mut seen, RECENT, at(90, 0)) == ["presence: renamed last reached 90 s ago"]
+    let lists: Vec<Vec<hako.Peer>> = [[], [enrolled("box", "2")], [hako.Peer { address: "elsewhere", ..box.clone() }]]
+    for now in lists {
+        let left: Vec<Seen> = []
+        hear(mut left, box, 0, .Finished)
+        keep_enrolled(mut left, now)
+        assert left.is_empty()
+    }
+}
+
+/// Never connects, after taking its time.
+layer Away: hako.Transport needs { std.sys.Clock } {
+    fn check(peer: hako.Peer) fails { hako.Problem } {}
+    fn open(peer: hako.Peer) fails { hako.Lost } {
+        std.sys.Clock.sleep(std.time.seconds(7))
+        fail hako.Lost { reason: "off" }
+    }
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } { bytes.len() }
+    fn close() {}
+}
+
+test "the time of a contact is taken before connecting" {
+    provide { std.sys.Clock.Test } {
+        let contacts: Mutex<Vec<Contact>> = Mutex.new([])
+        defer drop_contacts(move contacts)
+        std.sys.Clock.sleep(std.time.seconds(3))
+        let opened = provide { Away, Timed(contacts) } { try hako.Transport.open(enrolled("box", "1")) }
+        assert !opened.is_ok() && Moment.now().ticks == 10 * SECOND
+        let (n, began) = contacts.with { mut c => (c.len(), c[0].began) }
+        assert n == 1 && began.ticks == 3 * SECOND && began.wall == 3 * SECOND.to_i64()
+    }
+}

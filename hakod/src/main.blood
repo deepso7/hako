@@ -21,6 +21,8 @@ pub struct Hakod {
     /// The hako program to use [default: the one beside hakod]
     @cli.Command(value_name: "PATH", complete: "files")
     hako: Option<str>
+    /// Also log when each device was last reached
+    presence: bool
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
@@ -34,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.St
         }
         try {
             let (home, program) = (home_path()?, args.hako ?? program_beside()?)
-            provide { std.sys.Signals.Live, std.tasks.PoolTasks } { run(home, program, Pace { every, longest })? }
+            provide { std.sys.Signals.Live, std.tasks.PoolTasks } { run(home, program, Pace { every, longest }, args.presence)? }
             0
         } catch {
             hako.Problem { text, .. } => {
@@ -61,7 +63,7 @@ priv fn program_beside() -> str needs { std.sys.Process } fails { std.sys.IoErro
 
 /// Holds the folder's daemon lock for as long as it runs. The system frees it however the process
 /// ends. It is not the library's own `lock`, which is only for short changes.
-priv fn run(home: str, program: str, pace: Pace)
+priv fn run(home: str, program: str, pace: Pace, presence: bool)
     needs {
         std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
     }
@@ -83,11 +85,12 @@ priv fn run(home: str, program: str, pace: Pace)
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.SignalWatcher.close(move signals)?
     say("syncing ${device.name} at $home every ${pace.every} s")
-    sync_until_stopped(home, program, pace, signals)?
+    if presence { say("presence: a device counts as recently reached for ${recent_ns(pace) / 1_000_000_000} s") }
+    sync_until_stopped(home, program, pace, presence, signals)?
     say("stopped")
 }
 
-priv fn sync_until_stopped(home: str, program: str, pace: Pace, signals: std.sys.SignalWatcher)
+priv fn sync_until_stopped(home: str, program: str, pace: Pace, presence: bool, signals: std.sys.SignalWatcher)
     needs {
         std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
     }
@@ -96,7 +99,7 @@ priv fn sync_until_stopped(home: str, program: str, pace: Pace, signals: std.sys
     defer std.sync.WaitFlag.close(move ended)
     scope {
         let work = fork {
-            sync_for_ever(home, program, pace)
+            sync_for_ever(home, program, pace, presence)
             ended.notify_all()
         }
         let trouble: Option<std.sys.IoError> = try {
@@ -117,29 +120,77 @@ priv fn sync_until_stopped(home: str, program: str, pace: Pace, signals: std.sys
 }
 
 /// One sync at a time, until the task is cancelled.
-priv fn sync_for_ever(home: str, program: str, pace: Pace)
+priv fn sync_for_ever(home: str, program: str, pace: Pace, presence: bool)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let before: Vec<str> = []
     let wait = pace.every
+    // Stays empty without `presence`.
+    let seen: Vec<Seen> = []
     while true {
-        let (lines, troubled) = sync_once(home, program)
+        let (lines, troubled) = sync_once(home, program, presence, mut seen)
         if std.tasks.scope_cancelled() { return }
         for line in news(before, lines) { say(line) }
         before = lines
         wait = pace.next(wait, troubled)
+        say_changes(home, pace, mut seen)
         try {
-            std.tasks.sleep(std.time.seconds(wait.to_i64()))?
+            rest(home, pace, wait * 1_000_000_000, mut seen)?
         } catch {
             std.tasks.Cancelled { .. } => return
         }
     }
 }
 
-priv fn sync_once(home: str, program: str) -> (Vec<str>, bool)
+/// Waits for `wait` nanoseconds. Wakes in between only to log a device that is no longer recent.
+priv fn rest(home: str, pace: Pace, wait: u64, mut seen: Vec<Seen>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let left = wait
+    while next_lapse(seen, recent_ns(pace), Moment.now()) is .Some(lapse) && lapse < left {
+        // Never zero, so that this cannot spin.
+        let nap = std.num.max(lapse, 1_000_000)
+        std.tasks.sleep(std.time.nanos(nap))?
+        say_changes(home, pace, mut seen)
+        if nap >= left { return }
+        left -= nap
+    }
+    std.tasks.sleep(std.time.nanos(left))?
+}
+
+priv fn say_changes(home: str, pace: Pace, mut seen: Vec<Seen>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if seen.is_empty() { return }
+    // When the folder cannot be read, nothing says that a device was removed.
+    if readable_peers(home) is .Some(enrolled) { keep_enrolled(mut seen, enrolled) }
+    for line in changes(mut seen, recent_ns(pace), Moment.now()) { say(line) }
+}
+
+priv fn readable_peers(home: str) -> Option<Vec<hako.Peer>> needs { std.sys.Fs } {
+    let names = try { hako.peer_names(home)? } catch { std.sys.IoError { .. } => return .None }
+    let out: Vec<hako.Peer> = []
+    for name in names {
+        if readable_peer(home, name) is .Some(peer) { out.push(peer.clone()) }
+    }
+    .Some(out)
+}
+
+priv fn readable_peer(home: str, name: str) -> Option<hako.Peer> needs { std.sys.Fs } {
+    try {
+        hako.read_peer(home, name)?
+    } catch {
+        hako.Problem { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn sync_once(home: str, program: str, presence: bool, mut seen: Vec<Seen>) -> (Vec<str>, bool)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     provide { hako.Report.Silent } {
         try {
-            let report = hako.sync_all(home, program)?
+            let report = if presence {
+                sync_and_learn(home, program, mut seen)?
+            } else {
+                hako.sync_all(home, program)?
+            }
             (describe(report, reached_otherwise(home, report)), is_troubled(report))
         } catch {
             hako.Problem { text, .. } => (["sync failed: $text"], true)
@@ -148,19 +199,37 @@ priv fn sync_once(home: str, program: str) -> (Vec<str>, bool)
     }
 }
 
+/// As `hako.sync_all`, and notes which devices answered. When it fails there is no report, so
+/// only a different device in the place of an enrolled one is noted.
+priv fn sync_and_learn(home: str, program: str, mut seen: Vec<Seen>) -> hako.SyncReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, hako.Problem } {
+    let contacts: Mutex<Vec<Contact>> = Mutex.new([])
+    defer drop_contacts(move contacts)
+    // Also runs when the sync fails.
+    defer note_mismatches(mut seen, contacts)
+    let report = provide {
+        hako.Transport.Processes(.Program(program.clone())), Timed(contacts), Watched(contacts)
+    } {
+        hako.sync_all_over(home)?
+    }
+    contacts.with { mut c => learn(mut seen, report, c) }
+    report
+}
+
+priv fn note_mismatches(mut seen: Vec<Seen>, contacts: Mutex<Vec<Contact>>) {
+    contacts.with { mut c => doubt(mut seen, c) }
+}
+
+priv fn drop_contacts(move contacts: Mutex<Vec<Contact>>) { let _ = Mutex.into_inner(move contacts) }
+
 /// The peers that were passed over only because another program connects to them. Their records are
 /// good, so the log must not read as if they need repair.
 priv fn reached_otherwise(home: str, r: hako.SyncReport) -> Vec<hako.Peer> needs { std.sys.Fs } {
     let out: Vec<hako.Peer> = []
     for p in r.peers {
         if !(p.outcome is .BadRecord { .. }) { continue }
-        let found: Option<hako.Peer> = try {
-            hako.read_peer(home, p.name)?
-        } catch {
-            hako.Problem { .. } => .None
-            std.sys.IoError { .. } => .None
-        }
-        if found is .Some(peer) && is_foreign(peer.transport) { out.push(peer.clone()) }
+        if readable_peer(home, p.name) is .Some(peer) && is_foreign(peer.transport) { out.push(peer.clone()) }
     }
     out
 }
