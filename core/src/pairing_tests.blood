@@ -1,0 +1,578 @@
+namespace hako
+
+priv const KEY: str = "KeyOfTheBox1"
+priv const OTHER_KEY: str = "KeyOfTheBox2"
+priv const OWN_KEY: str = "KeyOfThisDevice"
+
+priv fn identity_of(key: str) -> Identity { Identity { transport: "example.link", key: key.clone() } }
+
+priv fn box_card() -> Card { Card { v: LAYOUT, id: BOX, name: "attic", identity: identity_of(KEY) } }
+
+priv fn box_guest() -> Guest { Guest { mine: identity_of(OWN_KEY), who: identity_of(KEY) } }
+
+/// Consent to `card` just as it is, for nothing yet.
+priv fn agree(name: str, card: Card) -> Consent {
+    Consent { name: name.clone(), id: card.id.clone(), identity: card.identity.clone() }
+}
+
+priv fn pair_code(card: Card, consent: Consent) -> Option<Code> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        save_pairing("/desk", identity_of(OWN_KEY), card, consent)?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+/// The code a caller is turned away with, or `.None` when it may go ahead.
+priv fn ask_code(home: str, who: Identity, claimed: str, scope: Scope) -> Option<Code>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        if authorize(home, Guest { mine: identity_of(OWN_KEY), who: who.clone() }, claimed, scope)? { .None } else { .Some(.NotAllowed) }
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+priv fn is_card(text: str) -> bool {
+    try {
+        let _ = parse_card(text)?
+        true
+    } catch {
+        Problem { .. } => false
+    }
+}
+
+test "each device pairs for itself, and only both together may ask each other" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        old_box()?
+        for home in ["/desk", "/box"] { upgrade_home(home)? }
+        // Each card crosses as text, and each owner confirms what the other one reads out.
+        let desk_card = card_for("/desk", identity_of("KeyOfTheDesk"))?
+        let box = card_for("/box", identity_of(KEY))?
+        assert desk_card.id == DESK && desk_card.name == "desk"
+        let desk_copy = parse_card(std.json.encode(desk_card))?
+        let box_copy = parse_card(std.json.encode(box))?
+
+        save_pairing("/desk", identity_of(OWN_KEY), box_copy, Consent { accept: true, collect: true, ..agree("box", box) })?
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none()
+        // The box has not agreed to anything yet.
+        assert ask_code("/box", identity_of("KeyOfTheDesk"), DESK, .Accept)? is .Some(.NotEnrolled)
+
+        save_pairing("/box", identity_of(OWN_KEY), desk_copy, Consent { accept: true, ..agree("desk", desk_card) })?
+        assert ask_code("/box", identity_of("KeyOfTheDesk"), DESK, .Accept)?.is_none()
+        // What one side allows says nothing about the other.
+        assert ask_code("/box", identity_of("KeyOfTheDesk"), DESK, .Collect)? is .Some(.NotAllowed)
+        assert ask_code("/desk", identity_of(KEY), BOX, .Collect)?.is_none()
+    }
+}
+
+test "a card that was swapped on the way is not enrolled" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        let real = box_card()
+        let swapped = [
+            Card { identity: identity_of(OTHER_KEY), ..real.clone() },
+            Card { identity: Identity { transport: "example.other", key: KEY }, ..real.clone() },
+            Card { id: REPLY, ..real.clone() },
+        ]
+        for card in swapped { assert pair_code(card, agree("box", real))? is .Some(.NotAllowed) }
+        assert pair_code(Card { v: LAYOUT + 1, ..real.clone() }, agree("box", real))? is .Some(.Damaged)
+        let own = Card { id: DESK, ..real.clone() }
+        assert pair_code(own, agree("box", own))? is .Some(.NotAllowed)
+        // This device's own key under another ID would let it in as someone else.
+        let mirror = Card { identity: identity_of(OWN_KEY), ..real.clone() }
+        assert pair_code(mirror, agree("box", mirror))? is .Some(.NotAllowed)
+        assert pair_code(real, agree("../box", real))?.is_some()
+        assert pairing_names("/desk")?.is_empty() && !std.sys.Fs.exists("/desk/pairs")?
+    }
+}
+
+test "only the proved key lets a caller in, never the ID or name it claims" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        let all = Consent { accept: true, collect: true, ..agree("box", box_card()) }
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), all)?
+        let far = Card { id: REPLY, identity: identity_of(OTHER_KEY), ..box_card() }
+        save_pairing("/desk", identity_of(OWN_KEY), far, Consent { accept: true, collect: true, ..agree("far", far) })?
+        // The name the device gave itself is not used for anything.
+        assert admit("/desk", box_guest())?.name == "box"
+
+        for scope in [Scope.Accept, .Collect] {
+            assert ask_code("/desk", identity_of(KEY), BOX, scope)?.is_none()
+            let strangers = [
+                identity_of("KeyOfNobody"),
+                identity_of("KeyOfTheBox"), identity_of("keyofthebox1"), identity_of("KeyOfTheBox12"),
+            ]
+            for who in strangers { assert ask_code("/desk", who, BOX, scope)? is .Some(.NotEnrolled) }
+            // The same key in another transport, for one end or for both.
+            let other = Identity { transport: "example.other", key: KEY }
+            assert ask_code("/desk", other, BOX, scope)? is .Some(.NotAllowed)
+            let elsewhere = Guest { mine: Identity { transport: "example.other", key: OWN_KEY }, who: other }
+            let known = try {
+                admit("/desk", elsewhere)?
+                true
+            } catch {
+                Problem { code, .. } => code != .NotEnrolled
+                _ => ?
+            }
+            assert !known
+            for key in ["", " ", "$KEY ", "$KEY\n", "KeyOfTheB\u{43e}x1"] {
+                assert ask_code("/desk", identity_of(key), BOX, scope)? is .Some(.Other)
+            }
+            // A paired device that claims to be another one, or this one.
+            for id in [REPLY, DESK, "", "attic", "box"] {
+                assert ask_code("/desk", identity_of(KEY), id, scope)? is .Some(.NotAllowed)
+            }
+        }
+    }
+}
+
+test "a paired device may do only what was allowed" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        for accept in [false, true] {
+            for collect in [false, true] {
+                save_pairing("/desk", identity_of(OWN_KEY), box_card(), Consent { accept, collect, ..agree("box", box_card()) })?
+                assert ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none() == accept
+                assert ask_code("/desk", identity_of(KEY), BOX, .Collect)?.is_none() == collect
+            }
+        }
+        // Consent that names nothing allows nothing, and takes back what was allowed before.
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        assert admit("/desk", box_guest())?.id == BOX
+        for scope in [Scope.Accept, .Collect] {
+            assert ask_code("/desk", identity_of(KEY), BOX, scope)? is .Some(.NotAllowed)
+        }
+    }
+}
+
+test "a pairing is read from literal text, and only when all of it is understood" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        let bare = r#"{"v":1,"name":"box","id":"22222222-2222-4222-8222-222222222222","identity":{"transport":"example.link","key":"KeyOfTheBox1"},"mine":{"transport":"example.link","key":"KeyOfThisDevice"}}"#
+        let full = bare.replace(r#""}}"#, r#""},"accept":true,"collect":true}"#)
+        std.sys.Fs.make_dir_all("/desk/pairs")?
+        put_text("/desk/pairs/box.json", bare)?
+        for scope in [Scope.Accept, .Collect] {
+            assert ask_code("/desk", identity_of(KEY), BOX, scope)? is .Some(.NotAllowed)
+        }
+        put_text("/desk/pairs/box.json", full)?
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none()
+
+        // Another device keeps its access while this record is unusable.
+        let far = Card { id: REPLY, identity: identity_of(OTHER_KEY), ..box_card() }
+        save_pairing("/desk", identity_of(OWN_KEY), far, Consent { accept: true, ..agree("far", far) })?
+        let unusable = [
+            "", "{", full.replace(r#""v":1"#, r#""v":2"#), full.replace(r#""name":"box""#, r#""name":"far""#),
+            full.replace(BOX, "x"), full.replace(KEY, ""), full.replace(OWN_KEY, ""),
+            full.replace(r#","mine":{"transport":"example.link","key":"KeyOfThisDevice"}"#, ""), full.replace(r#""accept":true"#, r#""accept":"yes""#),
+            full.replace(r#""v":1"#, r#""v":1,"until":"2027-01-01T00:00:00Z""#),
+        ]
+        for text in unusable {
+            put_text("/desk/pairs/box.json", text)?
+            assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotEnrolled)
+            assert ask_code("/desk", identity_of(OTHER_KEY), REPLY, .Accept)?.is_none()
+            // It could be the same device, so nothing new is paired until it is dealt with.
+            let new = Card { id: ITEM, identity: identity_of("KeyOfAThird"), ..box_card() }
+            assert pair_code(new, agree("new", new))? is .Some(.Damaged)
+        }
+        remove_peer("/desk", "box")?
+        assert pairing_names("/desk")? == ["far"]
+    }
+}
+
+test "a key, an ID and a name each stand for one device" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        let taken = [
+            ("box", Card { identity: identity_of(OTHER_KEY), ..box_card() }),
+            ("box", Card { id: REPLY, ..box_card() }),
+            ("far", box_card()),
+            ("far", Card { id: REPLY, ..box_card() }),
+            ("far", Card { identity: identity_of(OTHER_KEY), ..box_card() }),
+        ]
+        for (name, card) in taken { assert pair_code(card, agree(name, card))? is .Some(.Conflict) }
+
+        // Records copied by hand could still share a key. Then nobody gets in with it.
+        let copy = std.sys.Fs.read_text("/desk/pairs/box.json")?.replace(r#""box""#, r#""far""#)
+        put_text("/desk/pairs/far.json", copy)?
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.Conflict)
+    }
+}
+
+test "devices enrolled to be reached and paired ones share names but not rights" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        let peer = Peer {
+            v: LAYOUT, name: "box", id: BOX, transport: "ssh", address: "me@far.example", send: true, back: true,
+        }
+        save_peer("/desk", peer)?
+        let record = std.sys.Fs.read_text("/desk/peers/box.json")?
+        // Enrolling a device to reach it lets it ask for nothing.
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotEnrolled)
+        assert pair_code(box_card(), agree("far", box_card()))? is .Some(.Conflict)
+        let far = Card { id: REPLY, ..box_card() }
+        assert pair_code(far, agree("box", far))? is .Some(.Conflict)
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), Consent { accept: true, ..agree("box", box_card()) })?
+        assert std.sys.Fs.read_text("/desk/peers/box.json")? == record
+
+        remove_peer("/desk", "box")?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        // A pairing says nothing about how to reach the device.
+        assert find_code("box")? is .Some(.NotEnrolled) && list_peers("/desk")?.is_empty()
+        assert save_code(Peer { id: REPLY, ..peer.clone() })? is .Some(.Conflict)
+        assert save_code(Peer { name: "far", ..peer.clone() })? is .Some(.Conflict)
+        assert save_code(peer)?.is_none()
+    }
+}
+
+test "a removed device gets nothing until it is paired again with a confirmed card" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        let all = Consent { accept: true, collect: true, ..agree("box", box_card()) }
+        save_peer("/desk", Peer {
+            v: LAYOUT, name: "box", id: BOX, transport: "local", address: "/box", send: true, back: true,
+        })?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), all)?
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none()
+        // One removal ends both, and the next request already notices.
+        remove_peer("/desk", "box")?
+        for scope in [Scope.Accept, .Collect] {
+            assert ask_code("/desk", identity_of(KEY), BOX, scope)? is .Some(.NotEnrolled)
+        }
+        assert find_code("box")? is .Some(.NotEnrolled) && remove_code("box")? is .Some(.NotEnrolled)
+
+        // The same device with a new key: the old key stays out.
+        let new = Card { identity: identity_of(OTHER_KEY), ..box_card() }
+        save_pairing("/desk", identity_of(OWN_KEY), new, Consent { accept: true, ..agree("box", new) })?
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotEnrolled)
+        assert ask_code("/desk", identity_of(OTHER_KEY), BOX, .Accept)?.is_none()
+        remove_peer("/desk", "box")?
+        assert ask_code("/desk", identity_of(OTHER_KEY), BOX, .Accept)? is .Some(.NotEnrolled)
+    }
+}
+
+test "cards hold only what they should" {
+    let good = r#"{"v":1,"id":"22222222-2222-4222-8222-222222222222","name":"attic","identity":{"transport":"example.link","key":"KeyOfTheBox1"}}"#
+    let card = parse_card(good)?
+    assert card.id == BOX && card.name == "attic" && card.identity.transport == "example.link"
+    assert card.identity.key == KEY
+    let long = ""
+    for _ in 0..MAX_KEY { long.push("k") }
+    assert is_card(good.replace(KEY, long))
+    let bad = [
+        "", "{}", "$good$good", good.replace(r#""v":1"#, r#""v":2"#), good.replace(BOX, "x"),
+        good.replace("attic", "a b"), good.replace("example.link", "../x"), good.replace(KEY, ""),
+        good.replace(KEY, "a b"), good.replace(KEY, "a\\u202eb"), good.replace(KEY, "${long}k"),
+        good.replace(r#""v":1"#, r#""v":1,"accept":true"#),
+    ]
+    for text in bad { assert !is_card(text) }
+}
+
+test "what is held for an ID counts replies too" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        old_box()?
+        assert held_for("/box", DESK)? == 1 && held_for("/box", REPLY)? == 0
+        save_receipt("/box", REPLY, true, "")?
+        assert held_for("/box", DESK)? == 0
+    }
+}
+
+test "a removal that was reported survives a power cut, even after a failed try" {
+    let failures: u64 = 0
+    for at in 0..32 {
+        for seed in 0..16 {
+            provide { std.sim.SimDisk(), std.sys.SimFs } {
+                seed_box()?
+                upgrade_home("/box")?
+                let card = Card { id: DESK, ..box_card() }
+                save_pairing("/box", identity_of(OWN_KEY), card, Consent { accept: true, ..agree("desk", card) })?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let failed = try {
+                    remove_peer("/box", "desk")?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true
+                    _ => ?
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if failed {
+                    failures += 1
+                    // Either answer to the second try means that the device is gone.
+                    try { remove_peer("/box", "desk")? } catch {
+                        Problem { code, .. } => { assert code == .NotEnrolled }
+                        _ => ?
+                    }
+                }
+                std.sim.Disk.crash(seed)
+                assert ask_code("/box", identity_of(KEY), DESK, .Accept)? is .Some(.NotEnrolled)
+            }
+        }
+    }
+    assert failures > 0
+}
+
+test "a pairing counts only under the key of this device that it was made with" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        let all = Consent { accept: true, collect: true, ..agree("box", box_card()) }
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), all)?
+        let record = std.sys.Fs.read_text("/desk/pairs/box.json")?
+        let now = Guest { mine: identity_of("NewKey"), who: identity_of(KEY) }
+        let codes: Vec<Code> = []
+        for guest in [now.clone(), Guest { mine: Identity { transport: "example.other", key: OWN_KEY }, who: identity_of(KEY) }] {
+            for scope in [Scope.Accept, .Collect] {
+                let _ = try { authorize("/desk", guest, BOX, scope)? } catch {
+                    Problem { code, .. } => {
+                        codes.push(code)
+                        false
+                    }
+                    _ => ?
+                }
+            }
+        }
+        assert codes == [Code.NotAllowed, .NotAllowed, .NotAllowed, .NotAllowed]
+        // Nothing was lost: it counts again under the old key, and pairing again moves it to the new one.
+        assert std.sys.Fs.read_text("/desk/pairs/box.json")? == record
+        assert authorize("/desk", box_guest(), BOX, .Accept)?
+        save_pairing("/desk", identity_of("NewKey"), box_card(), all)?
+        assert authorize("/desk", now, BOX, .Accept)?
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotAllowed)
+    }
+}
+
+test "a key of this device is never taken for another device" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        let own = Card { id: REPLY, identity: identity_of(OWN_KEY), ..box_card() }
+        let far = Card { id: REPLY, identity: identity_of(OTHER_KEY), ..box_card() }
+        // The key it had before, its key under the name of another transport, and another device's as its own.
+        for (mine, card) in [
+            (identity_of("NewKey"), own.clone()), (Identity { transport: "example.other", key: OWN_KEY }, own),
+            (identity_of(KEY), far),
+        ] {
+            let refused = try {
+                save_pairing("/desk", mine, card, agree("far", card))?
+                false
+            } catch {
+                Problem { .. } => true
+                _ => ?
+            }
+            assert refused && pairing_names("/desk")? == ["box"]
+        }
+    }
+}
+
+test "the new pairs folder is flushed before anything is saved in it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, PrintedSteps } {
+        old_desk()?
+        upgrade_home("/desk")?
+        std.sys.Stdio.Capture.clear_stderr()
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        let steps: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stderr_text()?.lines() {
+            // The temporary name is different every time.
+            steps.push(if line.starts_with("create /desk/pairs/") { "create record" } else { line.clone() })
+        }
+        assert steps == ["make /desk/pairs", "flush /desk", "create record", "flush /desk/pairs"]
+    }
+}
+
+/// Fails to open one file, as a disk with an error would.
+layer Unreadable(move path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(p: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if p == path { fail std.sys.io(.Other { code: 5 }, p) }
+        std.sys.Fs.open(p, how)?
+    }
+    ..
+}
+
+/// What stops the box from putting an item here.
+priv fn put_trouble() -> str needs { std.sys.Fs } {
+    try {
+        check_guest("/desk", BOX, .Some(box_guest()), .Accept)?
+        "none"
+    } catch {
+        Revoked { .. } => "revoked"
+        std.sys.IoError { .. } => "disk"
+    }
+}
+
+test "a disk error is not taken for a pairing that ended" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), Consent { accept: true, ..agree("box", box_card()) })?
+        // One record is listed before the box's, and one after it.
+        for (name, id, key) in [("a", REPLY, "KeyA"), ("z", ITEM, "KeyZ")] {
+            let card = Card { id: id.clone(), identity: identity_of(key), ..box_card() }
+            save_pairing("/desk", identity_of(OWN_KEY), card, agree(name, card))?
+        }
+        for name in ["a", "z"] { provide { Unreadable("/desk/pairs/$name.json") } { assert put_trouble() == "none" } }
+        provide { Unreadable("/desk/pairs/box.json") } {
+            assert put_trouble() == "disk"
+            // Damage elsewhere does not hide the disk error, and is not one itself.
+            put_text("/desk/pairs/a.json", "{")?
+            put_text("/desk/pairs/z.json", "{")?
+            assert put_trouble() == "disk"
+        }
+        assert put_trouble() == "none"
+        put_text("/desk/pairs/box.json", "{")?
+        assert put_trouble() == "revoked"
+    }
+}
+
+test "only an upgrade that was asked for changes the folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        old_desk()?
+        let old = std.sys.Fs.read_text("/desk/device.json")?
+        assert old.contains(r#""v":1"#)
+        // Neither a good card nor bad ones, making a card, nor anyone calling.
+        let swapped = Card { id: REPLY, ..box_card() }
+        assert pair_code(box_card(), agree("box", box_card()))? is .Some(.NotAllowed)
+        assert pair_code(swapped, agree("box", box_card()))? is .Some(.NotAllowed)
+        assert pair_code(Card { v: 9, ..box_card() }, agree("box", box_card()))? is .Some(.Damaged)
+        assert card_for("/desk", identity_of(OWN_KEY))?.id == DESK
+        let script = new_script([hello_as(BOX)], 0, .Nothing)
+        defer std.sync.Shared.release_mutex(move script)
+        provide { ScriptedConnection(script) } {
+            let turned_away = try {
+                serve_guest("/desk", identity_of(OWN_KEY), identity_of(KEY))?
+                false
+            } catch {
+                Problem { code, .. } => code == .NotEnrolled
+                _ => ?
+            }
+            assert turned_away
+        }
+        assert std.sys.Fs.read_text("/desk/device.json")? == old && !std.sys.Fs.exists("/desk/pairs")?
+
+        upgrade_home("/desk")?
+        let new = r#"{"v":2,"id":"11111111-1111-4111-8111-111111111111","name":"desk"}"#
+        assert std.sys.Fs.read_text("/desk/device.json")? == new && open_home("/desk")?.id == DESK
+        assert load_entry("/desk", .Out, ITEM)?.text == SENT_TEXT
+        upgrade_home("/desk")?
+        assert pair_code(box_card(), agree("box", box_card()))?.is_none()
+        remove_peer("/desk", "box")?
+        assert std.sys.Fs.read_text("/desk/device.json")? == new
+    }
+}
+
+test "pairings do not count in a folder whose layout was changed back" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        let new = std.sys.Fs.read_text("/desk/device.json")?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), Consent { accept: true, ..agree("box", box_card()) })?
+        put_text("/desk/device.json", new.replace(r#""v":2"#, r#""v":1"#))?
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotEnrolled)
+        // An old program may have "removed" the device meanwhile, so upgrading does not bring it back.
+        let refused = try {
+            upgrade_home("/desk")?
+            false
+        } catch {
+            Problem { code, .. } => code == .Conflict
+            _ => ?
+        }
+        assert refused && ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotEnrolled)
+        remove_peer("/desk", "box")?
+        upgrade_home("/desk")?
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotEnrolled)
+    }
+}
+
+test "after any disk error and power cut the folder opens, and holds no pairing in the old layout" {
+    let failures: u64 = 0
+    for at in 1..32 {
+        for seed in 0..16 {
+            provide { std.sim.SimDisk(), std.sys.SimFs } {
+                seed_box()?
+                let card = Card { id: DESK, ..box_card() }
+                let consent = Consent { accept: true, ..agree("desk", card) }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let failed = try {
+                    upgrade_home("/box")?
+                    save_pairing("/box", identity_of(OWN_KEY), card, consent)?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true
+                    _ => ?
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                std.sim.Disk.crash(seed)
+                let device = open_home("/box")?
+                assert device.id == BOX
+                if !pairing_names("/box")?.is_empty() { assert device.v == PAIRED_LAYOUT }
+                if failed {
+                    failures += 1
+                } else {
+                    assert ask_code("/box", identity_of(KEY), DESK, .Accept)?.is_none()
+                }
+                upgrade_home("/box")?
+                save_pairing("/box", identity_of(OWN_KEY), card, consent)?
+                std.sim.Disk.crash(seed)
+                assert ask_code("/box", identity_of(KEY), DESK, .Accept)?.is_none()
+            }
+        }
+    }
+    assert failures > 0
+}
+
+test "an upgrade that was reported survives a power cut, even after a failed try" {
+    let failures: u64 = 0
+    for at in 1..24 {
+        for seed in 0..32 {
+            provide { std.sim.SimDisk(), std.sys.SimFs } {
+                seed_box()?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let failed = try {
+                    upgrade_home("/box")?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true
+                    _ => ?
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if failed {
+                    failures += 1
+                    upgrade_home("/box")?
+                }
+                std.sim.Disk.crash(seed)
+                let device = open_home("/box")?
+                assert device.v == PAIRED_LAYOUT && device.id == BOX
+            }
+        }
+    }
+    assert failures > 0
+}
+
+test "an item from a paired device is shown under the name this user gave it" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        let item = Item { from: BOX, from_name: "far", ..sample_item(ITEM, "a", b"") }
+        assert sender_name("/desk", item) == "far"
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        assert sender_name("/desk", item) == "box"
+        // Trouble with another record does not bring the claimed name back.
+        put_text("/desk/pairs/a.json", "{")?
+        assert sender_name("/desk", item) == "box"
+        assert sender_name("/desk", Item { from: REPLY, ..item.clone() }) == "far"
+        provide { Unreadable("/desk/pairs/a.json") } { assert sender_name("/desk", item) == "box" }
+    }
+}

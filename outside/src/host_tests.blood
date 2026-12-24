@@ -1,0 +1,118 @@
+namespace outside
+
+// A host with a transport of its own, which lets paired devices in through the library alone. The
+// connection is memory and nothing proves a key: the host says who is calling, as one that had checked
+// would. The caller is a script, because the library cannot yet dial a paired device.
+
+priv fn link_key(key: str) -> hako.Identity { hako.Identity { transport: "outside.link", key: key.clone() } }
+
+layer HostConnection(
+    said: view Shared<Mutex<std.bytes.Bytes>>, heard: view Shared<Mutex<std.bytes.Bytes>>,
+): hako.Connection {
+    fn read_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        said.with_mutex { mut s => hako.take_some(mut s, max_bytes, mut into) }
+    }
+    fn write(bytes: [u8]) fails { std.sys.IoError } { heard.with_mutex { mut h => h.push_bytes(bytes) } }
+}
+
+/// What came of one call to the host.
+priv struct Call {
+    heard: str
+    code: Option<hako.Code>
+}
+
+/// Someone with the key `key` calls the device in `home` and says `lines`.
+priv fn call_host(home: str, mine: str, key: str, lines: str) -> Call
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let said = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+    let heard = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move said)
+    defer std.sync.Shared.release_mutex(move heard)
+    said.with_mutex { mut s => s.push_str(lines) }
+    let code: Option<hako.Code> = provide { HostConnection(said, heard) } {
+        try {
+            hako.serve_peer(home, link_key(mine), link_key(key))?
+            .None
+        } catch {
+            hako.Problem { code, .. } => .Some(code)
+            _ => ?
+        }
+    }
+    Call { heard: heard.with_mutex { mut h => std.text.from_utf8_lossy(h.view_of()) }, code }
+}
+
+priv fn hello_line(id: str) -> str {
+    hako.to_line(hako.Ask { v: hako.PROTOCOL, op: "hello", id: id.clone(), name: "a" })
+}
+
+/// Hands the card of `from` to the owner of `to`, who confirms it and pairs.
+priv fn hand_card(from: str, from_key: str, to: str, to_key: str, name: str, allow: bool)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    let card = hako.read_card(std.json.encode(hako.make_card(from, link_key(from_key))?))?
+    let _ = hako.count_held(to, card.id)?
+    hako.pair(to, link_key(to_key), card, hako.Consent {
+        name: name.clone(), id: card.id.clone(), identity: link_key(from_key), accept: allow, collect: allow,
+    })?
+}
+
+test "a host lets in only the device it paired, for what it allowed, until it is removed" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("outside") { root =>
+            let (a, b) = ("$root/a", "$root/b")
+            let id = hako.init_home(a, "laptop")?.id
+            let host_id = hako.init_home(b, "tower")?.id
+            // Pairing never changes the folder by itself. A program asks its user, and then says so.
+            assert hako.open_home(a)?.v != hako.PAIRED_LAYOUT
+            let early = try {
+                hand_card(b, "KeyB", a, "KeyA", "b", false)?
+                false
+            } catch {
+                hako.Problem { code, .. } => code == .NotAllowed
+                _ => ?
+            }
+            assert early && hako.open_home(a)?.v != hako.PAIRED_LAYOUT
+            for side in ["a", "b"] { hako.upgrade_for_pairing("$root/$side")? }
+            assert hako.open_home(a)?.v == hako.PAIRED_LAYOUT && hako.open_home(a)?.id == id
+            hand_card(b, "KeyB", a, "KeyA", "b", false)?
+
+            // Knowing the ID is not enough, nor is the right key before this side has paired too.
+            let list = "${hello_line(id)}${hako.to_line(hako.Ask { op: "list" })}"
+            for key in ["KeyA", "KeyC", "KeyB"] {
+                let r = call_host(b, "KeyB", key, list)?
+                assert r.heard == "" && r.code.is_some()
+            }
+            hand_card(a, "KeyA", b, "KeyB", "a", true)?
+            assert call_host(b, "KeyB", "KeyC", list)?.heard == ""
+            assert call_host(b, "KeyB", "KeyA", hello_line(host_id))?.heard == ""
+
+            // `a` sends an item that its own folder saved, and takes the reply.
+            hako.save_peer(a, hako.Peer {
+                v: hako.LAYOUT, name: "b", id: host_id.clone(), transport: "outside.link", address: "b", send: true,
+                back: true,
+            })?
+            std.sys.Fs.write("$root/note", b"note")?
+            let sent = hako.save(a, "b", "$root/note")?
+            let put = "${hello_line(id)}${hako.to_line(hako.Ask { op: "put", item: sent.text.clone() })}note"
+            let stored = call_host(b, "KeyB", "KeyA", put)?
+            assert stored.code.is_none() && stored.heard.contains(r#""op":"stored""#)
+            assert std.sys.Fs.read_text(hako.item_file(b, .In, sent.item))? == "note"
+            // The host's user sees the name they chose, not the one the caller gave itself.
+            assert sent.item.from_name == "laptop" && hako.sender_name(b, sent.item) == "a"
+
+            let reply = hako.save_reply(b, sent.item.id, "$root/note")?.item
+            let offered = call_host(b, "KeyB", "KeyA", list)?
+            assert offered.heard.contains(reply.id) && !offered.heard.contains(root)
+            let ack = hako.to_line(hako.Ask { op: "ack", id: reply.id.clone() })
+            assert !(hako.item_state(b, reply)? is .Delivered)
+
+            // `a` allows `b` nothing, whatever `b` allows `a`.
+            let back = call_host(a, "KeyA", "KeyB", "${hello_line(host_id)}${hako.to_line(hako.Ask { op: "list" })}")?
+            assert back.code.is_none() && back.heard.contains(r#""op":"refused""#)
+
+            hako.remove_peer(b, "a")?
+            let gone = call_host(b, "KeyB", "KeyA", "${hello_line(id)}$ack")?
+            assert gone.heard == "" && gone.code is .Some(.NotEnrolled)
+            assert !(hako.item_state(b, reply)? is .Delivered)
+        }?
+    }
+}

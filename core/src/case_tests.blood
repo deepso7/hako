@@ -1,0 +1,128 @@
+namespace hako
+
+/// The path that names the same file on a disk that ignores case, such as a Mac's: the spelling that
+/// is already there wins.
+priv fn as_stored(path: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? ""
+    let name = std.path.file_name(path) ?? ""
+    let there = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return path.clone() }
+    for e in there {
+        if std.text.eq_ignore_ascii_case(e.name, name) { return "$dir/${e.name}" }
+    }
+    path.clone()
+}
+
+priv fn as_stored_os(path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } {
+    std.path.OsPath.from_str(as_stored(path.display_safe()))
+}
+
+layer CaselessFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open(as_stored(path), how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open_mode_os(as_stored_os(path), how, mode)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat_os(as_stored_os(path))?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(as_stored(path))? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(as_stored_os(path))? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(as_stored(path))? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(as_stored(from), as_stored(to))? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(as_stored_os(from), as_stored_os(to))?
+    }
+    ..
+}
+
+priv fn known_as(name: str, id: str) -> Peer {
+    Peer { v: LAYOUT, name: name.clone(), id: id.clone(), transport: "local", address: "/box", send: true, back: true }
+}
+
+priv fn card_of(id: str, key: str) -> Card { Card { id: id.clone(), identity: identity_of(key), ..box_card() } }
+
+/// What enrolling does with names that differ only in case, on whatever disk is provided.
+priv fn check_aliases() needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, Problem, std.Malformed } {
+    old_desk()?
+    upgrade_home("/desk")?
+    assert save_code(known_as("Box", BOX))?.is_none()
+    let peer = std.sys.Fs.read_text("/desk/peers/Box.json")?
+    let far = card_of(REPLY, OTHER_KEY)
+    // As a peer or a pairing, for another device or the same one.
+    for name in ["box", "BOX"] {
+        for id in [REPLY, BOX] { assert save_code(known_as(name, id))? is .Some(.Conflict) }
+        assert pair_code(far, agree(name, far))? is .Some(.Conflict)
+        assert pair_code(box_card(), agree(name, box_card()))? is .Some(.Conflict)
+        assert remove_code(name)? is .Some(.NotEnrolled) && find_code(name)? is .Some(.NotEnrolled)
+    }
+    assert std.sys.Fs.read_text("/desk/peers/Box.json")? == peer && find_code("Box")?.is_none()
+    assert peer_names("/desk")? == ["Box"]
+    assert pairing_names("/desk")?.is_empty()
+
+    // The same with only a pairing to collide with.
+    assert remove_code("Box")?.is_none()
+    assert pair_code(box_card(), Consent { accept: true, ..agree("Box", box_card()) })?.is_none()
+    let pairing = std.sys.Fs.read_text("/desk/pairs/Box.json")?
+    for name in ["box", "BOX"] {
+        for id in [REPLY, BOX] { assert save_code(known_as(name, id))? is .Some(.Conflict) }
+        assert pair_code(far, agree(name, far))? is .Some(.Conflict)
+        assert remove_code(name)? is .Some(.NotEnrolled)
+    }
+    assert std.sys.Fs.read_text("/desk/pairs/Box.json")? == pairing && pairing_names("/desk")? == ["Box"]
+    assert peer_names("/desk")?.is_empty()
+
+    // Its own spelling still changes it, and removing it frees the name for any spelling.
+    assert save_code(known_as("Box", BOX))?.is_none() && save_code(known_as("Box", BOX))?.is_none()
+    assert pair_code(box_card(), agree("Box", box_card()))?.is_none()
+    assert remove_code("Box")?.is_none()
+    assert peer_names("/desk")?.is_empty() && pairing_names("/desk")?.is_empty()
+    assert save_code(known_as("box", REPLY))?.is_none() && pair_code(far, agree("box", far))?.is_none()
+}
+
+test "a name that differs only in case is taken, for peers and pairings alike" {
+    provide { std.sys.MemFs } { check_aliases()? }
+    provide { std.sys.MemFs, CaselessFs } { check_aliases()? }
+}
+
+test "a damaged record is removed by the spelling of its file" {
+    for caseless in [false, true] {
+        for dir in ["peers", "pairs"] {
+            provide { std.sys.MemFs } {
+                old_desk()?
+                upgrade_home("/desk")?
+                std.sys.Fs.make_dir_all("/desk/pairs")?
+                // An earlier version left this on such a disk, when "box" was enrolled over "Box".
+                for text in ["{", "", std.json.encode(known_as("box", REPLY))] {
+                    put_text("/desk/$dir/Box.json", text)?
+                    let (wrong, right) = if caseless {
+                        provide { CaselessFs } { (remove_code("box")?, remove_code("Box")?) }
+                    } else {
+                        (remove_code("box")?, remove_code("Box")?)
+                    }
+                    assert wrong is .Some(.NotEnrolled) && right.is_none()
+                    assert std.sys.Fs.list("/desk/$dir")?.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "two spellings that an earlier version enrolled can both still be changed and removed" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        for (name, id) in [("Box", BOX), ("box", REPLY)] {
+            put_text("/desk/peers/$name.json", std.json.encode(known_as(name, id)))?
+        }
+        for (name, id) in [("Box", BOX), ("box", REPLY)] {
+            assert save_code(Peer { send: false, ..known_as(name, id) })?.is_none()
+            assert !find_peer("/desk", name)?.send
+        }
+        assert save_code(known_as("BOX", ITEM))? is .Some(.Conflict)
+        // A pairing would be a new record, so one of the two has to go first.
+        assert pair_code(box_card(), agree("Box", box_card()))? is .Some(.Conflict)
+        assert remove_code("box")?.is_none() && peer_names("/desk")? == ["Box"]
+        assert pair_code(box_card(), agree("Box", box_card()))?.is_none()
+    }
+}

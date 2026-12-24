@@ -58,6 +58,18 @@ test "lasting trouble is logged once, and again when it comes back" {
     assert news(on, off) == off
 }
 
+test "a peer that keeps its replies is logged once and does not slow the syncs down" {
+    let box = hako.PeerReport { collect_refused: .Some("not now"), ..peer("box", .Finished) }
+    let r = hako.SyncReport { peers: [box] }
+    let lines = describe(r, [])
+    assert lines == ["in contact with box", "box does not let this device collect replies: not now"]
+    assert news(lines, describe(r, [])).is_empty() && !is_troubled(r)
+    // What it accepted is still logged as delivered, and a later permission ends the matter.
+    let with_item = describe(hako.SyncReport { sent: [sent(.Delivered)], ..r }, [])
+    assert with_item.len() == 3 && with_item[2] == "delivered 33333333 f to box"
+    assert describe(hako.SyncReport { peers: [peer("box", .Finished)] }, []) == ["in contact with box"]
+}
+
 test "expired items are left for the command to announce" {
     let late = hako.ReplyOutcome.Expired { item: item("r"), original: item("f"), path: "" }
     let r = hako.SyncReport { sent: [sent(.Expired(true))], replies: [reply(move late)] }

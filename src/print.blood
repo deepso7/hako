@@ -51,6 +51,9 @@ pub layer Report.Print: Report needs { std.sys.Stdio } {
             .ReplyNotSaved { peer, reason, .. } => {
                 complain("could not save a reply, which stays on $peer: $reason")
             }
+            .CollectingRefused { peer, reason } => {
+                complain("$peer does not let this device collect replies: $reason")
+            }
             .PeerSkipped { peer, reason } => complain("skipped $peer: $reason")
             .ItemDamaged { id, reason } => complain_damaged(id, reason)
         }

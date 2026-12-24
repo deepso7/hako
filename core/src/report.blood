@@ -34,6 +34,8 @@ pub enum Event {
     ReplyIgnored { id: str, peer: str, reason: str }
     /// Trouble on this device. The reply stays on the peer; `id` is unchecked.
     ReplyNotSaved { id: str, peer: str, reason: str }
+    /// The peer does not let this device collect its replies, or not any more. The next sync asks again.
+    CollectingRefused { peer: str, reason: str }
     PeerSkipped { peer: str, reason: str }
     ItemDamaged { id: str, reason: str }
 }

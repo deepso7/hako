@@ -182,6 +182,60 @@ test "permissions and removal stop contact" {
     }
 }
 
+test "a name in another case neither replaces nor removes a device" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            let home = "$root/desk"
+            assert run_hako(home, ["init", "--name", "desk"], "")?.code == 0
+            for side in ["one", "two"] { assert run_hako("$root/$side", ["init", "--name", side.clone()], "")?.code == 0 }
+            assert run_hako(home, ["peer", "add", "Box", "--local", "$root/one", "--allow", "send"], "y\n")?.code == 0
+            let record = std.sys.Fs.read_text("$home/peers/Box.json")?
+            for side in ["one", "two"] {
+                let r = run_hako(home, ["peer", "add", "box", "--local", "$root/$side", "--allow", "send"], "y\n")?
+                assert r.code == 1 && r.err.contains("already enrolled")
+            }
+            for name in ["box", "BOX"] {
+                let r = run_hako(home, ["peer", "remove", name.clone()], "")?
+                assert r.code == 1 && r.err == "hako: $name is not enrolled\n"
+            }
+            assert std.sys.Fs.read_text("$home/peers/Box.json")? == record
+            assert std.sys.Fs.list("$home/peers")?.len() == 1
+
+            // A damaged record goes by its own spelling as well.
+            std.sys.Fs.write("$home/peers/Box.json", b"{")?
+            assert run_hako(home, ["peer", "remove", "box"], "")?.code == 1
+            assert run_hako(home, ["peer", "remove", "Box"], "")?.code == 0
+            assert std.sys.Fs.list("$home/peers")?.is_empty()
+            assert run_hako(home, ["peer", "add", "box", "--local", "$root/two", "--allow", "send"], "y\n")?.code == 0
+        }?
+    }
+}
+
+test "a paired device goes by the name its user chose, and what is sent stays as it was" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let box = "$root/box"
+            std.sys.Fs.write("$root/f", b"f")?
+            let id = saved_id(run_hako("$root/desk", ["send", "$root/f", "--to", "box"], "")?)
+            let desk = open_home("$root/desk")?.id
+            // As a program that hosts paired devices leaves the folder, beside a damaged record.
+            std.sys.Fs.write("$box/device.json", std.bytes.of_str(std.json.encode(Device { v: 2, ..open_home(box)? })))?
+            std.sys.Fs.create_dir_mode("$box/pairs", 448)?
+            std.sys.Fs.write("$box/pairs/a.json", b"{")?
+            let keys = r#""identity":{"transport":"example.link","key":"A"},"mine":{"transport":"example.link","key":"B"}"#
+            std.sys.Fs.write("$box/pairs/laptop.json", std.bytes.of_str("{\"v\":1,\"name\":\"laptop\",\"id\":\"$desk\",$keys}"))?
+
+            assert run_hako(box, ["back", id, "$root/f"], "")?.out.ends_with("\nWaiting for laptop to collect it\n")
+            let status = run_hako(box, [], "")?.out
+            assert status.contains("  to laptop  waiting for laptop to collect it") && status.contains("  from laptop  ")
+            assert !status.contains("desk")
+            assert list_entries(box, .Out)?.entries[0].item.to_name == "desk"
+            assert run_hako("$root/desk", ["sync"], "")?.out.contains("received f, reply to f")
+        }?
+    }
+}
+
 test "a different device at the same address learns nothing" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hako") { root =>

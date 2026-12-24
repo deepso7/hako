@@ -57,6 +57,7 @@ pub fn describe(r: hako.SyncReport, elsewhere: Vec<hako.Peer>) -> Vec<str> {
             .BadRecord(reason) => out.push(skipped_text(p.name, reason, elsewhere))
             .NotContacted => {}
         }
+        if p.collect_refused is .Some(why) { out.push("${p.name} does not let this device collect replies: $why") }
     }
     for s in r.sent {
         let what = label(s.item)

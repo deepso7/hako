@@ -1,0 +1,311 @@
+namespace hako
+
+// Which devices may ask this one for something, once a transport has proved who is calling. Nothing
+// here proves an identity or contacts a device. `serve_peer` asks these rules, and `serve` does not.
+
+/// The layout of a folder that may hold pairings. Programs from before pairing refuse such a folder.
+/// Otherwise their `peer remove` would say that a device is gone and leave its pairing behind.
+pub const PAIRED_LAYOUT: u64 = 2
+priv const MAX_KEY: u64 = 256
+
+/// Who is at the other end of a connection. The program that owns the transport fills it in from what
+/// the transport itself proved, never from anything the other device said over the connection.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Identity {
+    /// The way of connecting that proved the key. The same key text means nothing in another one.
+    pub transport: str
+    /// The public key or its ID, always in the one form the transport writes. Compared byte for byte.
+    pub key: str
+}
+
+/// What a device says about itself, for its owner to hand to the owner of another. All of it is
+/// public, and all of it is only a claim until the owners compare it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Card {
+    pub v: u64
+    pub id: str
+    pub name: str
+    pub identity: Identity
+}
+
+/// What this device's user decided about a card.
+pub struct Consent {
+    /// What this device will call the other one, whatever the card says.
+    pub name: str
+    /// The ID and identity as the other device's owner confirmed them, in person or over a channel that
+    /// already proves who is speaking. Copying them from an unconfirmed card defeats the check.
+    pub id: str
+    pub identity: Identity
+    /// Whether it may put items here.
+    pub accept: bool = false
+    /// Whether it may list, get and confirm the replies addressed to it.
+    pub collect: bool = false
+}
+
+/// A paired device and what it may ask for. A field that a later version added may be a limit, so a
+/// record with one this version does not know is refused.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Pairing {
+    pub v: u64
+    pub name: str
+    pub id: str
+    pub identity: Identity
+    /// This device's own identity at the time, which is what the other owner confirmed.
+    pub mine: Identity
+    pub accept: bool = false
+    pub collect: bool = false
+}
+
+/// The two ends of one connection, as its transport proved them.
+priv struct Guest {
+    mine: Identity
+    who: Identity
+}
+
+/// What a caller asks to do.
+@derive(Copy, Eq)
+pub enum Scope {
+    /// Put items here.
+    Accept
+    /// List, get and confirm the replies addressed to it.
+    Collect
+}
+
+// Cards
+
+priv fn card_for(home: str, mine: Identity) -> Card needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let device = open_home(home)?
+    check_identity(mine)?
+    Card { v: LAYOUT, id: device.id.clone(), name: device.name.clone(), identity: mine.clone() }
+}
+
+priv fn parse_card(text: str) -> Card fails { Problem } {
+    if text.len() > MAX_RECORD { fail Problem { code: .Damaged, text: "the card is too long" } }
+    let card = try {
+        std.json.decode<Card>(text)?
+    } catch {
+        std.json.Bad { .. } => fail Problem { code: .Damaged, text: "the card is not valid" }
+    }
+    check_card(card)?
+    card
+}
+
+priv fn check_card(card: Card) fails { Problem } {
+    if card.v != LAYOUT { fail Problem { code: .Damaged, text: "the card uses an unsupported version" } }
+    if !is_id(card.id) || !is_device_name(card.name) {
+        fail Problem { code: .Damaged, text: "the card is not valid" }
+    }
+    check_identity(card.identity)?
+}
+
+/// A key is plain visible text, so that what the user compares is what the program compares.
+priv fn is_identity(who: Identity) -> bool {
+    if !is_device_name(who.transport) || who.key.is_empty() || who.key.len() > MAX_KEY { return false }
+    for i in 0..who.key.len() {
+        let c = who.key.byte(i)
+        if c <= ' ' || c > '~' { return false }
+    }
+    true
+}
+
+priv fn check_identity(who: Identity) fails { Problem } {
+    if !is_identity(who) { fail Problem { text: "the transport identity is not valid" } }
+}
+
+/// One connection has one transport. Under two names, the same key would not look the same.
+priv fn check_ends(mine: Identity, other: Identity) fails { Problem } {
+    check_identity(mine)?
+    check_identity(other)?
+    if mine.transport != other.transport {
+        fail Problem { code: .NotAllowed, text: "the two keys are not from the same transport" }
+    }
+    if is_same(mine, other) { fail Problem { code: .NotAllowed, text: "that is this device's own key" } }
+}
+
+priv fn is_same(a: Identity, b: Identity) -> bool { a.transport == b.transport && a.key == b.key }
+
+// Pairing
+
+/// A pairing counts only in a folder with the new layout, so the layout is on disk before any pairing.
+priv fn upgrade_home(home: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
+        let device = open_home(home)?
+        if device.v != PAIRED_LAYOUT {
+            // Only a layout put back by hand leaves these. The user may have removed them since, with a
+            // program that could not, so they must not start to count again.
+            if !pairing_names(home)?.is_empty() {
+                fail Problem { code: .Conflict, text: "$home has pairings from before its layout was changed back" }
+            }
+            write_record("$home/device.json", std.json.encode(Device { v: PAIRED_LAYOUT, ..device }))?
+        }
+        // Flushed again, because the try before this one may have failed to.
+        sync_dir(home)?
+    }?
+}
+
+priv fn save_pairing(home: str, mine: Identity, card: Card, consent: Consent)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let device = open_home(home)?
+    check_device_name(consent.name)?
+    check_card(card)?
+    if card.id != consent.id || !is_same(card.identity, consent.identity) {
+        fail Problem { code: .NotAllowed, text: "the card is not the one that was confirmed. Nothing was enrolled" }
+    }
+    check_other(device, card.id)?
+    check_ends(mine, card.identity)?
+    if device.v != PAIRED_LAYOUT {
+        fail Problem {
+            code: .NotAllowed, text: "this folder has not been upgraded for pairing. Nothing was enrolled",
+        }
+    }
+    let new = Pairing {
+        v: LAYOUT, name: consent.name.clone(), id: card.id.clone(), identity: card.identity.clone(),
+        mine: mine.clone(), accept: consent.accept, collect: consent.collect,
+    }
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
+        check_taken(home, new.name, new.id, !has_record(pairing_dir(home), new.name)?)?
+        for other in list_pairings(home)? {
+            // This device may have changed its key since, but a key was never both its own and another's.
+            if is_same(new.identity, other.mine) || is_same(new.mine, other.identity) {
+                fail Problem { code: .Conflict, text: "a key of this device cannot be the key of another" }
+            }
+            if is_same(new.identity, other.identity) != (new.name == other.name) {
+                fail Problem {
+                    code: .Conflict,
+                    text: if new.name == other.name {
+                        "${new.name} is already paired with a different key. Remove it first"
+                    } else {
+                        "that key already belongs to ${other.name}"
+                    },
+                }
+            }
+        }
+        let _ = make_dir(pairing_dir(home))?
+        sync_dir(home)?
+        write_record("${pairing_dir(home)}/${new.name}.json", std.json.encode(new))?
+    }?
+}
+
+priv fn pairing_dir(home: str) -> str { "$home/pairs" }
+
+/// Every name that has a pairing record, whether or not the record can be read.
+priv fn pairing_names(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        record_names(pairing_dir(home))?
+    } catch {
+        // Folders made before pairing existed do not have it.
+        std.sys.IoError { kind, .. } if kind is .NotFound => []
+        e => fail e
+    }
+}
+
+priv fn read_pairing(home: str, name: str) -> Option<Pairing>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    check_device_name(name)?
+    let path = "${pairing_dir(home)}/$name.json"
+    let .Some(text) = read_record(path)? else { return .None }
+    let p = try {
+        std.json.decode<Pairing>(text)?
+    } catch {
+        std.json.Bad { .. } => fail Problem { code: .Damaged, text: "$path is damaged" }
+    }
+    if p.v != LAYOUT || p.name != name || !is_id(p.id) || !is_identity(p.identity) || !is_identity(p.mine) {
+        fail Problem { code: .Damaged, text: "$path is damaged" }
+    }
+    .Some(p)
+}
+
+/// Fails on any damaged record, so that pairing never misses a device it should have compared.
+priv fn list_pairings(home: str) -> Vec<Pairing> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let out: Vec<Pairing> = []
+    for name in pairing_names(home)? {
+        if read_pairing(home, name)? is .Some(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// The pairings that can be read, and the first disk error met on the way. A record that cannot be read
+/// allows nothing, and does not shut out the other devices.
+priv fn readable_pairings(home: str) -> (Vec<Pairing>, Option<std.sys.IoError>) needs { std.sys.Fs } {
+    let out: Vec<Pairing> = []
+    let trouble: Option<std.sys.IoError> = .None
+    let names = try { pairing_names(home)? } catch { e => return ([], .Some(e)) }
+    for name in names {
+        try {
+            if read_pairing(home, name)? is .Some(p) { out.push(p.clone()) }
+        } catch {
+            Problem { .. } => continue
+            std.sys.IoError { kind, path } => if trouble.is_none() { trouble = .Some(std.sys.IoError { kind, path }) }
+        }
+    }
+    (out, trouble)
+}
+
+/// What to call the device that sent `item`: the name this user gave it, if it is paired. The name in
+/// the item is only what the sender says, and could be that of another device.
+pub fn sender_name(home: str, item: Item) -> str needs { std.sys.Fs } { name_of(home, item.from, item.from_name) }
+
+/// As `sender_name`, for the device that `item` is for. A reply names it as it named itself.
+pub fn recipient_name(home: str, item: Item) -> str needs { std.sys.Fs } { name_of(home, item.to, item.to_name) }
+
+priv fn name_of(home: str, id: str, claimed: str) -> str needs { std.sys.Fs } {
+    for p in readable_pairings(home).0 { if p.id == id { return p.name.clone() } }
+    claimed.clone()
+}
+
+priv fn held_for(home: str, id: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let count: u64 = 0
+    for e in list_entries(home, .Out)?.entries {
+        if e.item.to != id { continue }
+        match item_state(home, e.item)? {
+            .Delivered | .Refused { .. } => {}
+            _ => count += 1
+        }
+    }
+    count
+}
+
+// Asking
+
+/// The paired device at the other end.
+priv fn admit(home: str, guest: Guest) -> Pairing needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    check_ends(guest.mine, guest.who)?
+    if open_home(home)?.v != PAIRED_LAYOUT {
+        fail Problem { code: .NotEnrolled, text: "this folder has not been upgraded for pairing" }
+    }
+    let found: Option<Pairing> = .None
+    let (paired, trouble) = readable_pairings(home)
+    for p in paired {
+        if !is_same(p.identity, guest.who) { continue }
+        if found.is_some() { fail Problem { code: .Conflict, text: "more than one paired device has that key" } }
+        found = .Some(p.clone())
+    }
+    let .Some(p) = found else {
+        // The record that could not be read may be the caller's.
+        if trouble is .Some(e) { fail e.clone() }
+        fail Problem { code: .NotEnrolled, text: "the caller is not paired" }
+    }
+    // Its owner agreed to another key of this device. The pairing stays, but both have to pair again.
+    if !is_same(p.mine, guest.mine) {
+        fail Problem { code: .NotAllowed, text: "${p.name} was paired with another key of this device. Pair again" }
+    }
+    p
+}
+
+/// Whether the paired device `id` may do what `scope` says. Fails when the one at the other end is not
+/// that device, or not any more. The answer holds for as long as the caller holds the lock.
+priv fn authorize(home: str, guest: Guest, id: str, scope: Scope) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let p = admit(home, guest)?
+    if p.id != id {
+        fail Problem { code: .NotAllowed, text: "${p.name} does not have the ID it was paired with" }
+    }
+    match scope {
+        .Accept => p.accept
+        .Collect => p.collect
+    }
+}

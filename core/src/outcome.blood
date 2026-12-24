@@ -18,6 +18,9 @@ pub struct PeerReport {
     /// Empty when the record cannot be read.
     pub id: str
     pub outcome: PeerOutcome
+    /// Why the peer does not let this device collect its replies, in its own words. Items were still
+    /// delivered as `sent` says, and a reply that `replies` lists as received is saved here.
+    pub collect_refused: Option<str> = .None
 }
 
 pub enum PeerOutcome {

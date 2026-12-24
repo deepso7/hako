@@ -114,7 +114,7 @@ presence: box last reached 91 s ago
 |---|---|
 | `hako init --name NAME` | Sets up the Hako folder: `$HAKO_HOME`, or `~/.local/share/hako` |
 | `hako peer add NAME --ssh HOST --allow send,return` | Shows the other side's ID, asks you to confirm, then remembers it. Use `--local PATH` for a folder on this machine |
-| `hako peer remove NAME` | Stops all contact |
+| `hako peer remove NAME` | Stops all contact. Spell the name as you enrolled it |
 | `hako send FILE --to NAME` | Saves a copy, then tries to deliver it |
 | `hako sync` | Retries what is unsettled and collects replies |
 | `hako` | Lists items and their last known state |
@@ -175,6 +175,8 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `desk.blood` | The side that connects, enrols, sends and collects |
 | `report.blood` | The events the desk tells while it works |
 | `outcome.blood` | What a call returns about each peer, item and reply |
+| `pairing.blood` | Which devices may ask this one for something, by proved key |
+| `host.blood` | What a program with its own transport calls to pair and to let paired devices in |
 
 | File in `src/` | Holds |
 |---|---|
@@ -195,7 +197,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 
 Tests that run a built program are in `src/` and `hakod/src/`; the library's own are in `core/src/`.
 
-Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. It also does the first two over a connection of its own, without starting a process. To run it on the current commit, from this folder after a build:
+Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. It also does the first two over a connection of its own, without starting a process. Its tests also let a paired device in. To run it on the current commit, from this folder after a build:
 
 ```sh
 hako=$PWD
@@ -236,5 +238,37 @@ To reach a device without starting a program, provide a `Transport` and use the 
 `deliver` and `sync_all` return a `SyncReport`: one outcome for each peer, item and reply that the call handled. A call that does not fail may still have delivered nothing, so read `sent`. For example, an item whose device is no longer enrolled is listed as `Waiting` or `Unknown`, with `NotEnrolled` as the reason. A report says what that call learned and `item_state` says what is known now, so the two can differ.
 
 Every report lists the expired items it met, again each time, so your program keeps its own record of what its user has seen. The command keeps its record in `notices/` in the Hako folder. The library never reads or writes that, so your program cannot use up the command's notices.
+
+### Letting paired devices in
+
+A program with its own way of connecting can let other devices in without SSH. **Hako has no such connection itself.** It opens no port and proves no key, no `hako` command pairs devices, and the library cannot yet dial a paired device.
+
+| Call | What it does |
+|---|---|
+| `make_card`, `read_card` | A device's public card: its ID, its name, and the key its transport proves |
+| `upgrade_for_pairing` | Lets a folder hold pairings. There is no way back, so ask your user first |
+| `count_held` | Counts what is still here for an ID. Show it before pairing, because the ID on a card is only a claim |
+| `pair` | Remembers the device on a card and what it may do: put items here, collect its replies, or nothing, which is the default |
+| `serve_peer` | Answers one paired device over your `Connection`. You pass in both keys, as your transport proved them |
+| `sender_name`, `recipient_name` | The name your user gave the device that sent an item, or that it is for |
+
+- **Your transport must prove both ends.** Hako compares the keys you pass in and cannot tell whether they were proved. An ID or name that the caller sends never lets it in.
+- **Use `serve_peer`, never `serve`, where others can connect.** `serve` believes the ID it is told, so it is only for desks that could get in anyway, as over SSH. Pairing does not change it.
+- **Both sides pair.** Each owner confirms the other's ID and key some other way than the card came, and decides alone what the other may do.
+- **A pairing belongs to one key at each end.** If this device's own key changes, its pairings stay in the folder but do not count until both sides pair again. Pass in the key your transport really uses, each time: Hako refuses one that differs from the pairing, but cannot tell which is right.
+- **`remove_peer` and `hako peer remove` end a pairing.** Once they return, nothing more from that device is saved or confirmed. A reply that is being sent stops within 512 KiB.
+- **End quiet connections yourself.** `serve_peer` has no time limit, and does not limit how much a paired device may store.
+- **A denied device hears so and can try again.** On its side, the report's `collect_refused` says why it got no replies, and `hako sync` exits `1` and `hakod` logs it once. Items it sent still count as delivered.
+
+#### Before you upgrade a folder
+
+Only `upgrade_for_pairing` changes a folder. `pair` refuses until then, and nothing else upgrades one by itself. It changes the version in `device.json` from 1 to 2. The device's ID, items and peers stay.
+
+- **Older programs stop working with the folder, for good.** Every command of a `hako` from before pairing exits `1` and changes nothing. All but `init` say that the folder "was made by a different version of Hako". If it runs on the box, desks can no longer reach that box over SSH, and their items wait until it has a newer `hako`. So update `hako` everywhere the folder is used first.
+- **Other machines can stay as they are.** What is said between two machines is unchanged, so an older desk or box still works with an upgraded one.
+- **Removing every pairing does not undo it,** and there is no command that does. A new folder gets a new ID, so other devices have to enrol it again.
+- **Do not edit the version back.** Pairings then stop counting, but an older `hako` cannot remove them. Upgrading again fails until `remove_peer` has removed each one.
+- **A restored backup brings back what it held,** including devices you removed since. Each one has a record in `pairs/` in the Hako folder.
+- **A crash leaves the old folder or the upgraded one.** Run the upgrade again if it failed.
 
 A refusal is a `Problem` with a `text` to show and a `code` to act on. Trouble with a file or the disk is a `std.sys.IoError`. `outside/src/main.blood` shows most of this in use.

@@ -30,6 +30,8 @@ priv struct Link {
     /// Whether the peer proved to be the enrolled device.
     greeted: bool = false
     wrong_device: bool = false
+    /// Why the peer does not let this device collect, once it has said so.
+    denied: Option<str> = .None
 }
 
 /// Waits for more bytes from the peer, for as long as the link's patience lasts.
@@ -248,10 +250,16 @@ priv fn collect(mut link: Link, device: Device, e: Errand, mut report: SyncRepor
     while true {
         let a = hear(mut link)?
         if a.op == "end" { break }
+        // The peer is still there and has not lost anything. The next sync asks again.
+        if a.op == "refused" && offers.is_empty() {
+            link.denied = .Some(printable(a.reason))
+            return
+        }
         if a.op != "reply" || offers.len() == MAX_REPLIES { fail Lost { reason: "unexpected reply to list" } }
         offers.push(a)
     }
     for offer in offers {
+        if link.denied.is_some() { return }
         let trouble = try {
             collect_one(mut link, device, e, offer, mut report)?
             continue
@@ -302,6 +310,7 @@ priv fn collect_one(mut link: Link, device: Device, e: Errand, offer: Answer, mu
     if confirm_stored(e.home, .In, item.id, offer.item)? {
         // An earlier confirmation was lost.
         acknowledge(mut link, item.id)?
+        if link.denied.is_some() { return }
         Report.tell(.ReplyConfirmed { item: item.clone(), peer: from.clone() })
         add_reply(mut report, e.peer, move .AlreadyHere { item, original })
         return
@@ -366,6 +375,10 @@ priv fn hear_bytes(mut link: Link, left: u64, mut out: std.bytes.Bytes) -> u64 n
 priv fn acknowledge(mut link: Link, id: str) needs { Transport } fails { Lost } {
     tell(link, Ask { op: "ack", id: id.clone() })?
     let a = hear(mut link)?
+    if a.op == "refused" && a.id == id {
+        link.denied = .Some(printable(a.reason))
+        return
+    }
     if a.op != "ok" || a.id != id { fail Lost { reason: "unexpected reply to ack" } }
 }
 
@@ -590,6 +603,10 @@ priv fn run_errand(e: Errand, device: Device, patience_ns: u64, mut report: Sync
     }
     let .Some(reason) = lost else {
         add_peer(mut report, peer, move .Finished)
+        if link.denied is .Some(why) {
+            Report.tell(.CollectingRefused { peer: peer.name.clone(), reason: why.clone() })
+            report.peers[report.peers.len() - 1].collect_refused = .Some(why.clone())
+        }
         return
     }
 

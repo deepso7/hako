@@ -17,6 +17,7 @@ pub fn Tally.exit_code(t: Tally) -> u8 {
 pub fn Tally.of(r: SyncReport) -> Tally {
     let t = Tally { failed: !r.damaged.is_empty() }
     for p in r.peers {
+        if p.collect_refused.is_some() { t.failed = true }
         match p.outcome {
             .NoContact(.WrongDevice) | .BadRecord { .. } => t.failed = true
             .NoContact { .. } => t.waiting = true

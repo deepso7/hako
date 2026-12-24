@@ -318,3 +318,61 @@ test "a reply is reported as received when only its confirmation is lost" {
         }?
     }
 }
+
+test "a box that does not let its replies be collected is a refusal, not lost contact" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let box = find_peer(home, "box")?
+            let hi = greets(root)?
+            let read = "read -r ask; "
+            let item = put_out(root, "f", box.id)?
+            let stored = says(Answer { op: "stored", id: item.id.clone() })
+            let no = says(Answer { op: "refused", reason: "not now\u{1b}" })
+            let r = contact_script(root, "$read$hi$read$stored$read${no}cat >/dev/null")?
+            // The item it did take is settled, and the user hears why there are no replies.
+            assert sent_lines(r) == "f delivered" && r.replies.is_empty()
+            assert r.peers.len() == 1 && r.peers[0].outcome is .Finished
+            assert r.peers[0].collect_refused is .Some(why) && why == "not now?"
+            assert Tally.of(r).exit_code() == 1
+
+            // Withdrawn between two replies: the first is saved here, and the other is left for later.
+            let offers: Vec<Item> = []
+            let script = "$read$hi$read"
+            for id in [REPLY, ITEM] {
+                let reply = Item {
+                    v: LAYOUT, id: id.clone(), from: box.id.clone(), from_name: "box", to: item.from.clone(),
+                    to_name: "desk", name: "r", size: 0, sha256: std.enc.hex_32(std.crypto.sha256(b"")),
+                    created: item.created.clone(), expires: item.expires.clone(), reply_to: .Some(item.id.clone()),
+                }
+                script.push(says(Answer { op: "reply", id: id.clone(), item: std.json.encode(reply) }))
+                offers.push(reply)
+            }
+            script.push(says(Answer { op: "end" }))
+            script.push("$read${says(Answer { op: "item", id: REPLY, item: std.json.encode(offers[0]) })}")
+            script.push("$read${says(Answer { op: "refused", id: REPLY, reason: "not now" })}cat >/dev/null")
+            let half = contact_script(root, script)?
+            assert half.replies.len() == 1 && half.replies[0].outcome is .Received { .. }
+            assert half.peers[0].outcome is .Finished && half.peers[0].collect_refused.is_some()
+            assert check_side(home, .In)? == 1
+
+            // Nothing was given up: the same box collects as usual once it allows it.
+            assert run_hako("$root/box", ["back", item.id.clone(), "$root/f"], "")?.code == 1
+            let next = put_out(root, "g", box.id)?
+            assert run_hako(home, ["sync"], "")?.code == 0
+            assert run_hako("$root/box", ["back", next.id.clone(), "$root/g"], "")?.code == 0
+            assert run_hako(home, ["sync"], "")?.out.contains("received g, reply to g")
+
+            // Out of place, or for another reply, it is still an answer nobody asked for.
+            for bad in [
+                "${says(Answer { op: "reply", id: REPLY, item: std.json.encode(offers[0]) })}$no",
+                says(Answer { op: "failed", reason: "not now" }),
+            ] {
+                let odd = contact_script(root, "$read$hi$read${bad}cat >/dev/null")?
+                assert odd.peers[0].outcome is .NoContact(.Lost(_)) && odd.peers[0].collect_refused.is_none()
+                assert Tally.of(odd).exit_code() == 3
+            }
+        }?
+    }
+}

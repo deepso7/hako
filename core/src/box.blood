@@ -1,7 +1,8 @@
 namespace hako
 
 /// Speaks for this folder over the connection until the desk hangs up. The connection carries only
-/// protocol messages and file bytes.
+/// protocol messages and file bytes. Believes the ID that the desk gives, so it is only for a desk that
+/// could get in anyway, as over SSH. `serve_peer` is for any other.
 pub fn serve(home: str)
     needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem } {
@@ -18,7 +19,7 @@ pub fn serve(home: str)
     }
     answer(Answer { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
     try {
-        serve_asks(home, device, hello.id, mut buf)?
+        serve_asks(home, device, hello.id, .None, mut buf)?
     } catch {
         // The desk may show why this side stopped, so from here on no reason names a path.
         std.sys.IoError { kind, .. } => fail Problem { text: storage_reason(kind) }
@@ -26,19 +27,70 @@ pub fn serve(home: str)
     }
 }
 
-priv fn serve_asks(home: str, device: Device, desk: str, mut buf: std.bytes.Bytes)
+/// `guest` has who a transport proved the desk to be, or `.None` for a desk that `serve` trusts.
+priv fn serve_asks(home: str, device: Device, desk: str, guest: Option<Guest>, mut buf: std.bytes.Bytes)
     needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem } {
     while read_ask(mut buf)? is .Some(ask) {
+        if !may_ask(home, desk, guest, ask.op)? {
+            answer(denial(ask))?
+            continue
+        }
         match ask.op {
-            "put" => serve_put(home, device, desk, ask.item, mut buf)?,
-            "list" => serve_list(home, desk)?,
-            "get" => serve_get(home, desk, ask.id)?,
-            "ack" => serve_ack(home, desk, ask.id)?,
+            "put" => serve_put(home, device, desk, guest, ask.item, mut buf)?,
+            "list" => serve_list(home, desk, guest)?,
+            "get" => serve_get(home, desk, guest, ask.id)?,
+            "ack" => serve_ack(home, desk, guest, ask.id)?,
             _ => fail Problem { text: "unexpected message" },
         }
     }
 }
+
+// What a guest may do
+
+/// The guest was removed, or lost the permission, while what it asked for was under way.
+@derive(Copy)
+priv struct Revoked {
+    scope: Scope
+}
+
+/// Fails when the guest is not paired any more, which ends the conversation.
+priv fn may_ask(home: str, desk: str, guest: Option<Guest>, op: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let .Some(g) = guest else { return true }
+    match op {
+        "put" => authorize(home, g, desk, .Accept)?,
+        "list" | "get" | "ack" => authorize(home, g, desk, .Collect)?,
+        _ => true,
+    }
+}
+
+/// The user can still allow it, and a desk never retries a refused item, so an item only "failed".
+priv fn denial(ask: Ask) -> Answer {
+    let reason = "that is not allowed now"
+    if ask.op != "put" { return Answer { op: "refused", id: ask.id.clone(), reason } }
+    try {
+        Answer { op: "failed", id: parse_item(ask.item)?.id.clone(), reason }
+    } catch {
+        Problem { text, .. } => Answer { op: "refused", reason: text }
+    }
+}
+
+/// Asks again in the middle of something. `remove_peer` takes the lock, so while the caller holds it
+/// the answer stays true.
+priv fn check_guest(home: str, desk: str, guest: Option<Guest>, scope: Scope)
+    needs { std.sys.Fs } fails { std.sys.IoError, Revoked } {
+    let .Some(g) = guest else { return }
+    let allowed = try {
+        authorize(home, g, desk, scope)?
+    } catch {
+        Problem { .. } => false
+        _ => ?
+    }
+    if !allowed { fail Revoked { scope } }
+}
+
+priv fn revoked() -> Problem { Problem { code: .NotAllowed, text: "the caller may not do that any more" } }
 
 priv fn read_ask(mut buf: std.bytes.Bytes) -> Option<Ask>
     needs { Connection } fails { std.sys.IoError, Problem } {
@@ -62,8 +114,9 @@ priv fn answer(a: Answer) needs { Connection } fails { std.sys.IoError } {
     Connection.write(to_line(a))?
 }
 
-priv fn serve_put(home: str, device: Device, desk: str, text: str, mut buf: std.bytes.Bytes)
-    needs { std.sys.Fs, Connection, std.sys.Random } fails { std.sys.IoError, Problem } {
+priv fn serve_put(
+    home: str, device: Device, desk: str, guest: Option<Guest>, text: str, mut buf: std.bytes.Bytes,
+) needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
     let item = try {
         parse_item(text)?
     } catch {
@@ -83,9 +136,12 @@ priv fn serve_put(home: str, device: Device, desk: str, text: str, mut buf: std.
         answer(Answer { op: "refused", id: item.id.clone(), reason: refusal })?
         return
     }
+    let late = guest.is_some() && item.is_expired(std.sys.Clock.wall())
     // The desk never retries a refusal, so only a real conflict is one.
     let before = try {
         match find_stored(home, .In, item.id, text)? {
+            // One stored in time is still confirmed, so that a late retry can settle.
+            .Absent if late => Answer { op: "failed", id: item.id.clone(), reason: EXPIRED },
             .Absent => Answer { op: "ready", id: item.id.clone() },
             .Same => Answer { op: "stored", id: item.id.clone() },
             .Different => Answer { op: "refused", id: item.id.clone(), reason: ID_TAKEN },
@@ -99,10 +155,11 @@ priv fn serve_put(home: str, device: Device, desk: str, text: str, mut buf: std.
 
     let left = item.size
     let result = try {
-        receive_put(home, item, text, mut buf, mut left)?
+        receive_put(home, desk, guest, item, text, mut buf, mut left)?
         Answer { op: "stored", id: item.id.clone() }
     } catch {
         CutOff { .. } => fail Problem { text: "the connection ended in the middle of a file" }
+        Revoked { .. } => fail revoked()
         // A real conflict is refused for good when the desk tries again.
         Problem { text: reason, .. } => Answer { op: "failed", id: item.id.clone(), reason }
         Mismatch { .. } => Answer { op: "failed", id: item.id.clone(), reason: "the content arrived damaged" }
@@ -146,9 +203,12 @@ priv fn read_content(mut buf: std.bytes.Bytes, left: u64, mut out: std.bytes.Byt
     n
 }
 
-priv fn receive_put(home: str, item: Item, text: str, mut buf: std.bytes.Bytes, mut left: u64)
-    needs { std.sys.Fs, Connection, std.sys.Random }
-    fails { std.sys.IoError, Problem, CutOff, Mismatch } {
+priv const EXPIRED: str = "the item expired"
+
+priv fn receive_put(
+    home: str, desk: str, guest: Option<Guest>, item: Item, text: str, mut buf: std.bytes.Bytes, mut left: u64,
+) needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Problem, CutOff, Mismatch, Revoked } {
     let dir = new_stage(home)?
     errdefer { let _ = drop_stage(dir) }
     let content = stage_content(dir, item.name) { mut chunk =>
@@ -157,10 +217,16 @@ priv fn receive_put(home: str, item: Item, text: str, mut buf: std.bytes.Bytes, 
         n
     }?
     if content.size != item.size || content.sha256 != item.sha256 { fail Mismatch { size: content.size } }
-    let _ = publish(home, .In, dir, item, text)?
+    finish_stage(dir, text)?
+    let result = std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
+        check_guest(home, desk, guest, .Accept)?
+        if guest.is_some() && item.is_expired(std.sys.Clock.wall()) { fail Problem { text: EXPIRED } }
+        place(home, .In, dir, item, text)?
+    }?
+    if result == .Already { let _ = drop_stage(dir) }
 }
 
-priv fn serve_list(home: str, desk: str)
+priv fn serve_list(home: str, desk: str, guest: Option<Guest>)
     needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError } {
     let now = std.sys.Clock.wall()
     for e in list_entries(home, .Out)?.entries {
@@ -173,14 +239,16 @@ priv fn serve_list(home: str, desk: str)
             Problem { .. } => true
             std.sys.IoError { .. } => true
         }
-        if collected { continue }
-        let path = item_file(home, .Out, e.item)
+        let expired = e.item.is_expired(now)
+        if collected || (expired && guest.is_some()) { continue }
+        // Where files are kept is no business of a guest.
+        let path = if guest.is_some() { "" } else { item_file(home, .Out, e.item) }
         answer(Answer {
             op: "reply",
             id: e.item.id.clone(),
             item: e.text.clone(),
             path: if path.len() <= 2048 { path } else { "" },
-            expired: e.item.is_expired(now),
+            expired,
         })?
     }
     answer(Answer { op: "end" })?
@@ -200,7 +268,7 @@ priv fn find_reply(home: str, desk: str, id: str) -> Entry
     e
 }
 
-priv fn serve_get(home: str, desk: str, id: str)
+priv fn serve_get(home: str, desk: str, guest: Option<Guest>, id: str)
     needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let e = try {
         find_reply(home, desk, id)?
@@ -242,22 +310,36 @@ priv fn serve_get(home: str, desk: str, id: str)
     }
     answer(Answer { op: "item", id: id.clone(), item: e.text.clone() })?
     let left = e.item.size
+    let unchecked: u64 = 0
     let chunk = std.bytes.Bytes.new()
     while left > 0 {
         chunk.clear()
         let n = std.sys.Fs.read_some_max(fd, mut chunk, if left < CHUNK { left } else { CHUNK })?
         if n == 0 { fail Problem { text: "the saved copy ended early" } }
+        // A large file takes a while, so a removal stops it on the way.
+        unchecked += n
+        if unchecked >= CHUNK {
+            unchecked = 0
+            try { check_guest(home, desk, guest, .Collect)? } catch {
+                Revoked { .. } => fail revoked()
+                _ => ?
+            }
+        }
         Connection.write(chunk)?
         left -= n
     }
 }
 
-priv fn serve_ack(home: str, desk: str, id: str)
+priv fn serve_ack(home: str, desk: str, guest: Option<Guest>, id: str)
     needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let e = find_reply(home, desk, id)?
     try {
-        save_receipt(home, e.item.id, true, "")?
+        std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
+            check_guest(home, desk, guest, .Collect)?
+            settle(home, e.item.id, true, "")?
+        }?
     } catch {
+        Revoked { .. } => fail revoked()
         Problem { .. } => fail Problem { text: "the reply's receipt is damaged" }
         _ => ?
     }

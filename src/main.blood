@@ -142,7 +142,7 @@ priv fn back(home: str, id: str, file: str) -> u8
     let original = find_received(home, id)?.item
     let e = save_reply(home, original.id, file)?
     say("Saved ${summary(e.item)}, reply to ${original.name}")
-    say("Waiting for ${original.from_name} to collect it")
+    say("Waiting for ${recipient_name(home, e.item)} to collect it")
     0
 }
 
@@ -158,7 +158,7 @@ priv fn status(home: str) -> u8
     if sent.entries.is_empty() && received.entries.is_empty() { say("${device.name} has no items yet") }
     let failed = false
     for e in sent.entries {
-        let to = e.item.to_name
+        let to = recipient_name(home, e.item)
         let .Ok(known) = readable_state(home, e.item) else {
             failed = true
             continue
@@ -182,7 +182,7 @@ priv fn status(home: str) -> u8
         say("${summary(e.item)}  to $to  $state")
     }
     for e in received.entries {
-        say("${summary(e.item)}  from ${e.item.from_name}  received${answers(home, e.item)}")
+        say("${summary(e.item)}  from ${sender_name(home, e.item)}  received${answers(home, e.item)}")
     }
     let code = report_damaged(sent, received)
     if failed { 1 } else { code }
@@ -205,7 +205,7 @@ priv fn inbox(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.s
     let received = list_entries(home, .In)?
     if received.entries.is_empty() { say("Nothing received yet") }
     for e in received.entries {
-        say("${summary(e.item)}  from ${e.item.from_name}${answers(home, e.item)}")
+        say("${summary(e.item)}  from ${sender_name(home, e.item)}${answers(home, e.item)}")
         say("  ${item_file(home, .In, e.item)}")
     }
     report_damaged(received, Listing { entries: [], damaged: [] })
