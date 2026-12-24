@@ -1,0 +1,77 @@
+namespace hako
+
+// The code each call fails with, or `.None` when it succeeds.
+
+priv fn load_code(id: str) -> Option<Code> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = load_entry("/desk", .Out, id)?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+priv fn find_code(name: str) -> Option<Code> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = find_peer("/desk", name)?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+priv fn remove_code(name: str) -> Option<Code> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        remove_peer("/desk", name)?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+priv fn save_code(peer: Peer) -> Option<Code> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        save_peer("/desk", peer)?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+test "a missing item and a damaged one have different codes" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        for id in [REPLY, "../out/$ITEM", "é", ""] {
+            assert load_code(id)? is .Some(.NotFound)
+        }
+        let record = "${item_dir("/desk", .Out, ITEM)}/item.json"
+        for damage in ["", "{}", SENT_TEXT.replace(ITEM, REPLY)] {
+            put_text(record, damage)?
+            assert load_code(ITEM)? is .Some(.Damaged)
+        }
+        std.sys.Fs.remove(record)?
+        assert load_code(ITEM)? is .Some(.Damaged)
+    }
+}
+
+test "codes tell an unknown peer from a damaged record and a taken name" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        for name in ["box", "../device"] {
+            assert find_code(name)? is .Some(.NotEnrolled)
+            assert remove_code(name)? is .Some(.NotEnrolled)
+        }
+        let peer = Peer {
+            v: LAYOUT, name: "box", id: BOX, transport: "local", address: "/box", send: true, back: true,
+        }
+        assert save_code(peer)?.is_none()
+        assert save_code(Peer { name: "far", ..peer.clone() })? is .Some(.Conflict)
+        assert save_code(Peer { id: REPLY, ..peer })? is .Some(.Conflict)
+        put_text("/desk/peers/box.json", "{")?
+        assert find_code("box")? is .Some(.Damaged)
+    }
+}

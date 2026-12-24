@@ -74,7 +74,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.St
             try {
                 run(command)?
             } catch {
-                Problem { text } => {
+                Problem { text, .. } => {
                     complain(text)
                     1
                 }
@@ -131,8 +131,10 @@ priv fn send(home: str, file: str, to: str) -> u8
     let device = open_home(home)?
     let peer = find_peer(home, to)?
     let program = std.sys.Process.self_path()?
-    let e = save_for_peer(home, device, peer, file)?
+    let e = save(home, to, file)?
     say("Saved ${summary(e.item)}")
+    // Contacting the peer read above would skip an item for any other device without a word.
+    if e.item.to != peer.id { fail Problem { text: "$to was enrolled again just now. Run \"hako sync\" to send it" } }
     let t = contact(home, device, peer, peer_command(program, peer)?, .Some(e.item.id.clone()), PATIENCE_NS)?
     if t.waiting { say("Run \"hako sync\" to try again. Expires ${day_text(e.item.expires)}") }
     t.exit_code()
@@ -140,9 +142,9 @@ priv fn send(home: str, file: str, to: str) -> u8
 
 priv fn back(home: str, id: str, file: str) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
-    let device = open_home(home)?
+    let _ = open_home(home)?
     let original = find_received(home, id)?.item
-    let e = save_reply(home, device, original, file)?
+    let e = save_reply(home, original.id, file)?
     say("Saved ${summary(e.item)}, reply to ${original.name}")
     say("Waiting for ${original.from_name} to collect it")
     0
@@ -221,10 +223,8 @@ priv fn peer_add(
 ) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
-    let device = open_home(home)?
-    if !is_device_name(name) {
-        fail Problem { text: "a name may use letters, digits, '.', '_' and '-', up to 64 characters" }
-    }
+    let _ = open_home(home)?
+    check_device_name(name)?
     if allow.is_empty() {
         complain("say what to permit: --allow send, --allow return or --allow send,return")
         return 2
@@ -235,44 +235,36 @@ priv fn peer_add(
             return 2
         }
     }
-    let candidate = Peer {
-        v: LAYOUT, name: name.clone(), id: "", transport: "ssh", address: "",
-        send: allow.contains("send"), back: allow.contains("return"),
-    }
-    if local is .Some(path) {
-        candidate.transport = "local"
-        candidate.address = try {
-            std.sys.Fs.resolve(path)?
-        } catch {
-            std.sys.IoError { .. } => fail Problem { text: "there is no folder at ${printable(path)}" }
-        }
-    } else if ssh is .Some(host) {
-        if !is_ssh_address(host) {
+    let place: Place = if local is .Some(path) {
+        .Local(path.clone())
+    } else if ssh is .Some(address) {
+        if !is_ssh_address(address) {
             complain("--ssh takes [USER@]HOST or an alias from your SSH configuration")
             return 2
         }
-        candidate.address = host.clone()
-        if remote_dir is .Some(dir) {
-            if !is_remote_dir(dir) {
-                complain("--remote-dir takes an absolute path of letters, digits, '.', '_' and '-'")
-                return 2
-            }
-            candidate.remote_dir = dir.clone()
+        if remote_dir is .Some(dir) && !is_remote_dir(dir) {
+            complain("--remote-dir takes an absolute path of letters, digits, '.', '_' and '-'")
+            return 2
         }
+        .Ssh { address: address.clone(), remote_dir: remote_dir.clone() ?? "" }
     } else {
         complain("say where it is: --ssh HOST or --local PATH")
         return 2
     }
-    let found = probe(device, std.sys.Process.self_path()?, candidate)?
-    say("${found.device_name} answered with ID ${found.peer.id}")
-    let resumed = count_unsettled(home, found.peer.id)?
+    let target = Target { name: name.clone(), place, send: allow.contains("send"), back: allow.contains("return") }
+    let found = probe(home, std.sys.Process.self_path()?, target)?
+    say("${found.device_name} answered with ID ${found.id}")
+    let resumed = match found.unsettled {
+        .Ok(n) => n
+        .Err(problem) => fail problem.clone()
+    }
     if resumed > 0 { say("$resumed unsettled item(s) will be sent to it on the next sync") }
     std.sys.Stdio.write_out("Enrol it as $name? [y/N] ")?
     if !read_yes()? {
         say("Nothing was enrolled")
         return 1
     }
-    save_peer(home, found.peer)?
+    enrol(home, found)?
     say("Enrolled $name")
     0
 }

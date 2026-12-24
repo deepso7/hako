@@ -67,7 +67,7 @@ priv fn serve_put(home: str, device: Device, desk: str, text: str, mut buf: std.
     let item = try {
         parse_item(text)?
     } catch {
-        Problem { text: reason } => {
+        Problem { text: reason, .. } => {
             answer(Answer { op: "refused", reason })?
             return
         }
@@ -91,7 +91,7 @@ priv fn serve_put(home: str, device: Device, desk: str, text: str, mut buf: std.
             .Different => Answer { op: "refused", id: item.id.clone(), reason: ID_TAKEN },
         }
     } catch {
-        Problem { text: reason } => Answer { op: "failed", id: item.id.clone(), reason }
+        Problem { text: reason, .. } => Answer { op: "failed", id: item.id.clone(), reason }
         std.sys.IoError { kind, .. } => Answer { op: "failed", id: item.id.clone(), reason: storage_reason(kind) }
     }
     answer(before)?
@@ -104,7 +104,7 @@ priv fn serve_put(home: str, device: Device, desk: str, text: str, mut buf: std.
     } catch {
         CutOff { .. } => fail Problem { text: "the connection ended in the middle of a file" }
         // A real conflict is refused for good when the desk tries again.
-        Problem { text: reason } => Answer { op: "failed", id: item.id.clone(), reason }
+        Problem { text: reason, .. } => Answer { op: "failed", id: item.id.clone(), reason }
         Mismatch { .. } => Answer { op: "failed", id: item.id.clone(), reason: "the content arrived damaged" }
         std.sys.IoError { kind, .. } => Answer { op: "failed", id: item.id.clone(), reason: storage_reason(kind) }
     }
@@ -205,7 +205,7 @@ priv fn serve_get(home: str, desk: str, id: str)
     let e = try {
         find_reply(home, desk, id)?
     } catch {
-        Problem { text: reason } => {
+        Problem { text: reason, .. } => {
             answer(Answer { op: "refused", reason })?
             return
         }

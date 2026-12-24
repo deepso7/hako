@@ -7,8 +7,27 @@ pub const MAX_NAME: u64 = 200
 pub const MIN_PREFIX: u64 = 8
 pub const LIFETIME_NS: i64 = 604_800_000_000_000
 
+/// What a caller can act on without reading a `Problem`'s text.
+@derive(Copy, Eq)
+pub enum Code {
+    /// No item has this ID.
+    NotFound
+    /// The item or the peer's permissions rule this out.
+    NotAllowed
+    NotEnrolled
+    /// A record or its file cannot be used as it is.
+    Damaged
+    /// Something else already has this name, ID or folder.
+    Conflict
+    /// The device could not be reached, or did not answer as Hako does.
+    Unreachable
+    /// Only the text says more.
+    Other
+}
+
 /// A refusal to show the user. Nothing was changed unless the text says otherwise.
 pub struct Problem {
+    pub code: Code = .Other
     pub text: str
 }
 
@@ -62,6 +81,12 @@ pub fn is_device_name(s: str) -> bool {
     true
 }
 
+pub fn check_device_name(s: str) fails { Problem } {
+    if !is_device_name(s) {
+        fail Problem { text: "a name may use letters, digits, '.', '_' and '-', up to 64 characters" }
+    }
+}
+
 pub fn is_sha256(s: str) -> bool {
     if s.len() != 64 { return false }
     for i in 0..s.len() {
@@ -72,23 +97,23 @@ pub fn is_sha256(s: str) -> bool {
 }
 
 pub fn parse_item(text: str) -> Item fails { Problem } {
-    if text.len() > MAX_RECORD { fail Problem { text: "the item record is too long" } }
+    if text.len() > MAX_RECORD { fail Problem { code: .Damaged, text: "the item record is too long" } }
     let item = try {
         std.json.decode<Item>(text)?
     } catch {
-        std.json.Bad { .. } => fail Problem { text: "the item record is not valid" }
+        std.json.Bad { .. } => fail Problem { code: .Damaged, text: "the item record is not valid" }
     }
-    if item.v != LAYOUT { fail Problem { text: "the item uses an unsupported version" } }
+    if item.v != LAYOUT { fail Problem { code: .Damaged, text: "the item uses an unsupported version" } }
     let reply_ok = if item.reply_to is .Some(id) { is_id(id) } else { true }
     if !is_id(item.id) || !is_id(item.from) || !is_id(item.to) || !reply_ok {
-        fail Problem { text: "the item has an invalid ID" }
+        fail Problem { code: .Damaged, text: "the item has an invalid ID" }
     }
     if !is_device_name(item.from_name) || !is_device_name(item.to_name) {
-        fail Problem { text: "the item has an invalid device name" }
+        fail Problem { code: .Damaged, text: "the item has an invalid device name" }
     }
-    if !is_file_name(item.name) { fail Problem { text: "the item has an unsafe file name" } }
-    if item.size > MAX_FILE { fail Problem { text: "the file is larger than 100 MiB" } }
-    if !is_sha256(item.sha256) { fail Problem { text: "the item has an invalid hash" } }
+    if !is_file_name(item.name) { fail Problem { code: .Damaged, text: "the item has an unsafe file name" } }
+    if item.size > MAX_FILE { fail Problem { code: .Damaged, text: "the file is larger than 100 MiB" } }
+    if !is_sha256(item.sha256) { fail Problem { code: .Damaged, text: "the item has an invalid hash" } }
     let _ = item_time(item.created)?
     let _ = item_time(item.expires)?
     item
@@ -98,7 +123,7 @@ priv fn item_time(s: str) -> std.time.Timestamp fails { Problem } {
     try {
         std.time.parse_rfc3339(s)?
     } catch {
-        std.Malformed { .. } => fail Problem { text: "the item has an invalid time" }
+        std.Malformed { .. } => fail Problem { code: .Damaged, text: "the item has an invalid time" }
     }
 }
 

@@ -16,36 +16,44 @@ test "an answer to put counts only for the item it names" {
     }
 }
 
+priv fn put_received(home: str, item: Item) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(item_dir(home, .In, item.id))?
+    put_text("${item_dir(home, .In, item.id)}/item.json", std.json.encode(item))?
+}
+
 test "nothing is saved for a peer that may not be sent to, or in answer to a reply" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
         old_desk()?
         put_text("/f", "content")?
-        let device = open_home("/desk")?
         let peer = Peer {
             v: LAYOUT, name: "box", id: BOX, transport: "local", address: "/box", send: false, back: true,
         }
+        save_peer("/desk", peer)?
+        put_received("/desk", parse_item(REPLY_TEXT)?)?
+        put_received("/desk", Item { from: REPLY, from_name: "far", ..parse_item(SENT_TEXT)? })?
         let sent = try {
-            let _ = save_for_peer("/desk", device, peer, "/f")?
+            let _ = save("/desk", "box", "/f")?
             ""
         } catch {
-            Problem { text } => text
+            Problem { text, .. } => text
             _ => ?
         }
         assert sent == "sending to box is not allowed. Nothing was saved"
         let answered = try {
-            let _ = save_reply("/desk", device, parse_item(REPLY_TEXT)?, "/f")?
+            let _ = save_reply("/desk", REPLY, "/f")?
             ""
         } catch {
-            Problem { text } => text
+            Problem { text, .. } => text
             _ => ?
         }
         assert answered == "fix.patch is itself a reply"
         assert list_entries("/desk", .Out)?.entries.len() == 1 && std.sys.Fs.list("/desk/tmp")?.is_empty()
 
-        let allowed = save_for_peer("/desk", device, Peer { send: true, ..peer }, "/f")?.item
+        save_peer("/desk", Peer { send: true, ..peer })?
+        let allowed = save("/desk", "box", "/f")?.item
         assert allowed.to == BOX && allowed.to_name == "box" && allowed.reply_to.is_none()
         // A reply goes to whoever sent the original, not to the device it was addressed to.
-        let reply = save_reply("/desk", device, Item { from: REPLY, from_name: "far", ..parse_item(SENT_TEXT)? }, "/f")?.item
+        let reply = save_reply("/desk", ITEM, "/f")?.item
         assert reply.to == REPLY && reply.to_name == "far"
         assert reply.reply_to is .Some(id) && id == ITEM
     }

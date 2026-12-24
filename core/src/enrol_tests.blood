@@ -1,0 +1,48 @@
+namespace hako
+
+/// The code `enrol` fails with, or `.None` when it succeeds.
+priv fn enrol_code(found: Probed) -> Option<Code> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        enrol("/desk", found)?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+test "enrolling repeats every check on what the caller hands over" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        let target = Target { name: "box", place: .Local("/box"), send: true, back: false }
+        let good = Probed { target: target.clone(), id: BOX, device_name: "box", unsettled: .Ok(0) }
+        assert enrol_code(Probed { id: DESK, ..good.clone() })? is .Some(.NotAllowed)
+        for id in ["", "x", "../$BOX"] { assert enrol_code(Probed { id: id.clone(), ..good.clone() })?.is_some() }
+        for name in ["", "../box", "a b"] {
+            let named = Target { name: name.clone(), ..target.clone() }
+            assert enrol_code(Probed { target: named, ..good.clone() })?.is_some()
+        }
+        let places: Vec<Place> = [
+            .Local(""), .Local("box"),
+            .Ssh { address: "", remote_dir: "" },
+            .Ssh { address: "-oProxyCommand=id", remote_dir: "" },
+            .Ssh { address: "far", remote_dir: "opt" },
+            .Ssh { address: "far", remote_dir: "/opt/$$(id)" },
+        ]
+        for place in places {
+            let placed = Target { place: place.clone(), ..target.clone() }
+            assert enrol_code(Probed { target: placed, ..good.clone() })?.is_some()
+        }
+        assert std.sys.Fs.list("/desk/peers")?.is_empty()
+
+        assert enrol_code(good)?.is_none()
+        assert std.sys.Fs.read_text("/desk/peers/box.json")? == r#"{"v":1,"name":"box","id":"22222222-2222-4222-8222-222222222222","transport":"local","address":"/box","remote_dir":"","send":true,"back":false}"#
+        assert enrol_code(Probed { id: REPLY, ..good.clone() })? is .Some(.Conflict)
+        let renamed = Target { name: "far", ..target.clone() }
+        assert enrol_code(Probed { target: renamed, ..good.clone() })? is .Some(.Conflict)
+
+        let far = Target { name: "far", place: .Ssh { address: "me@far.example", remote_dir: "/opt/hako" }, ..target }
+        assert enrol_code(Probed { target: far, id: REPLY, ..good })?.is_none()
+        assert std.sys.Fs.read_text("/desk/peers/far.json")? == r#"{"v":1,"name":"far","id":"44444444-4444-4444-8444-444444444444","transport":"ssh","address":"me@far.example","remote_dir":"/opt/hako","send":true,"back":false}"#
+    }
+}
