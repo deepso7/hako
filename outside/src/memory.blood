@@ -1,0 +1,123 @@
+namespace outside.memory
+
+/// Sends a file and collects a reply over a connection of its own, with both sides in this program.
+/// Does not ask for `std.sys.Process`, so Blood would refuse it if it started another.
+pub fn round_trip(root: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, hako.Problem } {
+    let (desk, box) = ("$root/desk", "$root/box")
+    let _ = hako.init_home(desk, "desk")?
+    let _ = hako.init_home(box, "box")?
+    std.sys.Fs.write("$root/question", b"question")?
+    std.sys.Fs.write("$root/answer", b"answer")?
+
+    let _ = connect(desk, box, true)?
+    let sent = hako.save(desk, "box", "$root/question")?.item
+    let first = connect(desk, box, false)?
+    expect(first.sent.len() == 1 && first.sent[0].outcome is .Delivered, "the question did not arrive")?
+    let reply = hako.save_reply(box, sent.id, "$root/answer")?.item
+    let second = connect(desk, box, false)?
+    expect(second.replies.len() == 1 && second.replies[0].outcome is .Received { .. }, "no reply arrived")?
+    expect(hako.item_state(box, reply)? is .Delivered, "the box does not know its reply arrived")?
+    let third = connect(desk, box, false)?
+    expect(third.sent.is_empty() && third.replies.is_empty(), "something was sent twice")?
+}
+
+priv fn expect(ok: bool, otherwise: str) fails { hako.Problem } {
+    if !ok { fail hako.Problem { text: otherwise.clone() } }
+}
+
+/// One connection, on which the desk enrols the box or syncs with it.
+priv fn connect(desk: str, box: str, enrolling: bool) -> hako.SyncReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { hako.Problem } {
+    let up: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(1)
+    let down: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move up)
+    defer std.sync.Channel.release(move down)
+    let result: Result<hako.SyncReport, hako.Problem> = scope {
+        let answering = fork { answer(box, up, down) }
+        let got: Result<hako.SyncReport, hako.Problem> = provide { Desk(up, down), hako.Report.Silent } {
+            try {
+                .Ok(ask(desk, enrolling)?)
+            } catch {
+                hako.Problem { code, text } => .Err(hako.Problem { code, text })
+                std.sys.IoError { kind, .. } => .Err(hako.Problem { text: kind.message() })
+            }
+        }
+        up.close()
+        down.close()
+        if std.tasks.Task.join_ok(move answering) { got } else { .Err(hako.Problem { text: "the box stopped early" }) }
+    }
+    match move result {
+        .Ok(report) => report
+        .Err(problem) => fail problem
+    }
+}
+
+priv fn ask(home: str, enrolling: bool) -> hako.SyncReport
+    needs { std.sys.Fs, hako.Transport, std.sys.Clock, std.sys.Random, hako.Report }
+    fails { std.sys.IoError, hako.Problem } {
+    if !enrolling { return hako.sync_all_over(home)? }
+    let place = hako.Place.Other { transport: "outside.memory", address: "box" }
+    let found = hako.probe_over(home, hako.Target { name: "box", place, send: true, back: true })?
+    hako.enrol(home, found)?
+    hako.SyncReport {}
+}
+
+/// The box's side. Answers whether the conversation ended as it should.
+priv fn answer(home: str, up: std.sync.Channel<Vec<u8>>, down: std.sync.Channel<Vec<u8>>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let whole = provide { Box(up, down) } {
+        try {
+            hako.serve(home)?
+            true
+        } catch {
+            hako.Problem { .. } => false
+            std.sys.IoError { .. } => false
+        }
+    }
+    up.close()
+    down.close()
+    whole
+}
+
+priv layer Desk(up: view std.sync.Channel<Vec<u8>>, down: view std.sync.Channel<Vec<u8>>): hako.Transport {
+    fn check(peer: hako.Peer) fails { hako.Problem } {
+        if peer.transport != "outside.memory" { fail hako.Problem { text: "${peer.name} is somewhere else" } }
+    }
+    fn open(peer: hako.Peer) fails { hako.Lost } {}
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        match down.recv_timeout(timeout_ns) {
+            .Ok(chunk) => {
+                into.push_bytes(chunk)
+                chunk.len()
+            }
+            .Err(.Closed) => 0
+            .Err(.Timeout) => fail std.sys.io(.TimedOut, "")
+        }
+    }
+    /// The box reads until it stops, and then closes both channels, so this never waits for good.
+    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        if !up.send(bytes.to_vec()).is_ok() { fail std.sys.io(.BrokenPipe, "") }
+        bytes.len()
+    }
+    fn close() {
+        up.close()
+        down.close()
+    }
+}
+
+priv layer Box(up: view std.sync.Channel<Vec<u8>>, down: view std.sync.Channel<Vec<u8>>): hako.Connection {
+    // What arrived beyond what was asked for.
+    let rest: Shared<Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+
+    fn read_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if rest.with_mutex({ mut r => r.is_empty() }) {
+            let chunk = try { up.recv()? } catch { std.sync.ChannelClosed { .. } => return 0 }
+            rest.with_mutex { mut r => r.push_bytes(chunk) }
+        }
+        rest.with_mutex { mut r => hako.take_some(mut r, max_bytes, mut into) }
+    }
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        if !down.send(bytes.to_vec()).is_ok() { fail std.sys.io(.BrokenPipe, "") }
+    }
+}

@@ -152,7 +152,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 
 Tests that run the built program are in `src/`; the library's own are in `core/src/`.
 
-Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. To run it on the current commit, from this folder after a build:
+Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. It also does the first two over a connection of its own, without starting a process. To run it on the current commit, from this folder after a build:
 
 ```sh
 hako=$PWD
@@ -187,6 +187,8 @@ To reach a device without starting a program, provide a `Transport` and use the 
 - **Prove who is on the other end, in both directions.** `serve` trusts the ID a desk gives, and the desk can only compare the box's ID with the enrolled one. Over SSH, the SSH login and host key prove the rest. Hako adds no encryption or sign-in to a connection of yours.
 - **Give up in time.** `open` limits its own wait, and reading and writing are told how long to wait. `Connection` is not told, so end it when the desk is gone.
 - **Sync such devices yourself.** The `hako` command and `sync_all` pass over them as records they cannot use, and `hako sync` exits `1`. In the same way, your transport's `check` decides which records it takes.
+
+`outside/src/memory.blood` is a small example, with both sides in one program.
 
 `deliver` and `sync_all` return a `SyncReport`: one outcome for each peer, item and reply that the call handled. A call that does not fail may still have delivered nothing, so read `sent`. For example, an item whose device is no longer enrolled is listed as `Waiting` or `Unknown`, with `NotEnrolled` as the reason. A report says what that call learned and `item_state` says what is known now, so the two can differ.
 
