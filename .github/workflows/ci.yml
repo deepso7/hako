@@ -49,8 +49,10 @@ jobs:
       - run: '"$BLOOD_CC" --version'
       - run: blood check
       - run: blood lint
-      # Some tests run build/hako, so build first.
+      # Some tests run these three programs, so build first.
       - run: blood build hako.main -o build/hako
+      - run: blood build hakod.main -o build/hakod
+      - run: blood build hakod.testkit.main -o build/hakod-testkit
       - run: blood test --timeout 240 --slowest 10
 
       # A program outside this workspace fetches the library from the commit under test. Only then

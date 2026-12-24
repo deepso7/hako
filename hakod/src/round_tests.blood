@@ -1,0 +1,81 @@
+namespace hakod
+
+priv fn item(name: str) -> hako.Item {
+    let id = "33333333-3333-4333-8333-333333333333"
+    hako.Item {
+        v: hako.LAYOUT, id: id.clone(), from: id.clone(), from_name: "desk", to: id, to_name: "box", name: name.clone(), size: 0,
+        sha256: "", created: "", expires: "", reply_to: .None,
+    }
+}
+
+priv fn peer(name: str, move outcome: hako.PeerOutcome) -> hako.PeerReport {
+    hako.PeerReport { name: name.clone(), id: "", outcome }
+}
+
+priv fn away(name: str) -> hako.PeerReport { peer(name, .NoContact(.Unreachable { reason: "off" })) }
+
+priv fn sent(move outcome: hako.SentOutcome) -> hako.SentReport { hako.SentReport { item: item("f"), outcome } }
+
+priv fn reply(move outcome: hako.ReplyOutcome) -> hako.ReplyReport { hako.ReplyReport { peer: "box", outcome } }
+
+test "waits grow while syncs fail, up to the limit, and start over" {
+    let pace = Pace { every: 30, longest: 600 }
+    let waits: Vec<u64> = []
+    let wait = pace.every
+    for _ in 0..6 {
+        wait = pace.next(wait, true)
+        waits.push(wait)
+    }
+    assert waits == [60, 120, 240, 480, 600, 600]
+    assert pace.next(wait, false) == 30
+    assert Pace { every: 5, longest: 5 }.next(5, true) == 5
+}
+
+test "only failures that are costly to repeat slow the syncs down" {
+    assert !is_troubled(hako.SyncReport {})
+    assert is_troubled(hako.SyncReport { peers: [away("a")] })
+    // One machine that is off must not hold back the others.
+    assert !is_troubled(hako.SyncReport { peers: [away("a"), peer("box", .Finished)] })
+    // Each of these can mean that a whole file was sent for nothing.
+    let lost = peer("a", .NoContact(.Lost { reason: "gone" }))
+    assert is_troubled(hako.SyncReport { peers: [lost, peer("box", .Finished)] })
+    let unsaved = sent(.Unknown(.NotConfirmed { reason: "full" }))
+    assert is_troubled(hako.SyncReport { peers: [peer("box", .Finished)], sent: [unsaved] })
+    let damaged = reply(.Failed { id: "x", reason: "damaged" })
+    assert is_troubled(hako.SyncReport { peers: [peer("box", .Finished)], replies: [damaged] })
+    // Something got through, so the next try is worth making soon.
+    assert !is_troubled(hako.SyncReport { peers: [away("a")], sent: [sent(.Delivered)] })
+}
+
+test "lasting trouble is logged once, and again when it comes back" {
+    let off = describe(hako.SyncReport { peers: [away("box")], sent: [sent(.Waiting(.NoContact))] }, [])
+    assert off == ["could not reach box (off)"]
+    let on = describe(hako.SyncReport { peers: [peer("box", .Finished)], sent: [sent(.Delivered)] }, [])
+    assert on == ["in contact with box", "delivered 33333333 f to box"]
+    assert news([], off) == off
+    assert news(off, off).is_empty()
+    assert news(off, on) == on
+    assert news(on, off) == off
+}
+
+test "expired items are left for the command to announce" {
+    let late = hako.ReplyOutcome.Expired { item: item("r"), original: item("f"), path: "" }
+    let r = hako.SyncReport { sent: [sent(.Expired(true))], replies: [reply(move late)] }
+    assert describe(r, []).is_empty() && !is_troubled(r)
+}
+
+test "a peer that another program connects to is not called damaged or missing" {
+    let relay = hako.Peer {
+        v: hako.LAYOUT, name: "far", id: item("f").to, transport: "example.relay", address: "x", send: true, back: true,
+    }
+    assert is_foreign(relay.transport) && is_foreign("p2p")
+    assert !is_foreign("local") && !is_foreign("ssh") && !is_foreign("") && !is_foreign("a\nb")
+    let bad = hako.PeerOutcome.BadRecord { reason: "why" }
+    let r = hako.SyncReport { peers: [peer("far", move bad)], sent: [sent(.Waiting(.NotEnrolled))] }
+    assert !is_troubled(r)
+    assert describe(r, [relay]) == [
+        "leaving far to the program that connects to it: hakod has no \"example.relay\" transport",
+        "33333333 f is waiting: only the program that connects to box can send it",
+    ]
+    assert describe(r, []) == ["skipped far: why", "33333333 f is waiting: box is not enrolled or was skipped"]
+}

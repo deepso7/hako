@@ -1,0 +1,8 @@
+Package {
+    name: "hakod"
+    version: "0.1.0"
+    entry: "hakod.main"
+    src: "src"
+    deps: [Dep { name: "hako", caps: [.Fs, .Process, .Clock, .Random] }]
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+}
