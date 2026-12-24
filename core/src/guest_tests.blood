@@ -158,11 +158,11 @@ test "a caller that is not paired is not even read from" {
             assert script.with_mutex { mut s => s.reads == 0 && s.out.is_empty() }
         }
         // A record made by hand does not let this device's own key in, or its own ID.
-        for (from, to) in [(KEY, OWN_KEY), (DESK, BOX)] {
+        for (from, to) in [("\"$KEY\"},\"mine\"", "\"$OWN_KEY\"},\"mine\""), (DESK, BOX)] {
             let path = "/box/pairs/desk.json"
             let good = std.sys.Fs.read_text(path)?
             put_text(path, good.replace(from, to))?
-            let who = if from == KEY { identity_of(OWN_KEY) } else { identity_of(KEY) }
+            let who = if from != DESK { identity_of(OWN_KEY) } else { identity_of(KEY) }
             let script = new_script([hello_as(DESK)], 0, .Nothing)
             defer std.sync.Shared.release_mutex(move script)
             assert converse_as(who, script)? is .Some(.NotAllowed)

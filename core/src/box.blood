@@ -27,8 +27,8 @@ pub fn serve(home: str)
     }
 }
 
-/// `guest` is who a transport proved the desk to be, or `.None` for a desk that `serve` trusts.
-priv fn serve_asks(home: str, device: Device, desk: str, guest: Option<Identity>, mut buf: std.bytes.Bytes)
+/// `guest` has who a transport proved the desk to be, or `.None` for a desk that `serve` trusts.
+priv fn serve_asks(home: str, device: Device, desk: str, guest: Option<Guest>, mut buf: std.bytes.Bytes)
     needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem } {
     while read_ask(mut buf)? is .Some(ask) {
@@ -55,12 +55,12 @@ priv struct Revoked {
 }
 
 /// Fails when the guest is not paired any more, which ends the conversation.
-priv fn may_ask(home: str, desk: str, guest: Option<Identity>, op: str) -> bool
+priv fn may_ask(home: str, desk: str, guest: Option<Guest>, op: str) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let .Some(who) = guest else { return true }
+    let .Some(g) = guest else { return true }
     match op {
-        "put" => authorize(home, who, desk, .Accept)?,
-        "list" | "get" | "ack" => authorize(home, who, desk, .Collect)?,
+        "put" => authorize(home, g, desk, .Accept)?,
+        "list" | "get" | "ack" => authorize(home, g, desk, .Collect)?,
         _ => true,
     }
 }
@@ -78,11 +78,11 @@ priv fn denial(ask: Ask) -> Answer {
 
 /// Asks again in the middle of something. `remove_peer` takes the lock, so while the caller holds it
 /// the answer stays true.
-priv fn check_guest(home: str, desk: str, guest: Option<Identity>, scope: Scope)
+priv fn check_guest(home: str, desk: str, guest: Option<Guest>, scope: Scope)
     needs { std.sys.Fs } fails { std.sys.IoError, Revoked } {
-    let .Some(who) = guest else { return }
+    let .Some(g) = guest else { return }
     let allowed = try {
-        authorize(home, who, desk, scope)?
+        authorize(home, g, desk, scope)?
     } catch {
         Problem { .. } => false
         _ => ?
@@ -115,7 +115,7 @@ priv fn answer(a: Answer) needs { Connection } fails { std.sys.IoError } {
 }
 
 priv fn serve_put(
-    home: str, device: Device, desk: str, guest: Option<Identity>, text: str, mut buf: std.bytes.Bytes,
+    home: str, device: Device, desk: str, guest: Option<Guest>, text: str, mut buf: std.bytes.Bytes,
 ) needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
     let item = try {
         parse_item(text)?
@@ -206,7 +206,7 @@ priv fn read_content(mut buf: std.bytes.Bytes, left: u64, mut out: std.bytes.Byt
 priv const EXPIRED: str = "the item expired"
 
 priv fn receive_put(
-    home: str, desk: str, guest: Option<Identity>, item: Item, text: str, mut buf: std.bytes.Bytes, mut left: u64,
+    home: str, desk: str, guest: Option<Guest>, item: Item, text: str, mut buf: std.bytes.Bytes, mut left: u64,
 ) needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem, CutOff, Mismatch, Revoked } {
     let dir = new_stage(home)?
@@ -226,7 +226,7 @@ priv fn receive_put(
     if result == .Already { let _ = drop_stage(dir) }
 }
 
-priv fn serve_list(home: str, desk: str, guest: Option<Identity>)
+priv fn serve_list(home: str, desk: str, guest: Option<Guest>)
     needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError } {
     let now = std.sys.Clock.wall()
     for e in list_entries(home, .Out)?.entries {
@@ -268,7 +268,7 @@ priv fn find_reply(home: str, desk: str, id: str) -> Entry
     e
 }
 
-priv fn serve_get(home: str, desk: str, guest: Option<Identity>, id: str)
+priv fn serve_get(home: str, desk: str, guest: Option<Guest>, id: str)
     needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let e = try {
         find_reply(home, desk, id)?
@@ -330,7 +330,7 @@ priv fn serve_get(home: str, desk: str, guest: Option<Identity>, id: str)
     }
 }
 
-priv fn serve_ack(home: str, desk: str, guest: Option<Identity>, id: str)
+priv fn serve_ack(home: str, desk: str, guest: Option<Guest>, id: str)
     needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let e = find_reply(home, desk, id)?
     try {

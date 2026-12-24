@@ -253,8 +253,9 @@ A program with its own way of connecting can let other devices in without SSH. *
 | `sender_name` | The name your user gave the device that sent an item |
 
 - **Your transport must prove both ends.** Hako compares the keys you pass in and cannot tell whether they were proved. An ID or name that the caller sends never lets it in.
-- **Never offer `serve` to a network.** It believes the ID it is told. It is for SSH and for folders on one machine, which pairing does not change.
+- **Use `serve_peer`, never `serve`, where others can connect.** `serve` believes the ID it is told, so it is only for desks that could get in anyway, as over SSH. Pairing does not change it.
 - **Both sides pair.** Each owner confirms the other's ID and key some other way than the card came, and decides alone what the other may do.
+- **A pairing belongs to one key at each end.** If this device's own key changes, its pairings stay in the folder but do not count until both sides pair again. Pass in the key your transport really uses, each time: Hako refuses one that differs from the pairing, but cannot tell which is right.
 - **`remove_peer` and `hako peer remove` end a pairing.** Once they return, nothing more from that device is saved or confirmed. A reply that is being sent stops within 512 KiB.
 - **End quiet connections yourself.** `serve_peer` has no time limit, and does not limit how much a paired device may store.
 - **A denied device hears so and can try again.** On its side, the report's `collect_refused` says why it got no replies, and `hako sync` exits `1`. Items it sent still count as delivered.

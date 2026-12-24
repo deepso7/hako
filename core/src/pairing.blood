@@ -53,8 +53,16 @@ pub struct Pairing {
     pub name: str
     pub id: str
     pub identity: Identity
+    /// This device's own identity at the time, which is what the other owner confirmed.
+    pub mine: Identity
     pub accept: bool = false
     pub collect: bool = false
+}
+
+/// The two ends of one connection, as its transport proved them.
+priv struct Guest {
+    mine: Identity
+    who: Identity
 }
 
 /// What a caller asks to do.
@@ -107,6 +115,16 @@ priv fn check_identity(who: Identity) fails { Problem } {
     if !is_identity(who) { fail Problem { text: "the transport identity is not valid" } }
 }
 
+/// One connection has one transport. Under two names, the same key would not look the same.
+priv fn check_ends(mine: Identity, other: Identity) fails { Problem } {
+    check_identity(mine)?
+    check_identity(other)?
+    if mine.transport != other.transport {
+        fail Problem { code: .NotAllowed, text: "the two keys are not from the same transport" }
+    }
+    if is_same(mine, other) { fail Problem { code: .NotAllowed, text: "that is this device's own key" } }
+}
+
 priv fn is_same(a: Identity, b: Identity) -> bool { a.transport == b.transport && a.key == b.key }
 
 // Pairing
@@ -131,14 +149,13 @@ priv fn upgrade_home(home: str) needs { std.sys.Fs } fails { std.sys.IoError, Pr
 priv fn save_pairing(home: str, mine: Identity, card: Card, consent: Consent)
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
-    check_identity(mine)?
     check_device_name(consent.name)?
     check_card(card)?
     if card.id != consent.id || !is_same(card.identity, consent.identity) {
         fail Problem { code: .NotAllowed, text: "the card is not the one that was confirmed. Nothing was enrolled" }
     }
     check_other(device, card.id)?
-    if is_same(card.identity, mine) { fail Problem { code: .NotAllowed, text: "that is this device's own key" } }
+    check_ends(mine, card.identity)?
     if device.v != PAIRED_LAYOUT {
         fail Problem {
             code: .NotAllowed, text: "this folder has not been upgraded for pairing. Nothing was enrolled",
@@ -146,11 +163,15 @@ priv fn save_pairing(home: str, mine: Identity, card: Card, consent: Consent)
     }
     let new = Pairing {
         v: LAYOUT, name: consent.name.clone(), id: card.id.clone(), identity: card.identity.clone(),
-        accept: consent.accept, collect: consent.collect,
+        mine: mine.clone(), accept: consent.accept, collect: consent.collect,
     }
     std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
         check_taken(home, new.name, new.id)?
         for other in list_pairings(home)? {
+            // This device may have changed its key since, but a key was never both its own and another's.
+            if is_same(new.identity, other.mine) || is_same(new.mine, other.identity) {
+                fail Problem { code: .Conflict, text: "a key of this device cannot be the key of another" }
+            }
             if is_same(new.identity, other.identity) != (new.name == other.name) {
                 fail Problem {
                     code: .Conflict,
@@ -191,7 +212,7 @@ priv fn read_pairing(home: str, name: str) -> Option<Pairing>
     } catch {
         std.json.Bad { .. } => fail Problem { code: .Damaged, text: "$path is damaged" }
     }
-    if p.v != LAYOUT || p.name != name || !is_id(p.id) || !is_identity(p.identity) {
+    if p.v != LAYOUT || p.name != name || !is_id(p.id) || !is_identity(p.identity) || !is_identity(p.mine) {
         fail Problem { code: .Damaged, text: "$path is damaged" }
     }
     .Some(p)
@@ -234,9 +255,9 @@ priv fn held_for(home: str, id: str) -> u64
 
 // Asking
 
-/// The paired device that `who` belongs to.
-priv fn admit(home: str, who: Identity) -> Pairing needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    check_identity(who)?
+/// The paired device at the other end.
+priv fn admit(home: str, guest: Guest) -> Pairing needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    check_ends(guest.mine, guest.who)?
     if open_home(home)?.v != PAIRED_LAYOUT {
         fail Problem { code: .NotEnrolled, text: "this folder has not been upgraded for pairing" }
     }
@@ -250,19 +271,23 @@ priv fn admit(home: str, who: Identity) -> Pairing needs { std.sys.Fs } fails { 
             std.sys.IoError { .. } => .None
         }
         let .Some(p) = read else { continue }
-        if !is_same(p.identity, who) { continue }
+        if !is_same(p.identity, guest.who) { continue }
         if found.is_some() { fail Problem { code: .Conflict, text: "more than one paired device has that key" } }
         found = .Some(p.clone())
     }
     let .Some(p) = found else { fail Problem { code: .NotEnrolled, text: "the caller is not paired" } }
+    // Its owner agreed to another key of this device. The pairing stays, but both have to pair again.
+    if !is_same(p.mine, guest.mine) {
+        fail Problem { code: .NotAllowed, text: "${p.name} was paired with another key of this device. Pair again" }
+    }
     p
 }
 
-/// Whether the paired device `id`, proved by `who`, may do what `scope` says. Fails when `who` is not
+/// Whether the paired device `id` may do what `scope` says. Fails when the one at the other end is not
 /// that device, or not any more. The answer holds for as long as the caller holds the lock.
-priv fn authorize(home: str, who: Identity, id: str, scope: Scope) -> bool
+priv fn authorize(home: str, guest: Guest, id: str, scope: Scope) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let p = admit(home, who)?
+    let p = admit(home, guest)?
     if p.id != id {
         fail Problem { code: .NotAllowed, text: "${p.name} does not have the ID it was paired with" }
     }
