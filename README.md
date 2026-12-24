@@ -175,7 +175,8 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `desk.blood` | The side that connects, enrols, sends and collects |
 | `report.blood` | The events the desk tells while it works |
 | `outcome.blood` | What a call returns about each peer, item and reply |
-| `pairing.blood` | Which devices may ask this one for something, by proved key. Not in use yet |
+| `pairing.blood` | Which devices may ask this one for something, by proved key |
+| `host.blood` | What a program with its own transport calls to pair and to let paired devices in |
 
 | File in `src/` | Holds |
 |---|---|
@@ -196,7 +197,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 
 Tests that run a built program are in `src/` and `hakod/src/`; the library's own are in `core/src/`.
 
-Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. It also does the first two over a connection of its own, without starting a process. To run it on the current commit, from this folder after a build:
+Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. It also does the first two over a connection of its own, without starting a process. Its tests also let a paired device in. To run it on the current commit, from this folder after a build:
 
 ```sh
 hako=$PWD
@@ -238,13 +239,23 @@ To reach a device without starting a program, provide a `Transport` and use the 
 
 Every report lists the expired items it met, again each time, so your program keeps its own record of what its user has seen. The command keeps its record in `notices/` in the Hako folder. The library never reads or writes that, so your program cannot use up the command's notices.
 
-### Pairing, not in use yet
+### Letting paired devices in
 
-`pairing.blood` holds the rules for two devices that talk without SSH. **They are rules and records only.** No command or library call pairs devices yet, nothing carries or proves the connection, and `serve` does not ask these rules. It believes the ID it is told, so never offer it to a network.
+A program with its own way of connecting can let other devices in without SSH. **Hako has no such connection itself.** It opens no port and proves no key, no `hako` command pairs devices, and the library cannot yet dial a paired device.
 
-- **Both sides pair.** Each owner gives the other a public card and confirms its ID and key another way. Each decides alone what the other device may do: put items here, collect its replies, or nothing, which is the default.
-- **The key decides who is calling.** The program that owns the connection has to prove it. An ID or name that the caller sends never lets it in.
-- **Enrolling a device over SSH or locally pairs nothing,** and pairing does not say how to reach a device.
-- **`hako peer remove` also ends a pairing.** Every later question is refused, but a transfer already under way is not stopped. A `hako` from before pairing refuses a folder that was ever paired, because its `peer remove` would leave the pairing in place.
+| Call | What it does |
+|---|---|
+| `make_card`, `read_card` | A device's public card: its ID, its name, and the key its transport proves |
+| `count_held` | Counts what is still here for an ID. Show it before pairing, because the ID on a card is only a claim |
+| `pair` | Remembers the device on a card and what it may do: put items here, collect its replies, or nothing, which is the default |
+| `serve_peer` | Answers one paired device over your `Connection`. You pass in both keys, as your transport proved them |
+| `sender_name` | The name your user gave the device that sent an item |
+
+- **Your transport must prove both ends.** Hako compares the keys you pass in and cannot tell whether they were proved. An ID or name that the caller sends never lets it in.
+- **Never offer `serve` to a network.** It believes the ID it is told. It is for SSH and for folders on one machine, which pairing does not change.
+- **Both sides pair.** Each owner confirms the other's ID and key some other way than the card came, and decides alone what the other may do.
+- **`remove_peer` and `hako peer remove` end a pairing.** Once they return, nothing more from that device is saved or confirmed. A reply that is being sent stops within 512 KiB.
+- **End quiet connections yourself.** `serve_peer` has no time limit, and does not limit how much a paired device may store.
+- **Pairing changes the folder for good.** A `hako` from before pairing then refuses the folder, also over SSH, because its `peer remove` would leave the pairing in place.
 
 A refusal is a `Problem` with a `text` to show and a `code` to act on. Trouble with a file or the disk is a `std.sys.IoError`. `outside/src/main.blood` shows most of this in use.

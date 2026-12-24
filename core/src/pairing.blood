@@ -1,7 +1,7 @@
 namespace hako
 
 // Which devices may ask this one for something, once a transport has proved who is calling. Nothing
-// here proves an identity or contacts a device. `serve` does not ask these rules.
+// here proves an identity or contacts a device. `serve_peer` asks these rules, and `serve` does not.
 
 /// The layout of a folder that was ever paired. Programs from before pairing refuse such a folder.
 /// Otherwise their `peer remove` would say that a device is gone and leave its pairing behind.
