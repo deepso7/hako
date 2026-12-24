@@ -150,11 +150,19 @@ priv fn receive_put(home: str, item: Item, text: str, mut buf: std.bytes.Bytes, 
 }
 
 priv fn serve_list(home: str, desk: str)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let now = std.sys.Clock.wall()
     for e in list_entries(home, .Out)?.entries {
         if e.item.to != desk || e.item.reply_to is .None { continue }
-        if read_receipt(home, e.item.id)? is .Some(r) && r.stored { continue }
+        // A receipt is saved only once the desk has the reply, so one that cannot be read most likely
+        // means the same. This side's own status names it.
+        let collected = try {
+            read_receipt(home, e.item.id)? is .Some(r) && r.stored
+        } catch {
+            Problem { .. } => true
+            std.sys.IoError { .. } => true
+        }
+        if collected { continue }
         let path = item_file(home, .Out, e.item)
         answer(Answer {
             op: "reply",

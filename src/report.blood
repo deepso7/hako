@@ -22,7 +22,8 @@ pub enum Event {
     NotAllowed { peer: str, ids: Vec<str> }
     /// No usable peer has the item's device. One that was `skipped` in this sync may be the reason.
     NotEnrolled { item: Item, skipped: bool }
-    /// Contact failed. `StillWaiting` or `MayHaveArrived` follows for each item it left open.
+    /// Contact failed. For each item it left open, `StillWaiting`, `MayHaveArrived` or
+    /// `StateDamaged` follows.
     NoContact { peer: str, trouble: Trouble }
     StillWaiting { item: Item }
     MayHaveArrived { item: Item }

@@ -101,6 +101,8 @@ On the box, use the same `HAKO_HOME` for `inbox` and `back`. The folder must be 
 
 - **Retries are safe.** An item can be sent many times and is stored once. If contact is lost mid-transfer, run `hako sync` again.
 - **Uncertainty is shown.** If a transfer fails after a file was offered, its state is "may have arrived" until the next sync settles it.
+- **One damaged item does not stop the others.** `hako` and `hako sync` name it and exit `1`. `hako peer add` still stops if the damaged item is for the device being enrolled.
+- **The desk is not told about a reply the box cannot read.** If the box's record or receipt for a reply is damaged, the box leaves that reply out and `hako sync` can still exit `0`. Run `hako` on the box to see it.
 - **Received files are inert.** They are never opened or run, and are saved without execute permission.
 - **One regular file per item, up to 100 MiB.** No folders yet.
 - **Nothing happens in the background.** Items move only when you run `send` or `sync`.

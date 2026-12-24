@@ -153,14 +153,16 @@ priv fn summary(item: Item) -> str {
 }
 
 priv fn status(home: str) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Report } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     let sent = list_entries(home, .Out)?
     let received = list_entries(home, .In)?
     if sent.entries.is_empty() && received.entries.is_empty() { say("${device.name} has no items yet") }
+    let tally = Tally {}
     for e in sent.entries {
         let to = e.item.to_name
-        let state = match item_state(home, e.item)? {
+        let .Some(known) = readable_state(home, e.item, mut tally) else { continue }
+        let state = match known {
             .Delivered => if e.item.reply_to is .Some(_) { "collected" } else { "delivered" }
             .Refused(reason) => "refused: $reason"
             .Expired(offered) => if offered { "expired; may have arrived" } else { "expired" }
@@ -181,7 +183,8 @@ priv fn status(home: str) -> u8
     for e in received.entries {
         say("${summary(e.item)}  from ${e.item.from_name}  received${answers(home, e.item)}")
     }
-    report_damaged(sent, received)
+    let code = report_damaged(sent, received)
+    if tally.failed { 1 } else { code }
 }
 
 /// Names the item a reply belongs to, when this device still has it.
