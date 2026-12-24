@@ -450,7 +450,8 @@ pub struct Probed {
     pub id: str
     /// What the device calls itself.
     pub device_name: str
-    /// How many saved items the next sync would send to it, or why they could not be counted.
+    /// How many saved items for it are unsettled, or why they could not be counted. A sync sends them
+    /// only if sending to it is allowed.
     pub unsettled: Result<u64, Problem>
 }
 
