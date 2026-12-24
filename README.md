@@ -98,7 +98,7 @@ presence: box last reached 91 s ago
 - **"Last reached" does not mean off.** `hakod` makes no extra contact for this. A device that you only send to is contacted only when something is waiting for it, so it soon stops being recent.
 - **A device that has not answered since the start has no line,** and neither does one that you remove. Nothing is saved, so a restart begins again.
 - **The age counts from just before connecting,** so it can be a little too long. After the machine slept or its clock was changed, a device is not recent until it answers again.
-- **It covers contact from this side only,** and nothing else can ask `hakod` for it. If a sync fails as a whole, what it learned about devices is lost.
+- **It covers contact from this side only,** and nothing else can ask `hakod` for it. If a sync fails as a whole, the devices it reached are not counted, but a different device in the place of one still is.
 
 ## Trust
 

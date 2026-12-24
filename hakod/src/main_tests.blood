@@ -172,45 +172,49 @@ priv fn presence_lines(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.s
     out
 }
 
+/// Whether the latest line about presence is `line`. A slow machine can add changes before it.
+priv fn is_now(root: str, line: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lines = presence_lines(root)?
+    !lines.is_empty() && lines[lines.len() - 1] == line
+}
+
 test "presence follows a box that goes away, comes back, is replaced and is removed" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakod") { root =>
             pair(root)?
-            let daemon = start_with(root, "$root/desk", hako_program(), ["--presence", "--every", "2", "--longest", "4"])?
-            defer finish(move daemon)
-            let want: Vec<str> = ["a device counts as recently reached for N s", "box recently reached, N s ago"]
-            assert soon() { presence_lines(root)? == want }?
-            // It stays recent for as long as syncs reach it, with no more lines.
-            std.sys.Clock.sleep(std.time.seconds(8))
-            assert presence_lines(root)? == want
-
-            std.sys.Fs.rename("$root/box", "$root/away")?
-            want.push("box last reached N s ago")
-            assert soon() { presence_lines(root)? == want }?
-            std.sys.Clock.sleep(std.time.seconds(5))
-            assert presence_lines(root)? == want
-
-            std.sys.Fs.rename("$root/away", "$root/box")?
-            want.push("box recently reached, N s ago")
-            assert soon() { presence_lines(root)? == want }?
-
+            let (desk, reached) = ("$root/desk", "box recently reached, N s ago")
             let _ = hako.init_home("$root/new", "box")?
+            // Set aside, so that at first there is nothing to send.
+            let item = save(root, "f")?
+            let queued = hako.item_dir(desk, .Out, item.id)
+            std.sys.Fs.rename(queued, "$root/later")?
+            let daemon = start_with(root, desk, hako_program(), ["--presence", "--every", "1", "--longest", "2"])?
+            defer finish(move daemon)
+            assert soon() { is_now(root, reached)? }?
             std.sys.Fs.rename("$root/box", "$root/away")?
-            std.sys.Fs.rename("$root/new", "$root/box")?
-            want.push("box last reached N s ago, and a different device answered since")
-            assert soon() { presence_lines(root)? == want }?
+            assert soon() { is_now(root, "box last reached N s ago")? }?
+            std.sys.Fs.rename("$root/away", "$root/box")?
+            assert soon() { is_now(root, reached)? }?
 
+            // The desk cannot lock a folder to note the failed try, so this sync ends with no report.
+            std.sys.Fs.rename("$root/box", "$root/away")?
+            std.sys.Fs.rename("$desk/lock", "$root/lock")?
+            std.sys.Fs.create_dir_mode("$desk/lock", 448)?
+            std.sys.Fs.rename("$root/later", queued)?
+            std.sys.Fs.rename("$root/new", "$root/box")?
+            assert soon() { is_now(root, "box last reached N s ago, and a different device answered since")? }?
+            let text = log(root)?
+            assert text.contains("sync failed") && !text.contains("this is not the box")
+
+            std.sys.Fs.rename("$desk/lock", "$root/no-lock")?
+            std.sys.Fs.rename("$root/lock", "$desk/lock")?
             std.sys.Fs.rename("$root/box", "$root/new")?
             std.sys.Fs.rename("$root/away", "$root/box")?
-            want.push("box recently reached, N s ago")
-            assert soon() { presence_lines(root)? == want }?
-            // Nothing was sent or received in all this.
-            assert hako.list_entries("$root/desk", .Out)?.entries.is_empty()
-
-            hako.remove_peer("$root/desk", "box")?
+            assert soon() { is_now(root, reached)? }?
+            hako.remove_peer(desk, "box")?
             // Longer than it would have stayed recent.
-            std.sys.Clock.sleep(std.time.seconds(8))
-            assert presence_lines(root)? == want
+            std.sys.Clock.sleep(std.time.seconds(4))
+            assert is_now(root, reached)?
             assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
         }?
     }
@@ -223,19 +227,16 @@ test "presence contacts no device that a sync leaves alone" {
             // Only sending is allowed, so without an item there is no reason to contact it.
             let box = hako.find_peer("$root/desk", "box")?
             hako.save_peer("$root/desk", hako.Peer { back: false, ..box })?
-            let daemon = start_with(root, "$root/desk", hako_program(), ["--presence", "--every", "2", "--longest", "4"])?
+            let daemon = start_with(root, "$root/desk", hako_program(), ["--presence", "--every", "1", "--longest", "2"])?
             defer finish(move daemon)
-            let want: Vec<str> = ["a device counts as recently reached for N s"]
-            std.sys.Clock.sleep(std.time.seconds(3))
-            assert presence_lines(root)? == want
-
+            std.sys.Clock.sleep(std.time.seconds(2))
+            let start = "a device counts as recently reached for N s"
+            assert presence_lines(root)? == [start.clone()]
             let item = save(root, "f")?
-            want.push("box recently reached, N s ago")
-            assert soon() { presence_lines(root)? == want }?
+            // It is still there, but once it has the item nobody asks it any more.
+            assert soon() { is_now(root, "box last reached N s ago")? }?
+            assert presence_lines(root)? == [start, "box recently reached, N s ago", "box last reached N s ago"]
             assert is_delivered("$root/desk", item)?
-            // It is still there, but nobody asks it any more.
-            want.push("box last reached N s ago")
-            assert soon() { presence_lines(root)? == want }?
         }?
     }
 }

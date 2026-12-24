@@ -13,8 +13,10 @@ priv fn at(seconds: u64, jump: i64) -> Moment {
 
 /// What one sync that contacted `p` after `seconds` adds.
 priv fn hear(mut seen: Vec<Seen>, p: hako.Peer, seconds: u64, move outcome: hako.PeerOutcome) {
+    let contacts: Vec<Contact> = [Contact { peer: p.clone(), began: at(seconds, 0), mismatched: outcome is .NoContact(.WrongDevice) }]
     let r = hako.SyncReport { peers: [hako.PeerReport { name: p.name.clone(), id: p.id.clone(), outcome }] }
-    learn(mut seen, r, [Contact { peer: p.clone(), began: at(seconds, 0) }])
+    learn(mut seen, r, contacts)
+    doubt(mut seen, contacts)
 }
 
 test "only an accepted greeting counts as reaching a device" {
@@ -80,6 +82,25 @@ test "another device at the same place ends it at once, until the right one answ
     }
     hear(mut seen, box, 30, .Finished)
     assert changes(mut seen, RECENT, at(30, 0)) == ["presence: box recently reached, 0 s ago"]
+}
+
+test "a mismatch is noted for the contact under way, without a report" {
+    let (a, b) = (enrolled("a", "1"), enrolled("b", "2"))
+    let contacts: Mutex<Vec<Contact>> = Mutex.new([])
+    defer drop_contacts(move contacts)
+    provide { Watched(contacts) } {
+        // Nothing to mark yet.
+        hako.Report.tell(.NoContact { peer: "a", trouble: .WrongDevice })
+        for (p, trouble) in [(a.clone(), hako.Trouble.WrongDevice), (b.clone(), hako.Trouble.Lost { reason: "gone" })] {
+            contacts.with { mut c => c.push(Contact { peer: p.clone(), began: at(5, 0) }) }
+            hako.Report.tell(.NoContact { peer: p.name.clone(), trouble: trouble.clone() })
+        }
+    }
+    let seen: Vec<Seen> = []
+    for p in [a, b] { hear(mut seen, p, 0, .Finished) }
+    assert changes(mut seen, RECENT, at(0, 0)).len() == 2
+    contacts.with { mut c => doubt(mut seen, c) }
+    assert changes(mut seen, RECENT, at(6, 0)) == ["presence: a last reached 6 s ago, and a different device answered since"]
 }
 
 test "an age that the clocks disagree on is never recent" {

@@ -199,17 +199,26 @@ priv fn sync_once(home: str, program: str, presence: bool, mut seen: Vec<Seen>) 
     }
 }
 
-/// As `hako.sync_all`, and notes which devices answered. When it fails there is no report to learn from.
+/// As `hako.sync_all`, and notes which devices answered. When it fails there is no report, so
+/// only a different device in the place of an enrolled one is noted.
 priv fn sync_and_learn(home: str, program: str, mut seen: Vec<Seen>) -> hako.SyncReport
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, hako.Report }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, hako.Problem } {
     let contacts: Mutex<Vec<Contact>> = Mutex.new([])
     defer drop_contacts(move contacts)
-    let report = provide { hako.Transport.Processes(.Program(program.clone())), Timed(contacts) } {
+    // Also runs when the sync fails.
+    defer note_mismatches(mut seen, contacts)
+    let report = provide {
+        hako.Transport.Processes(.Program(program.clone())), Timed(contacts), Watched(contacts)
+    } {
         hako.sync_all_over(home)?
     }
     contacts.with { mut c => learn(mut seen, report, c) }
     report
+}
+
+priv fn note_mismatches(mut seen: Vec<Seen>, contacts: Mutex<Vec<Contact>>) {
+    contacts.with { mut c => doubt(mut seen, c) }
 }
 
 priv fn drop_contacts(move contacts: Mutex<Vec<Contact>>) { let _ = Mutex.into_inner(move contacts) }

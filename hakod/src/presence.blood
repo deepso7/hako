@@ -24,6 +24,8 @@ pub struct Contact {
     pub peer: hako.Peer
     /// Before connecting, so an age is never too short.
     pub began: Moment
+    /// Whether a different device answered.
+    pub mismatched: bool = false
 }
 
 /// A device that has answered since the daemon started.
@@ -46,6 +48,18 @@ pub layer Timed(contacts: view Mutex<Vec<Contact>>): hako.Transport needs { hako
     ..
 }
 
+/// Marks the contact under way when a different device answers. The event comes even if the sync then
+/// fails and leaves no report.
+pub layer Watched(contacts: view Mutex<Vec<Contact>>): hako.Report {
+    fn tell(event: hako.Event) {
+        if !(event is .NoContact { trouble: .WrongDevice, .. }) { return }
+        contacts.with { mut c =>
+            // Hako contacts one peer at a time.
+            if !c.is_empty() { c[c.len() - 1].mismatched = true }
+        }
+    }
+}
+
 /// How long a device counts as recently reached, in nanoseconds: three syncs at the usual pace.
 pub fn recent_ns(pace: Pace) -> u64 { pace.every * 3 * SECOND }
 
@@ -58,12 +72,17 @@ pub fn learn(mut seen: Vec<Seen>, r: hako.SyncReport, contacts: Vec<Contact>) {
                     if c.peer.id == p.id && c.peer.name == p.name { reach(mut seen, c) }
                 }
             }
-            .NoContact(.WrongDevice) => {
-                for i in 0..seen.len() {
-                    if seen[i].peer.id == p.id { seen[i].replaced = true }
-                }
-            }
             .NoContact { .. } | .NotContacted | .BadRecord { .. } => {}
+        }
+    }
+}
+
+/// Ends what is known about each device in whose place a different one answered.
+pub fn doubt(mut seen: Vec<Seen>, contacts: Vec<Contact>) {
+    for c in contacts {
+        if !c.mismatched { continue }
+        for i in 0..seen.len() {
+            if seen[i].peer.id == c.peer.id { seen[i].replaced = true }
         }
     }
 }
