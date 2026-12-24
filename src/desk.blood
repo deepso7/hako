@@ -230,7 +230,8 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
 
         tell(mut c, link, Ask { op: "put", item: entry.text.clone() })?
         let first = hear(mut c, mut link)?
-        let last = if first.op == "ready" && first.id == item.id {
+        let ready = first.op == "ready" && first.id == item.id
+        let last = if ready {
             mark_offered(e.home, item.id)?
             stream_file(mut c, link, fd, item.size)?
             hear_receipt(mut c, mut link)?
@@ -242,12 +243,13 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
                 save_receipt(e.home, item.id, true, "")?
                 say("Delivered ${item.name} to $to")
             }
-            "refused" => {
+            // A box that cannot read the offered record has no ID to answer with.
+            "refused" if last.id == item.id || (!ready && last.id.is_empty()) => {
                 save_receipt(e.home, item.id, false, last.reason)?
                 complain("$to refused ${item.name}: ${printable(last.reason)}")
                 tally.failed = true
             }
-            "failed" => {
+            "failed" if last.id == item.id => {
                 note_attempt(e.home, item.id, false, last.reason)?
                 say("Waiting: $to did not confirm ${item.name} (${printable(last.reason)})")
                 tally.waiting = true
