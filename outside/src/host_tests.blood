@@ -61,6 +61,18 @@ test "a host lets in only the device it paired, for what it allowed, until it is
             let (a, b) = ("$root/a", "$root/b")
             let id = hako.init_home(a, "laptop")?.id
             let host_id = hako.init_home(b, "tower")?.id
+            // Pairing never changes the folder by itself. A program asks its user, and then says so.
+            assert hako.open_home(a)?.v != hako.PAIRED_LAYOUT
+            let early = try {
+                hand_card(b, "KeyB", a, "KeyA", "b", false)?
+                false
+            } catch {
+                hako.Problem { code, .. } => code == .NotAllowed
+                _ => ?
+            }
+            assert early && hako.open_home(a)?.v != hako.PAIRED_LAYOUT
+            for side in ["a", "b"] { hako.upgrade_for_pairing("$root/$side")? }
+            assert hako.open_home(a)?.v == hako.PAIRED_LAYOUT && hako.open_home(a)?.id == id
             hand_card(b, "KeyB", a, "KeyA", "b", false)?
 
             // Knowing the ID is not enough, nor is the right key before this side has paired too.

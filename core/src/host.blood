@@ -19,11 +19,17 @@ pub fn count_held(home: str, id: str) -> u64
     held_for(home, id)?
 }
 
+/// Lets this folder hold pairings. **There is no way back,** so ask the user first. Programs from before
+/// pairing refuse the folder from then on, for everything and also over SSH, even once no pairing is
+/// left. The device's ID, its items and its peers stay as they are. Nothing else does this by itself.
+pub fn upgrade_for_pairing(home: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    upgrade_home(home)?
+}
+
 /// Pairs with the device that `card` describes, for exactly what `consent` allows. Contacts nobody,
 /// and the other device has to do the same with this one's card. Pairing the same device again under
 /// its name replaces what it may do. A new key needs `remove_peer` first, which also ends a pairing.
-///
-/// Programs from before pairing refuse the folder from then on, whether or not the pairing remains.
+/// Fails with `NotAllowed` in a folder that `upgrade_for_pairing` has not changed.
 pub fn pair(home: str, mine: Identity, card: Card, consent: Consent)
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     save_pairing(home, mine, card, consent)?

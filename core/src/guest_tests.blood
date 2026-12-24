@@ -93,6 +93,7 @@ priv fn desk_card() -> Card { Card { v: LAYOUT, id: DESK, name: "desk", identity
 /// The box folder with one reply for the desk, which is paired for what is said here.
 priv fn paired_box(accept: bool, collect: bool) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     old_box()?
+    upgrade_home("/box")?
     save_pairing("/box", identity_of(OWN_KEY), desk_card(), Consent { accept, collect, ..agree("desk", desk_card()) })?
 }
 

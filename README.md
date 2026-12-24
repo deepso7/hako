@@ -246,6 +246,7 @@ A program with its own way of connecting can let other devices in without SSH. *
 | Call | What it does |
 |---|---|
 | `make_card`, `read_card` | A device's public card: its ID, its name, and the key its transport proves |
+| `upgrade_for_pairing` | Lets a folder hold pairings. There is no way back, so ask your user first |
 | `count_held` | Counts what is still here for an ID. Show it before pairing, because the ID on a card is only a claim |
 | `pair` | Remembers the device on a card and what it may do: put items here, collect its replies, or nothing, which is the default |
 | `serve_peer` | Answers one paired device over your `Connection`. You pass in both keys, as your transport proved them |
@@ -257,6 +258,16 @@ A program with its own way of connecting can let other devices in without SSH. *
 - **`remove_peer` and `hako peer remove` end a pairing.** Once they return, nothing more from that device is saved or confirmed. A reply that is being sent stops within 512 KiB.
 - **End quiet connections yourself.** `serve_peer` has no time limit, and does not limit how much a paired device may store.
 - **A denied device hears so and can try again.** On its side, the report's `collect_refused` says why it got no replies, and `hako sync` exits `1`. Items it sent still count as delivered.
-- **Pairing changes the folder for good.** A `hako` from before pairing then refuses the folder, also over SSH, because its `peer remove` would leave the pairing in place.
+
+#### Before you upgrade a folder
+
+Only `upgrade_for_pairing` changes a folder. `pair` refuses until then, and nothing else upgrades one by itself. It changes the version in `device.json` from 1 to 2. The device's ID, items and peers stay.
+
+- **Older programs stop working with the folder, for good.** Every command of a `hako` from before pairing exits `1` and changes nothing. All but `init` say that the folder "was made by a different version of Hako". If it runs on the box, desks can no longer reach that box over SSH, and their items wait until it has a newer `hako`. So update `hako` everywhere the folder is used first.
+- **Other machines can stay as they are.** What is said between two machines is unchanged, so an older desk or box still works with an upgraded one.
+- **Removing every pairing does not undo it,** and there is no command that does. A new folder gets a new ID, so other devices have to enrol it again.
+- **Do not edit the version back.** Pairings then stop counting, but an older `hako` cannot remove them. Upgrading again fails until `remove_peer` has removed each one.
+- **A restored backup brings back what it held,** including devices you removed since. Each one has a record in `pairs/` in the Hako folder.
+- **A crash leaves the old folder or the upgraded one.** Run the upgrade again if it failed.
 
 A refusal is a `Problem` with a `text` to show and a `code` to act on. Trouble with a file or the disk is a `std.sys.IoError`. `outside/src/main.blood` shows most of this in use.
