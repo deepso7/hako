@@ -69,17 +69,19 @@ pub enum PeerCommand {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     std.sys.Process.ignore_sigpipe()
-    cli.run<Hako> { command =>
-        try {
-            run(command)?
-        } catch {
-            Problem { text } => {
-                complain(text)
-                1
-            }
-            std.sys.IoError { kind, path } => {
-                complain("${printable(path)}: ${storage_reason(kind)}")
-                1
+    provide { Report.Print } {
+        cli.run<Hako> { command =>
+            try {
+                run(command)?
+            } catch {
+                Problem { text } => {
+                    complain(text)
+                    1
+                }
+                std.sys.IoError { kind, path } => {
+                    complain("${printable(path)}: ${storage_reason(kind)}")
+                    1
+                }
             }
         }
     }
@@ -94,7 +96,7 @@ priv fn home_path() -> str needs { std.sys.Env } fails { Problem } {
 }
 
 priv fn run(command: Hako) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
     let home = home_path()?
     match command {
@@ -124,7 +126,7 @@ priv fn run(command: Hako) -> u8
 }
 
 priv fn send(home: str, file: str, to: str) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     let peer = find_peer(home, to)?
@@ -208,15 +210,15 @@ priv fn inbox(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.s
 }
 
 priv fn report_damaged(a: Listing, b: Listing) -> u8 needs { std.sys.Stdio } {
-    for text in a.damaged { complain("damaged item $text") }
-    for text in b.damaged { complain("damaged item $text") }
+    for d in a.damaged { complain_damaged(d.id, d.reason) }
+    for d in b.damaged { complain_damaged(d.id, d.reason) }
     if a.damaged.is_empty() && b.damaged.is_empty() { 0 } else { 1 }
 }
 
 priv fn peer_add(
     home: str, name: str, local: Option<str>, ssh: Option<str>, remote_dir: Option<str>, allow: Vec<str>,
 ) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     if !is_device_name(name) {

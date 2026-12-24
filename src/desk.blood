@@ -30,19 +30,6 @@ pub struct Errand {
     pub collect: bool
 }
 
-/// Prints one line. The transfer matters more than the message when the reader has gone away.
-pub fn say(line: str) needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out("$line\n")?
-    } catch {
-        std.sys.IoError { kind, .. } => complain("could not print a message: ${kind.message()}")
-    }
-}
-
-pub fn complain(line: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("hako: $line")
-}
-
 // The link: a child process, and the bytes it sent that nobody has read yet
 
 pub struct Link {
@@ -180,7 +167,7 @@ priv fn greet(mut c: std.sys.IoChild, mut link: Link, device: Device, expected: 
 pub fn converse(
     cmd: std.sys.Command, device: Device, expected: str, errand: Option<Errand>, mut link: Link, mut tally: Tally,
 ) -> Answer
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Lost } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Report } fails { Lost } {
     let c = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     } catch {
@@ -220,7 +207,7 @@ priv fn local_reason(what: str, kind: std.sys.IoKind) -> str { "$what: ${storage
 /// Offers one item. Only trouble with the conversation itself fails; trouble with this item is
 /// reported and the next one gets its turn.
 priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entry, mut tally: Tally)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Lost } {
+    needs { std.sys.Fs, std.sys.Clock, Report } fails { Lost } {
     let item = entry.item
     let to = e.peer.name
     try {
@@ -241,17 +228,17 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
         match last.op {
             "stored" if last.id == item.id => {
                 save_receipt(e.home, item.id, true, "")?
-                say("Delivered ${item.name} to $to")
+                Report.tell(.Delivered { item: item.clone(), peer: to.clone() })
             }
             // A box that cannot read the offered record has no ID to answer with.
             "refused" if last.id == item.id || (!ready && last.id.is_empty()) => {
                 save_receipt(e.home, item.id, false, last.reason)?
-                complain("$to refused ${item.name}: ${printable(last.reason)}")
+                Report.tell(.Refused { item: item.clone(), peer: to.clone(), reason: printable(last.reason) })
                 tally.failed = true
             }
             "failed" if last.id == item.id => {
                 note_attempt(e.home, item.id, false, last.reason)?
-                say("Waiting: $to did not confirm ${item.name} (${printable(last.reason)})")
+                Report.tell(.NotConfirmed { item: item.clone(), peer: to.clone(), reason: printable(last.reason) })
                 tally.waiting = true
             }
             _ => fail Lost { reason: "unexpected reply: ${printable(last.op)}" }
@@ -259,11 +246,11 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
     } catch {
         Lost { reason } => fail Lost { reason }
         Problem { text } => {
-            complain("${item.name} was not sent: $text")
+            Report.tell(.LocalFailure { item: item.clone(), reason: text })
             tally.failed = true
         }
         std.sys.IoError { kind, .. } => {
-            complain(local_reason("${item.name} was not sent", kind))
+            Report.tell(.LocalFailure { item: item.clone(), reason: storage_reason(kind) })
             tally.failed = true
         }
     }
@@ -301,7 +288,7 @@ priv fn stream_file(mut c: std.sys.IoChild, link: Link, fd: std.os.Fd, size: u64
 // Collecting
 
 priv fn collect(mut c: std.sys.IoChild, mut link: Link, device: Device, e: Errand, mut tally: Tally)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Lost } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Report } fails { Lost } {
     tell(mut c, link, Ask { op: "list" })?
     let offers: Vec<Answer> = []
     while true {
@@ -316,11 +303,12 @@ priv fn collect(mut c: std.sys.IoChild, mut link: Link, device: Device, e: Erran
         } catch {
             Lost { reason } => fail Lost { reason }
             Problem { text } => {
-                complain("ignored a reply from ${e.peer.name}: $text")
+                Report.tell(.ReplyIgnored { id: offer.id.clone(), peer: e.peer.name.clone(), reason: text })
                 tally.failed = true
             }
             std.sys.IoError { kind, .. } => {
-                complain(local_reason("could not save a reply, which stays on ${e.peer.name}", kind))
+                let reason = storage_reason(kind)
+                Report.tell(.ReplyNotSaved { id: offer.id.clone(), peer: e.peer.name.clone(), reason })
                 tally.failed = true
             }
         }
@@ -346,20 +334,19 @@ pub fn check_reply(home: str, device: Device, peer: Peer, item: Item) -> Item
 
 priv fn collect_one(
     mut c: std.sys.IoChild, mut link: Link, device: Device, e: Errand, offer: Answer, mut tally: Tally,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Lost, std.sys.IoError, Problem } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Report } fails { Lost, std.sys.IoError, Problem } {
     let from = e.peer.name
     let item = parse_item(offer.item)?
     let original = check_reply(e.home, device, e.peer, item)?
     if confirm_stored(e.home, .In, item.id, offer.item)? {
         // An earlier confirmation was lost.
         acknowledge(mut c, mut link, item.id)?
-        say("$from: confirmed ${item.name}, which was already here")
+        Report.tell(.ReplyConfirmed { item, peer: from.clone() })
         return
     }
     if offer.expired {
         if first_notice(e.home, item.id)? {
-            say("$from: ${item.name}, reply to ${original.name}, expired before it was collected")
-            if !offer.path.is_empty() { say("  it is still on $from at ${printable(offer.path)}") }
+            Report.tell(.ReplyExpired { item, original, peer: from.clone(), path: offer.path.clone() })
             tally.failed = true
         }
         return
@@ -387,8 +374,8 @@ priv fn collect_one(
     }
     if unsaved is .Some(err) { fail err.clone() }
     if bad is .Some(problem) { fail problem.clone() }
-    say("$from: received ${item.name}, reply to ${original.name}")
-    say("  ${item_file(e.home, .In, item)}")
+    let path = item_file(e.home, .In, item)
+    Report.tell(.ReplyReceived { item: item.clone(), original, peer: from.clone(), path })
     acknowledge(mut c, mut link, item.id)?
 }
 
@@ -423,9 +410,9 @@ priv fn acknowledge(mut c: std.sys.IoChild, mut link: Link, id: str) needs { std
 
 // Whole commands
 
-/// Unsettled items for `to`, telling the user once about each one that has expired.
+/// Unsettled items for `to`, telling once about each one that has expired.
 priv fn pending(home: str, to: str, only: Option<str>, mut tally: Tally) -> Vec<Entry>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, Report } fails { std.sys.IoError } {
     let out: Vec<Entry> = []
     for e in list_entries(home, .Out)?.entries {
         if e.item.to != to || e.item.reply_to is .Some(_) { continue }
@@ -436,15 +423,14 @@ priv fn pending(home: str, to: str, only: Option<str>, mut tally: Tally) -> Vec<
                 .Waiting { .. } | .Unknown { .. } => out.push(e.clone())
                 .Expired(offered) => {
                     if first_notice(home, e.item.id)? {
-                        let maybe = if offered { "; it may have arrived earlier" } else { "" }
-                        say("${e.item.name} expired before ${e.item.to_name} confirmed it$maybe. Your copy is kept")
+                        Report.tell(.Expired { item: e.item.clone(), offered })
                         tally.failed = true
                     }
                 }
             }
         } catch {
             Problem { text } => {
-                complain("${e.item.name}: $text")
+                Report.tell(.StateDamaged { item: e.item.clone(), reason: text })
                 tally.failed = true
             }
             _ => ?
@@ -455,12 +441,12 @@ priv fn pending(home: str, to: str, only: Option<str>, mut tally: Tally) -> Vec<
 
 /// Contacts one peer: delivers what is unsettled, or just the item `only`, and collects replies.
 pub fn contact(home: str, device: Device, peer: Peer, cmd: std.sys.Command, only: Option<str>, patience_ns: u64) -> Tally
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
     let tally = Tally {}
     let items = pending(home, peer.id, only, mut tally)?
     if !peer.send && items.len() > 0 {
-        say("Waiting: sending to ${peer.name} is not allowed, so ${items.len()} item(s) stay here")
+        Report.tell(.NotAllowed { peer: peer.name.clone(), ids: [e.item.id.clone() for e in items] })
         tally.waiting = true
         items = []
     }
@@ -478,29 +464,25 @@ pub fn contact(home: str, device: Device, peer: Peer, cmd: std.sys.Command, only
     }
     let .Some(reason) = lost else { return tally }
 
-    let what = if link.wrong_device {
-        "this is not the ${peer.name} you enrolled, so nothing was sent"
+    let trouble: Trouble = if link.wrong_device {
+        .WrongDevice
     } else if link.greeted {
-        "lost contact with ${peer.name} ($reason)"
+        .Lost { reason }
     } else {
-        "could not reach ${peer.name} ($reason)"
+        .Unreachable { reason }
     }
-    if link.wrong_device {
-        complain(what)
-        tally.failed = true
-    } else {
-        say("Waiting: $what")
-        tally.waiting = true
-    }
+    let what = trouble.text(peer.name)
+    if link.wrong_device { tally.failed = true } else { tally.waiting = true }
+    Report.tell(.NoContact { peer: peer.name.clone(), trouble })
     for e in items {
         match item_state(home, e.item)? {
             .Waiting { .. } => {
                 note_attempt(home, e.item.id, false, what)?
-                say("  ${e.item.name} is saved and waiting")
+                Report.tell(.StillWaiting { item: e.item.clone() })
             }
             .Unknown { .. } => {
                 note_attempt(home, e.item.id, false, what)?
-                say("  ${e.item.name} may have arrived; the next sync will check")
+                Report.tell(.MayHaveArrived { item: e.item.clone() })
             }
             _ => {}
         }
@@ -509,7 +491,7 @@ pub fn contact(home: str, device: Device, peer: Peer, cmd: std.sys.Command, only
 }
 
 pub fn sync_all(home: str, program: str) -> Tally
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     clear_stale_stages(home)?
@@ -527,7 +509,7 @@ pub fn sync_all(home: str, program: str) -> Tally
             Problem { text } => text
             std.sys.IoError { kind, .. } => storage_reason(kind)
         }
-        complain("skipped $name: $trouble")
+        Report.tell(.PeerSkipped { peer: name.clone(), reason: trouble })
         skipped = true
         total.failed = true
     }
@@ -541,15 +523,14 @@ pub fn sync_all(home: str, program: str) -> Tally
         if e.item.reply_to is .Some(_) || peers.any({ p => p.id == e.item.to }) { continue }
         match item_state(home, e.item)? {
             .Waiting { .. } | .Unknown { .. } => {
-                let why = if skipped { "is not enrolled or was skipped" } else { "is not enrolled" }
-                say("Waiting: ${e.item.to_name} $why, so ${e.item.name} was not sent")
+                Report.tell(.NotEnrolled { item: e.item.clone(), skipped })
                 total.waiting = true
             }
             _ => {}
         }
     }
-    for text in sent.damaged {
-        complain("damaged item $text")
+    for d in sent.damaged {
+        Report.tell(.ItemDamaged { id: d.id.clone(), reason: d.reason.clone() })
         total.failed = true
     }
     total

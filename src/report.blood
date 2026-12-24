@@ -1,0 +1,67 @@
+namespace hako
+
+/// Something that just happened while talking to a peer. Told as it happens and kept nowhere, so
+/// the folder stays the only record. Anything a peer said in a `reason` is safe to print.
+pub enum Event {
+    /// The peer confirmed that it saved the item.
+    Delivered { item: Item, peer: str }
+    /// The peer will not take the item. It is not offered again.
+    Refused { item: Item, peer: str, reason: str }
+    /// The peer could not say that it saved the item. A later sync tries again.
+    NotConfirmed { item: Item, peer: str, reason: str }
+    /// Trouble on this device while sending. The peer may have the item all the same.
+    LocalFailure { item: Item, reason: str }
+    /// Told once for each item.
+    Expired { item: Item, offered: bool }
+    /// What is known about the item cannot be read, so it was passed over.
+    StateDamaged { item: Item, reason: str }
+    /// Sending to this peer is not allowed, so these items stay here.
+    NotAllowed { peer: str, ids: Vec<str> }
+    /// No usable peer has the item's device. One that was `skipped` in this sync may be the reason.
+    NotEnrolled { item: Item, skipped: bool }
+    /// Contact failed. `StillWaiting` or `MayHaveArrived` follows for each item it left open.
+    NoContact { peer: str, trouble: Trouble }
+    StillWaiting { item: Item }
+    MayHaveArrived { item: Item }
+    /// Saved here at `path`. The peer has not been told yet.
+    ReplyReceived { item: Item, original: Item, peer: str, path: str }
+    /// The reply was here before, and now the peer knows.
+    ReplyConfirmed { item: Item, peer: str }
+    /// Told once for each reply. `path` is where the peer says it keeps the file, or empty.
+    ReplyExpired { item: Item, original: Item, peer: str, path: str }
+    /// `id` is what the peer called the reply, unchecked.
+    ReplyIgnored { id: str, peer: str, reason: str }
+    /// Trouble on this device. The reply stays on the peer; `id` is unchecked.
+    ReplyNotSaved { id: str, peer: str, reason: str }
+    PeerSkipped { peer: str, reason: str }
+    ItemDamaged { id: str, reason: str }
+}
+
+/// Why a contact did not finish.
+pub enum Trouble {
+    /// Another device answered at the peer's address. Nothing was sent.
+    WrongDevice
+    /// Failed before the peer proved who it is.
+    Unreachable { reason: str }
+    /// Failed after that.
+    Lost { reason: str }
+}
+
+/// The text saved with each item the contact left open.
+pub fn Trouble.text(trouble: Trouble, peer: str) -> str {
+    match trouble {
+        .WrongDevice => "this is not the $peer you enrolled, so nothing was sent",
+        .Unreachable(reason) => "could not reach $peer ($reason)",
+        .Lost(reason) => "lost contact with $peer ($reason)",
+    }
+}
+
+/// Hears each event once what it says is saved. The transfer waits meanwhile, so be quick.
+pub service Report {
+    fn tell(event: Event)
+}
+
+/// For callers that only want the result.
+pub layer Report.Silent: Report {
+    fn tell(event: Event) {}
+}

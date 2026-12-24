@@ -1,0 +1,63 @@
+namespace hako
+
+/// Prints one line. The transfer matters more than the message when the reader has gone away.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$line\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => complain("could not print a message: ${kind.message()}")
+    }
+}
+
+pub fn complain(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hako: $line")
+}
+
+pub fn complain_damaged(id: str, reason: str) needs { std.sys.Stdio } {
+    complain("damaged item ${short_id(id)}: $reason")
+}
+
+/// Tells the person running the command.
+pub layer Report.Print: Report needs { std.sys.Stdio } {
+    fn tell(event: Event) {
+        match event {
+            .Delivered { item, peer } => say("Delivered ${item.name} to $peer")
+            .Refused { item, peer, reason } => complain("$peer refused ${item.name}: $reason")
+            .NotConfirmed { item, peer, reason } => say("Waiting: $peer did not confirm ${item.name} ($reason)")
+            .LocalFailure { item, reason } => complain("${item.name} was not sent: $reason")
+            .Expired { item, offered } => {
+                let maybe = if offered { "; it may have arrived earlier" } else { "" }
+                say("${item.name} expired before ${item.to_name} confirmed it$maybe. Your copy is kept")
+            }
+            .StateDamaged { item, reason } => complain("${item.name}: $reason")
+            .NotAllowed { peer, ids } => {
+                say("Waiting: sending to $peer is not allowed, so ${ids.len()} item(s) stay here")
+            }
+            .NotEnrolled { item, skipped } => {
+                let why = if skipped { "is not enrolled or was skipped" } else { "is not enrolled" }
+                say("Waiting: ${item.to_name} $why, so ${item.name} was not sent")
+            }
+            .NoContact { peer, trouble } => {
+                let text = trouble.text(peer)
+                if trouble is .WrongDevice { complain(text) } else { say("Waiting: $text") }
+            }
+            .StillWaiting(item) => say("  ${item.name} is saved and waiting")
+            .MayHaveArrived(item) => say("  ${item.name} may have arrived; the next sync will check")
+            .ReplyReceived { item, original, peer, path } => {
+                say("$peer: received ${item.name}, reply to ${original.name}")
+                say("  $path")
+            }
+            .ReplyConfirmed { item, peer } => say("$peer: confirmed ${item.name}, which was already here")
+            .ReplyExpired { item, original, peer, path } => {
+                say("$peer: ${item.name}, reply to ${original.name}, expired before it was collected")
+                if !path.is_empty() { say("  it is still on $peer at ${printable(path)}") }
+            }
+            .ReplyIgnored { peer, reason, .. } => complain("ignored a reply from $peer: $reason")
+            .ReplyNotSaved { peer, reason, .. } => {
+                complain("could not save a reply, which stays on $peer: $reason")
+            }
+            .PeerSkipped { peer, reason } => complain("skipped $peer: $reason")
+            .ItemDamaged { id, reason } => complain_damaged(id, reason)
+        }
+    }
+}

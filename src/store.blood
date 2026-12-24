@@ -61,8 +61,13 @@ pub struct Entry {
 
 pub struct Listing {
     pub entries: Vec<Entry>
-    /// Folders whose record cannot be read, with the reason.
-    pub damaged: Vec<str>
+    pub damaged: Vec<Damaged>
+}
+
+/// An item folder whose record cannot be read.
+pub struct Damaged {
+    pub id: str
+    pub reason: str
 }
 
 pub enum State {
@@ -446,14 +451,14 @@ pub fn load_entry(home: str, side: Side, id: str) -> Entry
 
 pub fn list_entries(home: str, side: Side) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries: Vec<Entry> = []
-    let damaged: Vec<str> = []
+    let damaged: Vec<Damaged> = []
     for e in std.sys.Fs.list(side_dir(home, side))? {
         if !(e.kind is .Dir) || !is_id(e.name) { continue }
         try {
             entries.push(load_entry(home, side, e.name)?)
         } catch {
-            Problem { text } => damaged.push("${short_id(e.name)}: $text")
-            std.sys.IoError { kind, .. } => damaged.push("${short_id(e.name)}: ${kind.message()}")
+            Problem { text } => damaged.push(Damaged { id: e.name.clone(), reason: text })
+            std.sys.IoError { kind, .. } => damaged.push(Damaged { id: e.name.clone(), reason: kind.message() })
         }
     }
     entries.sort_by { a, b => a.item.created.cmp(b.item.created) }

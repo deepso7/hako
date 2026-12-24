@@ -1,0 +1,50 @@
+namespace hako
+
+/// Prints the kind and ID of each event about an item, and whether the folder already says so.
+layer FolderCheck(move home: str): Report needs { std.sys.Fs, std.sys.Stdio } {
+    fn tell(event: Event) {
+        match event {
+            .Delivered { item, .. } => std.sys.Stdio.eprintln("delivered ${item.id} ${has_receipt(home, item.id)}")
+            .Refused { item, .. } => std.sys.Stdio.eprintln("refused ${item.id} ${has_receipt(home, item.id)}")
+            .ReplyReceived { item, original, .. } => {
+                let saved = try { load_entry(home, .In, item.id)?.item.id == item.id } catch { Problem { .. } | std.sys.IoError { .. } => false }
+                std.sys.Stdio.eprintln("received ${item.id} for ${original.id} $saved")
+            }
+            _ => std.sys.Stdio.eprintln("something else")
+        }
+    }
+}
+
+priv fn has_receipt(home: str, id: str) -> bool needs { std.sys.Fs } {
+    try { read_receipt(home, id)?.is_some() } catch { Problem { .. } | std.sys.IoError { .. } => false }
+}
+
+test "the desk tells what happened only once it is saved" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let device = open_home(home)?
+            let box = find_peer(home, "box")?
+            std.sys.Fs.write("$root/f", b"content")?
+            assert run_hako(home, ["send", "$root/f", "--to", "box"], "")?.code == 0
+            let first = list_entries(home, .Out)?.entries[0].item.id.clone()
+            assert run_hako("$root/box", ["back", first.clone(), "$root/f"], "")?.code == 0
+            let reply = list_entries("$root/box", .Out)?.entries[0].item.id.clone()
+
+            let good = save_outgoing(home, device, "$root/f", box.id, "box", .None)?.item.id
+            let taken = save_outgoing(home, device, "$root/f", box.id, "box", .None)?.item
+            // The box already has another item under this ID.
+            std.sys.Fs.create_dir_mode(item_dir("$root/box", .In, taken.id), 448)?
+            let other = std.json.encode(Item { name: "g", ..taken.clone() })
+            std.sys.Fs.write("${item_dir("$root/box", .In, taken.id)}/item.json", std.bytes.of_str(other))?
+
+            provide { std.sys.Stdio.Capture, FolderCheck(home.clone()) } {
+                let t = contact(home, device, box, local_box(program(), "$root/box"), .None, PATIENCE_NS)?
+                assert t.exit_code() == 1
+                let told = std.sys.Stdio.Capture.stderr_text()?
+                assert told == "delivered $good true\nrefused ${taken.id} true\nreceived $reply for $first true\n"
+            }
+        }?
+    }
+}

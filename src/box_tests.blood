@@ -51,7 +51,7 @@ priv fn inbox_names() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
         let whole = bytes.len() == e.item.size && std.enc.hex_32(std.crypto.sha256(bytes)) == e.item.sha256
         names.push(if whole { e.item.name.clone() } else { "PARTIAL" })
     }
-    for d in found.damaged { names.push("DAMAGED $d") }
+    for d in found.damaged { names.push("DAMAGED ${d.id}") }
     std.text.join(names, " ")
 }
 
