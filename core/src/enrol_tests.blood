@@ -28,6 +28,14 @@ test "enrolling repeats every check on what the caller hands over" {
             .Ssh { address: "-oProxyCommand=id", remote_dir: "" },
             .Ssh { address: "far", remote_dir: "opt" },
             .Ssh { address: "far", remote_dir: "/opt/$$(id)" },
+            .Other { transport: "", address: "x" },
+            .Other { transport: "local", address: "/box" },
+            .Other { transport: "ssh", address: "-x" },
+            .Other { transport: "p2p", address: "x" },
+            .Other { transport: "a b", address: "x" },
+            .Other { transport: "example.relay", address: "" },
+            .Other { transport: "example.relay", address: "a\nb" },
+            .Other { transport: "example.relay", address: std.text.join(["x" for _ in 0..1025], "") },
         ]
         for place in places {
             let placed = Target { place: place.clone(), ..target.clone() }
@@ -44,5 +52,26 @@ test "enrolling repeats every check on what the caller hands over" {
         let far = Target { name: "far", place: .Ssh { address: "me@far.example", remote_dir: "/opt/hako" }, ..target }
         assert enrol_code(Probed { target: far, id: REPLY, ..good })?.is_none()
         assert std.sys.Fs.read_text("/desk/peers/far.json")? == r#"{"v":1,"name":"far","id":"44444444-4444-4444-8444-444444444444","transport":"ssh","address":"me@far.example","remote_dir":"/opt/hako","send":true,"back":false}"#
+    }
+}
+
+test "a device behind another transport is remembered, and passed over by the usual ones" {
+    provide {
+        std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Live, Report.Silent
+    } {
+        old_desk()?
+        // As long as a record gets: every character takes two.
+        let address = std.text.join(["\"" for _ in 0..1024], "")
+        let place = Place.Other { transport: "example.relay", address: address.clone() }
+        let target = Target { name: "box", place, send: true, back: true }
+        enrol("/desk", Probed { target, id: BOX, device_name: "box", unsettled: .Ok(0) })?
+        let peer = find_peer("/desk", "box")?
+        assert peer.v == 1 && peer.id == BOX && peer.remote_dir == ""
+        assert peer.transport == "example.relay" && peer.address == address
+
+        // Starting this program would be told as `NoContact`.
+        let r = sync_all("/desk", "/no/such/program")?
+        assert r.peers.len() == 1 && r.peers[0].outcome is .BadRecord { .. }
+        assert item_state("/desk", parse_item(SENT_TEXT)?)? is .Waiting(error) && error == ""
     }
 }

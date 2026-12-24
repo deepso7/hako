@@ -1,0 +1,330 @@
+namespace hako
+
+// Both sides of the real protocol in this process, over a connection made of memory. Only the desk
+// and the box know what is said. None of these tests has `std.sys.Process`, `std.sys.Net` or a disk,
+// so Blood would refuse one that started a program, opened a socket or touched a file.
+
+/// One direction of the connection. It holds one chunk, so whoever writes the next one waits until
+/// the other side has read it.
+priv fn new_pipe() -> std.sync.Channel<Vec<u8>> { std.sync.Channel.new(1) }
+
+/// `rest` is what the reader did not ask for yet.
+priv fn read_pipe(
+    pipe: std.sync.Channel<Vec<u8>>, rest: Shared<Mutex<std.bytes.Bytes>>, mut into: std.bytes.Bytes,
+    max_bytes: u64, timeout_ns: u64,
+) -> u64 fails { std.sys.IoError } {
+    let n = rest.with_mutex { mut r => take_some(mut r, max_bytes, mut into) }
+    if n > 0 { return n }
+    match pipe.recv_timeout(timeout_ns) {
+        .Ok(chunk) => rest.with_mutex { mut r =>
+            r.push_bytes(chunk)
+            take_some(mut r, max_bytes, mut into)
+        }
+        .Err(.Closed) => 0
+        .Err(.Timeout) => fail std.sys.io(.TimedOut, "")
+    }
+}
+
+/// Writes the start of `bytes`. The connection breaks once `left` bytes have gone through. Waits for
+/// room without a limit, because each side closes both pipes when it stops.
+priv fn write_pipe(pipe: std.sync.Channel<Vec<u8>>, left: Shared<Mutex<u64>>, bytes: [u8]) -> u64
+    fails { std.sys.IoError } {
+    let wanted = std.num.min(bytes.len(), 50_000)
+    let n = left.with_mutex { mut l =>
+        let n = std.num.min(wanted, l)
+        l -= n
+        n
+    }
+    if n == 0 { pipe.close() }
+    if n == 0 || !pipe.send(bytes[0..n].to_vec()).is_ok() { fail std.sys.io(.BrokenPipe, "") }
+    n
+}
+
+/// Reaches peers recorded as `memory`.
+layer MemoryTransport(
+    up: view std.sync.Channel<Vec<u8>>, down: view std.sync.Channel<Vec<u8>>, up_left: u64,
+): Transport {
+    let rest: Shared<Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+    let left: Shared<Mutex<u64>> = std.sync.Shared.new_mutex(up_left)
+
+    fn check(peer: Peer) fails { Problem } {
+        if peer.transport != "memory" { fail Problem { text: "${peer.name} is not in memory" } }
+    }
+    fn open(peer: Peer) fails { Lost } {}
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        read_pipe(down, rest, mut into, CHUNK, timeout_ns)?
+    }
+    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        write_pipe(up, left, bytes)?
+    }
+    fn close() {
+        up.close()
+        down.close()
+    }
+}
+
+layer MemoryConnection(
+    up: view std.sync.Channel<Vec<u8>>, down: view std.sync.Channel<Vec<u8>>, down_left: u64,
+): Connection {
+    let rest: Shared<Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+    let left: Shared<Mutex<u64>> = std.sync.Shared.new_mutex(down_left)
+
+    fn read_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        read_pipe(up, rest, mut into, max_bytes, PATIENCE_NS)?
+    }
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        let at: u64 = 0
+        while at < bytes.len() { at += write_pipe(down, left, bytes[at..])? }
+    }
+}
+
+/// The box's side of one connection. Answers whether the desk hung up between two messages.
+priv fn answer_desk(
+    home: str, up: std.sync.Channel<Vec<u8>>, down: std.sync.Channel<Vec<u8>>, down_left: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let whole = provide { MemoryConnection(up, down, down_left) } {
+        try {
+            serve(home)?
+            true
+        } catch {
+            Problem { .. } => false
+            std.sys.IoError { .. } => false
+        }
+    }
+    up.close()
+    down.close()
+    whole
+}
+
+/// What the desk does with one connection.
+priv enum Step {
+    Enrol { target: Target }
+    Deliver { id: str }
+    Sync
+}
+
+priv fn take_step(home: str, step: Step) -> SyncReport
+    needs { std.sys.Fs, Transport, std.sys.Clock, std.sys.Random, Report } fails { std.sys.IoError, Problem } {
+    match step {
+        .Enrol(target) => {
+            enrol(home, probe_over(home, target)?)?
+            SyncReport {}
+        }
+        .Deliver(id) => deliver_over(home, id)?
+        .Sync => sync_all_over(home)?
+    }
+}
+
+/// Runs both sides of one connection between the folders `desk` and `box`. It breaks after `up_left`
+/// bytes from the desk or `down_left` bytes from the box.
+priv fn connect(desk: str, box: str, step: Step, up_left: u64, down_left: u64) -> SyncReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let up = new_pipe()
+    let down = new_pipe()
+    defer std.sync.Channel.release(move up)
+    defer std.sync.Channel.release(move down)
+    let result: Result<SyncReport, Problem> = scope {
+        let answering = fork { answer_desk(box, up, down, down_left) }
+        let got: Result<SyncReport, Problem> = provide { MemoryTransport(up, down, up_left), Report.Silent } {
+            try {
+                .Ok(take_step(desk, step)?)
+            } catch {
+                Problem { code, text } => .Err(Problem { code, text })
+                std.sys.IoError { kind, .. } => .Err(Problem { text: kind.message() })
+            }
+        }
+        // A desk that never connected has not hung up either.
+        up.close()
+        down.close()
+        let whole = std.tasks.Task.join_ok(move answering)
+        if got is .Ok(r) && r.peers.any({ p => p.outcome is .Finished }) && !whole {
+            .Err(Problem { text: "the box saw the connection break" })
+        } else {
+            got
+        }
+    }
+    match move result {
+        .Ok(report) => report
+        .Err(problem) => fail problem
+    }
+}
+
+priv fn connect_whole(desk: str, box: str, step: Step) -> SyncReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    connect(desk, box, step, std.u64.MAX, std.u64.MAX)?
+}
+
+priv fn memory_target(name: str) -> Target {
+    Target { name: name.clone(), place: .Other { transport: "memory", address: "test" }, send: true, back: true }
+}
+
+/// Every item in `side` is whole and nothing unfinished is left behind. Answers how many there are.
+priv fn count_whole(home: str, side: Side) -> u64
+    needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let found = list_entries(home, side)?
+    assert found.damaged.is_empty() && std.sys.Fs.list("$home/tmp")?.is_empty()
+    for e in found.entries {
+        let bytes = std.sys.Fs.read(item_file(home, side, e.item))?
+        assert std.enc.hex_32(std.crypto.sha256(bytes)) == e.item.sha256
+    }
+    found.entries.len()
+}
+
+test "two devices enrol, send and reply in both directions without a process" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let _ = init_home("/a", "a")?
+        let _ = init_home("/b", "b")?
+        // Several chunks each way, so either side has to wait for the other to read.
+        std.sys.Fs.write("/question", std.rand.stream_bytes(1, CHUNK * 2 + 1))?
+        std.sys.Fs.write("/answer", std.rand.stream_bytes(2, CHUNK + 1))?
+        for (here, there) in [("a", "b"), ("b", "a")] {
+            let (desk, box) = ("/$here", "/$there")
+            let _ = connect_whole(desk, box, .Enrol(memory_target(there)))?
+            assert find_peer(desk, there)?.id == open_home(box)?.id
+
+            let sent = save(desk, there, "/question")?.item
+            let first = connect_whole(desk, box, .Deliver(sent.id.clone()))?
+            assert first.sent.len() == 1 && first.sent[0].outcome is .Delivered
+            let reply = save_reply(box, sent.id, "/answer")?.item
+            let second = connect_whole(desk, box, .Sync)?
+            assert second.sent.is_empty() && second.replies.len() == 1
+            assert second.replies[0].outcome is .Received { original, .. } && original.id == sent.id
+            assert item_state(desk, sent)? is .Delivered
+            assert item_state(box, reply)? is .Delivered
+
+            let again = connect_whole(desk, box, .Sync)?
+            assert again.peers.len() == 1 && again.peers[0].outcome is .Finished
+            assert again.sent.is_empty() && again.replies.is_empty()
+        }
+        for home in ["/a", "/b"] { assert count_whole(home, .In)? == 2 && count_whole(home, .Out)? == 2 }
+    }
+}
+
+/// A box that has answered one item, and a desk that has yet to collect that and to send another.
+priv fn seed_exchange() -> (Item, Item)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Problem } {
+    let _ = init_home("/desk", "desk")?
+    let _ = init_home("/box", "box")?
+    std.sys.Fs.write("/f", b"content")?
+    let _ = connect_whole("/desk", "/box", .Enrol(memory_target("box")))?
+    let answered = save("/desk", "box", "/f")?.item
+    let _ = connect_whole("/desk", "/box", .Deliver(answered.id.clone()))?
+    let reply = save_reply("/box", answered.id, "/f")?.item
+    (save("/desk", "box", "/f")?.item, reply)
+}
+
+test "wherever a connection breaks, nothing is lost or repeated" {
+    for from_desk in [true, false] {
+        let at: u64 = 0
+        let finished = false
+        while !finished {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+                let (sent, reply) = seed_exchange()?
+                let (up_left, down_left) = if from_desk { (at, std.u64.MAX) } else { (std.u64.MAX, at) }
+                let r = connect("/desk", "/box", .Sync, up_left, down_left)?
+                finished = r.peers[0].outcome is .Finished
+
+                // Neither side believes more than what the other one has.
+                let (arrived, collected) = (count_whole("/box", .In)? == 2, count_whole("/desk", .In)? == 1)
+                let state = item_state("/desk", sent)?
+                let known = state is .Delivered
+                assert r.sent.len() == 1 && known == (r.sent[0].outcome is .Delivered)
+                assert arrived || !known
+                assert !(arrived && state is .Waiting { .. })
+                assert collected || !(item_state("/box", reply)? is .Delivered)
+
+                let next = connect_whole("/desk", "/box", .Sync)?
+                assert next.peers[0].outcome is .Finished && next.sent.len() == if known { 0 } else { 1 }
+                assert item_state("/desk", sent)? is .Delivered
+                assert item_state("/box", reply)? is .Delivered
+                assert count_whole("/box", .In)? == 2 && count_whole("/desk", .In)? == 1
+                let last = connect_whole("/desk", "/box", .Sync)?
+                assert last.sent.is_empty() && last.replies.is_empty()
+            }
+            // Every message is longer than this.
+            at += 3
+        }
+        assert at > 500
+    }
+}
+
+test "another device at the same place gets nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let (sent, _) = seed_exchange()?
+        let _ = init_home("/other", "box")?
+        let r = connect_whole("/desk", "/other", .Sync)?
+        assert r.peers.len() == 1 && r.peers[0].outcome is .NoContact(.WrongDevice)
+        assert item_state("/desk", sent)? is .Waiting { .. }
+        assert count_whole("/other", .In)? == 0
+    }
+}
+
+/// How a connection can fail.
+@derive(Copy, Eq)
+priv enum Fault {
+    Closed
+    Silent
+    Stuck
+    HungUp
+    TakesNothing
+    AfterReady
+}
+
+/// Fails in one way at once and notes each call, with the time it was given.
+layer FaultyTransport(fault: Fault, calls: view Mutex<Vec<str>>, move ready: str): Transport {
+    fn check(peer: Peer) fails { Problem } {}
+    fn open(peer: Peer) fails { Lost } {
+        note(calls, "open")
+        if fault == .Closed { fail Lost { reason: "no route" } }
+    }
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        note(calls, "read $timeout_ns")
+        if fault != .AfterReady || calls.with({ mut c => c.len() }) > 2 { fail std.sys.io(.TimedOut, "") }
+        into.push_str(ready)
+        ready.len()
+    }
+    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        match fault {
+            .Stuck => {
+                note(calls, "write $timeout_ns")
+                fail std.sys.io(.TimedOut, "")
+            }
+            .HungUp => fail std.sys.io(.BrokenPipe, "")
+            .TakesNothing => 0
+            _ => bytes.len()
+        }
+    }
+    fn finish() { note(calls, "finish") }
+    fn close() { note(calls, "close") }
+}
+
+priv fn note(calls: Mutex<Vec<str>>, call: str) { calls.with { mut c => c.push(call.clone()) } }
+
+priv fn drop_calls(move calls: Mutex<Vec<str>>) { let _ = Mutex.into_inner(move calls) }
+
+test "a connection that fails is given up on in time and closed once" {
+    for (fault, reason, called) in [
+        (Fault.Closed, "could not reach box (no route)", "open"),
+        (Fault.Silent, "could not reach box (it stopped answering)", "open, read 7, close"),
+        (Fault.Stuck, "could not reach box (it stopped reading)", "open, write 7, close"),
+        (Fault.HungUp, "could not reach box (the connection closed)", "open, close"),
+        (Fault.TakesNothing, "could not reach box (the connection closed)", "open, close"),
+        // The answer to content may take longer, because the connection may hold content back.
+        (Fault.AfterReady, "lost contact with box (it stopped answering)", "open, read 7, read 300000000000, close"),
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            old_desk()?
+            let peer = to_peer(memory_target("box"), BOX)?
+            let ready = to_line(Answer { v: PROTOCOL, op: "hello", id: BOX, name: "box" })
+            ready.push(to_line(Answer { op: "ready", id: ITEM }))
+            let calls: Mutex<Vec<str>> = Mutex.new([])
+            defer drop_calls(move calls)
+            let report = SyncReport {}
+            provide { FaultyTransport(fault, calls, ready.clone()), std.sys.Random.Live, Report.Silent } {
+                contact("/desk", open_home("/desk")?, peer, 7, mut report)?
+            }
+            assert calls.with({ mut c => std.text.join(c, ", ") }) == called
+            assert report.peers[0].outcome is .NoContact(trouble) && trouble.text("box") == reason
+        }
+    }
+}

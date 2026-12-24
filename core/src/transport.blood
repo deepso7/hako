@@ -1,0 +1,144 @@
+namespace hako
+
+/// The desk's end of a conversation, and how it is opened. `probe_over`, `deliver_over` and
+/// `sync_all_over` run over the layer the caller provides; `probe`, `deliver` and `sync_all` start a
+/// program, directly or through `ssh`.
+///
+/// Hako opens one connection at a time. Between `open` and `close` it carries only protocol messages
+/// and file bytes, in order and unchanged, to a device that answers with `serve`.
+///
+/// **The transport decides who is on the other end.** Hako compares the ID that answers with the
+/// enrolled one, but an ID is a label that anyone can repeat. `ssh` proves which machine answered,
+/// and a transport of your own has to do as much on both ends.
+pub service Transport {
+    /// Fails if this transport cannot reach a device recorded like `peer`. Contacts nobody.
+    fn check(peer: Peer) fails { Problem }
+    /// Connects to `peer`, and gives up by itself if that takes too long. `peer.id` is empty while
+    /// probing. After a failure nothing is open, and `close` is not called. The reason is shown to the
+    /// user, as is the answer of `explain`, so make text from elsewhere `printable`.
+    fn open(peer: Peer) fails { Lost }
+    /// Adds the next bytes to `into`, waiting at most `timeout_ns` for the first. Answers how many, or
+    /// 0 at the end. Fails with `TimedOut` when none came. Read a bounded amount: what the device has
+    /// sent beyond that should wait on its side.
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError }
+    /// Writes the start of `bytes`, waiting at most `timeout_ns` for room. Answers how many bytes were
+    /// taken, at least 1. Fails with `TimedOut` when there was no room, and `BrokenPipe` when the device
+    /// hung up. A device that is itself waiting to be read must not block this for good.
+    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError }
+    /// Adds what the connection itself says about why it failed. `reason` is empty when the device
+    /// only hung up.
+    fn explain(reason: str) -> str {
+        if reason.is_empty() { "the connection closed" } else { reason.clone() }
+    }
+    /// Everything was said and answered. May give the device a moment to end by itself.
+    fn finish() {}
+    /// Drops the connection and frees what it holds, without waiting. Follows every `open` that worked.
+    fn close()
+}
+
+/// What `Transport.Processes` starts.
+pub enum Start {
+    /// This `hako` program, as each peer's record says.
+    Program { path: str }
+    /// The same command for every peer.
+    Command { cmd: std.sys.Command }
+}
+
+/// Talks to a child process over its standard input and output.
+pub layer Transport.Processes(move start: Start): Transport needs { std.sys.Process, std.sys.Clock } {
+    // The child of the open connection, if there is one.
+    let held: Shared<Mutex<Vec<std.sys.IoChild>>> = std.sync.Shared.new_mutex(Vec.new_linear<std.sys.IoChild>())
+    defer release_child(move held)
+
+    fn check(peer: Peer) fails { Problem } {
+        let _ = start_command(start, peer)?
+    }
+    fn open(peer: Peer) fails { Lost } {
+        let cmd = try { start_command(start, peer)? } catch { Problem { text, .. } => fail Lost { reason: text } }
+        let child = try {
+            std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Lost { reason: "could not start ${cmd.program}: ${kind.message()}" }
+        }
+        held.with_mutex { mut h => h.push_linear(move child) }
+    }
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        held.with_mutex { mut h => h[0].read_stdout_within(mut into, timeout_ns)? }
+    }
+    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        held.with_mutex { mut h => write_child(mut h[0], bytes, timeout_ns)? }
+    }
+    fn explain(reason: str) -> str {
+        held.with_mutex { mut h => explain_child(mut h[0], reason) }
+    }
+    fn finish() {
+        held.with_mutex { mut h => finish_child(mut h[0]) }
+    }
+    fn close() {
+        let old = held.with_mutex { mut h => std.mem.replace(mut h, Vec.new_linear<std.sys.IoChild>()) }
+        abort_children(move old)
+    }
+}
+
+priv fn start_command(start: Start, peer: Peer) -> std.sys.Command fails { Problem } {
+    match start {
+        .Program(path) => peer_command(path, peer)?
+        .Command(cmd) => cmd.clone()
+    }
+}
+
+priv fn release_child(move held: Shared<Mutex<Vec<std.sys.IoChild>>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move held) { move old => abort_children(move old) }
+}
+
+priv fn abort_children(move old: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    Vec.drain_with(move old) { move c => std.sys.IoChild.abort(move c) }
+}
+
+priv fn write_child(mut c: std.sys.IoChild, bytes: [u8], timeout_ns: u64) -> u64
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let since = std.sys.Clock.now()
+    while true {
+        let n = try {
+            c.write_some(bytes)?
+        } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => 0
+            e => fail e
+        }
+        if n > 0 { return n }
+        if std.sys.Clock.now() - since > timeout_ns { break }
+        // Also keeps the child's own output moving, so neither side waits for the other.
+        let _ = c.wait_within(1_000_000)?
+    }
+    fail std.sys.io(.TimedOut, "")
+}
+
+priv fn finish_child(mut c: std.sys.IoChild) needs { std.sys.Process } {
+    c.close_stdin()
+    let _ = try { c.wait_within(5_000_000_000)?.is_some() } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn explain_child(mut c: std.sys.IoChild, reason: str) -> str needs { std.sys.Process } {
+    c.close_stdin()
+    let words = last_words(mut c)
+    let exit = try { c.wait_within(1_000_000_000)? } catch { std.sys.IoError { .. } => .None }
+    if exit is .Some(status) && status is .Code(127) { return "hako was not found there" }
+    if reason.is_empty() { return if words.is_empty() { "the connection closed" } else { words } }
+    if words.is_empty() { reason.clone() } else { "$reason; $words" }
+}
+
+/// The last thing the child wrote to standard error, which usually says why it stopped.
+priv fn last_words(mut c: std.sys.IoChild) -> str {
+    let err = std.bytes.Bytes.new()
+    while err.len() < MAX_LINE {
+        let n = try { c.read_stderr_within(mut err, 1_000_000_000)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    let text = std.text.from_utf8_lossy(err.view_of()).trim()
+    let last = ""
+    for line in text.lines() {
+        if !line.trim().is_empty() { last = line.trim() }
+    }
+    if last.starts_with("hako: ") { last = last[6..].clone() }
+    printable(last)
+}

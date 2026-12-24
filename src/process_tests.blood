@@ -315,9 +315,11 @@ priv fn contact_with(root: str, cmd: std.sys.Command, patience_ns: u64) -> (u8, 
     let home = "$root/desk"
     let device = open_home(home)?
     let peer = find_peer(home, "box")?
-    let (code, text) = provide { std.sys.Stdio.Capture, Report.Print } {
+    let (code, text) = provide {
+        std.sys.Stdio.Capture, Report.Print, Transport.Processes(.Command(cmd.clone()))
+    } {
         let report = SyncReport {}
-        contact(home, device, peer, cmd, patience_ns, mut report)?
+        contact(home, device, peer, patience_ns, mut report)?
         (Tally.of(report).exit_code(), "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}")
     }
     // For --show-output.
@@ -613,10 +615,10 @@ priv fn seed_desk(device: Device, peer: Peer, sent: Option<Entry>) needs { std.s
 
 priv fn quiet_contact(device: Device, peer: Peer, cmd: std.sys.Command) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem } {
-    provide { Report.Silent } {
+    provide { Report.Silent, Transport.Processes(.Command(cmd.clone())) } {
         try {
             let report = SyncReport {}
-            contact("/desk", device, peer, cmd, 5_000_000_000, mut report)?
+            contact("/desk", device, peer, 5_000_000_000, mut report)?
             Tally.of(report).exit_code()
         } catch {
             std.sys.IoError { .. } => 1

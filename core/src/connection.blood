@@ -1,6 +1,7 @@
 namespace hako
 
-/// The box's end of a conversation. The program that calls `serve` decides what it runs over.
+/// The box's end of a conversation. The program that calls `serve` decides what it runs over, and
+/// must know that the other end is a desk it trusts: `serve` believes the ID that the desk gives.
 pub service Connection {
     /// Adds at most `max_bytes` bytes to `into`, waiting for the first. Answers how many, or 0 at the end.
     fn read_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError }

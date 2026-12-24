@@ -39,9 +39,12 @@ test "the desk tells what happened only once it is saved" {
             let other = std.json.encode(Item { name: "g", ..taken.clone() })
             std.sys.Fs.write("${item_dir("$root/box", .In, taken.id)}/item.json", std.bytes.of_str(other))?
 
-            provide { std.sys.Stdio.Capture, FolderCheck(home.clone()) } {
+            let cmd = local_box(program(), "$root/box")
+            provide {
+                std.sys.Stdio.Capture, FolderCheck(home.clone()), Transport.Processes(.Command(cmd.clone()))
+            } {
                 let report = SyncReport {}
-                contact(home, device, box, local_box(program(), "$root/box"), PATIENCE_NS, mut report)?
+                contact(home, device, box, PATIENCE_NS, mut report)?
                 assert Tally.of(report).exit_code() == 1
                 let told = std.sys.Stdio.Capture.stderr_text()?
                 assert told == "delivered $good true\nrefused ${taken.id} true\nreceived $reply for $first true\n"

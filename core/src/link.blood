@@ -1,6 +1,6 @@
 namespace hako
 
-// How to start the other side of a conversation. Everything after this is the same for every peer.
+// Where a device is, and the command that starts its side of a conversation.
 
 /// `[user@]host`, or an alias from the user's SSH configuration. The characters allowed mean
 /// nothing to a shell, and neither part can be read as an option.
@@ -39,6 +39,21 @@ pub fn is_remote_dir(s: str) -> bool {
 
 priv fn is_plain(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
+/// The caller's own name for a transport. The names Hako uses itself are taken, and so is `p2p`: that
+/// is for a device that has proved its ID, which nothing here can check yet.
+priv fn is_other_transport(s: str) -> bool {
+    is_device_name(s) && s != "local" && s != "ssh" && s != "p2p"
+}
+
+/// One line of text, short enough to leave room in the peer's record.
+priv fn is_other_address(s: str) -> bool {
+    if s.is_empty() || s.len() > 1024 { return false }
+    for c in s.chars() {
+        if is_unsafe_char(c) { return false }
+    }
+    true
 }
 
 /// The command that starts this peer's side. Checked again here because the record is a file.

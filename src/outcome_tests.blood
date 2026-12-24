@@ -84,8 +84,8 @@ priv fn contact_script(root: str, script: str) -> SyncReport
     let home = "$root/desk"
     let cmd = stand_in("sh", ["-c", script.clone(), "sh", home.clone()])
     let report = SyncReport {}
-    provide { Report.Silent } {
-        contact(home, open_home(home)?, find_peer(home, "box")?, cmd, PATIENCE_NS, mut report)?
+    provide { Report.Silent, Transport.Processes(.Command(cmd.clone())) } {
+        contact(home, open_home(home)?, find_peer(home, "box")?, PATIENCE_NS, mut report)?
     }
     report
 }
