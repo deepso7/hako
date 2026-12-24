@@ -74,7 +74,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.St
             try {
                 run(command)?
             } catch {
-                Problem { text } => {
+                Problem { text, .. } => {
                     complain(text)
                     1
                 }

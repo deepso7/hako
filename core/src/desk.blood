@@ -222,7 +222,9 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
     try {
         let fd = std.sys.Fs.open(item_file(e.home, .Out, item), .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
-        if std.sys.Fs.stat_fd(fd)?.len != item.size { fail Problem { text: "the saved copy is damaged" } }
+        if std.sys.Fs.stat_fd(fd)?.len != item.size {
+            fail Problem { code: .Damaged, text: "the saved copy is damaged" }
+        }
 
         tell(mut c, link, Ask { op: "put", item: entry.text.clone() })?
         let last = hear(mut c, mut link)?
@@ -254,7 +256,7 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
         }
     } catch {
         Lost { reason } => fail Lost { reason }
-        Problem { text } => {
+        Problem { text, .. } => {
             Report.tell(local_trouble(item, to, answered, text))
             tally.failed = true
         }
@@ -271,7 +273,7 @@ priv fn mark_offered(home: str, id: str) needs { std.sys.Fs } fails { Lost } {
     try {
         note_attempt(home, id, true, "")?
     } catch {
-        Problem { text } => fail Lost { reason: text }
+        Problem { text, .. } => fail Lost { reason: text }
         std.sys.IoError { kind, .. } => fail Lost { reason: local_reason("could not save the state", kind) }
     }
 }
@@ -311,7 +313,7 @@ priv fn collect(mut c: std.sys.IoChild, mut link: Link, device: Device, e: Erran
             collect_one(mut c, mut link, device, e, offer, mut tally)?
         } catch {
             Lost { reason } => fail Lost { reason }
-            Problem { text } => {
+            Problem { text, .. } => {
                 Report.tell(.ReplyIgnored { id: offer.id.clone(), peer: e.peer.name.clone(), reason: text })
                 tally.failed = true
             }
@@ -328,16 +330,18 @@ priv fn collect(mut c: std.sys.IoChild, mut link: Link, device: Device, e: Erran
 pub fn check_reply(home: str, device: Device, peer: Peer, item: Item) -> Item
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if item.from != peer.id || item.to != device.id {
-        fail Problem { text: "it is addressed between different devices" }
+        fail Problem { code: .NotAllowed, text: "it is addressed between different devices" }
     }
-    let .Some(id) = item.reply_to else { fail Problem { text: "it does not answer anything" } }
+    let .Some(id) = item.reply_to else { fail Problem { code: .NotAllowed, text: "it does not answer anything" } }
     let original = try {
         load_entry(home, .Out, id)?
     } catch {
-        Problem { .. } => fail Problem { text: "it answers an item this device did not send" }
+        Problem { code, .. } => fail Problem { code, text: "it answers an item this device did not send" }
         _ => ?
     }
-    if original.item.to != peer.id { fail Problem { text: "it answers an item sent to a different device" } }
+    if original.item.to != peer.id {
+        fail Problem { code: .NotAllowed, text: "it answers an item sent to a different device" }
+    }
     original.item.clone()
 }
 
@@ -372,7 +376,7 @@ priv fn collect_one(
         receive_reply(mut c, mut link, e.home, item, offer.item, mut left)?
     } catch {
         std.sys.IoError { kind, path } => unsaved = .Some(std.sys.IoError { kind, path })
-        Problem { text } => bad = .Some(Problem { text })
+        Problem { code, text } => bad = .Some(Problem { code, text })
         _ => ?
     }
     // Read past the rest so the next reply can still be collected.
@@ -399,7 +403,7 @@ priv fn receive_reply(
         n
     }?
     if content.size != item.size || content.sha256 != item.sha256 {
-        fail Problem { text: "${item.name} arrived damaged" }
+        fail Problem { code: .Damaged, text: "${item.name} arrived damaged" }
     }
     let _ = publish(home, .In, dir, item, text)?
 }
@@ -437,10 +441,13 @@ pub fn probe(device: Device, program: str, candidate: Peer) -> Probed
         converse(cmd, device, "", .None, mut link, mut tally)?
     } catch {
         Lost { reason } => {
-            fail Problem { text: "could not reach ${candidate.name} ($reason). Nothing was enrolled" }
+            fail Problem {
+                code: .Unreachable,
+                text: "could not reach ${candidate.name} ($reason). Nothing was enrolled",
+            }
         }
     }
-    if hello.id == device.id { fail Problem { text: "that is this device's own folder" } }
+    if hello.id == device.id { fail Problem { code: .NotAllowed, text: "that is this device's own folder" } }
     Probed { peer: Peer { id: hello.id.clone(), ..candidate.clone() }, device_name: hello.name.clone() }
 }
 
@@ -451,7 +458,7 @@ pub fn readable_state(home: str, item: Item, mut tally: Tally) -> Option<State>
     let why = try {
         return .Some(item_state(home, item)?)
     } catch {
-        Problem { text } => text
+        Problem { text, .. } => text
         std.sys.IoError { kind, path } => "${printable(path)}: ${storage_reason(kind)}"
     }
     Report.tell(.StateDamaged { item: item.clone(), reason: why })
@@ -549,7 +556,7 @@ pub fn sync_all(home: str, program: str) -> Tally
             peers.push(peer)
             continue
         } catch {
-            Problem { text } => text
+            Problem { text, .. } => text
             std.sys.IoError { kind, .. } => storage_reason(kind)
         }
         Report.tell(.PeerSkipped { peer: name.clone(), reason: trouble })

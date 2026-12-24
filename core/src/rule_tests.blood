@@ -28,7 +28,7 @@ test "nothing is saved for a peer that may not be sent to, or in answer to a rep
             let _ = save_for_peer("/desk", device, peer, "/f")?
             ""
         } catch {
-            Problem { text } => text
+            Problem { text, .. } => text
             _ => ?
         }
         assert sent == "sending to box is not allowed. Nothing was saved"
@@ -36,7 +36,7 @@ test "nothing is saved for a peer that may not be sent to, or in answer to a rep
             let _ = save_reply("/desk", device, parse_item(REPLY_TEXT)?, "/f")?
             ""
         } catch {
-            Problem { text } => text
+            Problem { text, .. } => text
             _ => ?
         }
         assert answered == "fix.patch is itself a reply"
