@@ -437,6 +437,20 @@ pub fn save_outgoing(
     Entry { item, text }
 }
 
+/// Saves a copy of `path` to deliver to `peer`, unless sending to it is not allowed.
+pub fn save_for_peer(home: str, device: Device, peer: Peer, path: str) -> Entry
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if !peer.send { fail Problem { text: "sending to ${peer.name} is not allowed. Nothing was saved" } }
+    save_outgoing(home, device, path, peer.id, peer.name, .None)?
+}
+
+/// Saves a copy of `path` for the sender of `original` to collect. A reply cannot be answered.
+pub fn save_reply(home: str, device: Device, original: Item, path: str) -> Entry
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if original.reply_to is .Some(_) { fail Problem { text: "${original.name} is itself a reply" } }
+    save_outgoing(home, device, path, original.from, original.from_name, .Some(original.id.clone()))?
+}
+
 // Reading items
 
 pub fn load_entry(home: str, side: Side, id: str) -> Entry
@@ -543,6 +557,20 @@ pub fn item_state(home: str, item: Item) -> State
     }
     if item.is_expired(std.sys.Clock.wall()) { return .Expired(offered) }
     if offered { .Unknown(error) } else { .Waiting(error) }
+}
+
+/// How many items for the device `to` a sync would still offer.
+pub fn count_unsettled(home: str, to: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let count: u64 = 0
+    for e in list_entries(home, .Out)?.entries {
+        if e.item.to != to || e.item.reply_to is .Some(_) { continue }
+        match item_state(home, e.item)? {
+            .Waiting { .. } | .Unknown { .. } => count += 1
+            _ => {}
+        }
+    }
+    count
 }
 
 /// Whether the user has not been told yet that this item expired. Marks it as told.

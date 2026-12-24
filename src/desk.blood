@@ -216,32 +216,30 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
         if std.sys.Fs.stat_fd(fd)?.len != item.size { fail Problem { text: "the saved copy is damaged" } }
 
         tell(mut c, link, Ask { op: "put", item: entry.text.clone() })?
-        let first = hear(mut c, mut link)?
-        let ready = first.op == "ready" && first.id == item.id
-        let last = if ready {
+        let last = hear(mut c, mut link)?
+        let verdict = judge(last, item.id, false)
+        if verdict == .Ready {
             mark_offered(e.home, item.id)?
             stream_file(mut c, link, fd, item.size)?
-            hear_receipt(mut c, mut link)?
-        } else {
-            first.clone()
+            last = hear_receipt(mut c, mut link)?
+            verdict = judge(last, item.id, true)
         }
-        match last.op {
-            "stored" if last.id == item.id => {
+        match verdict {
+            .Stored => {
                 save_receipt(e.home, item.id, true, "")?
                 Report.tell(.Delivered { item: item.clone(), peer: to.clone() })
             }
-            // A box that cannot read the offered record has no ID to answer with.
-            "refused" if last.id == item.id || (!ready && last.id.is_empty()) => {
+            .Refused => {
                 save_receipt(e.home, item.id, false, last.reason)?
                 Report.tell(.Refused { item: item.clone(), peer: to.clone(), reason: printable(last.reason) })
                 tally.failed = true
             }
-            "failed" if last.id == item.id => {
+            .Failed => {
                 note_attempt(e.home, item.id, false, last.reason)?
                 Report.tell(.NotConfirmed { item: item.clone(), peer: to.clone(), reason: printable(last.reason) })
                 tally.waiting = true
             }
-            _ => fail Lost { reason: "unexpected reply: ${printable(last.op)}" }
+            .Ready | .Unexpected => fail Lost { reason: "unexpected reply: ${printable(last.op)}" }
         }
     } catch {
         Lost { reason } => fail Lost { reason }
@@ -409,6 +407,31 @@ priv fn acknowledge(mut c: std.sys.IoChild, mut link: Link, id: str) needs { std
 }
 
 // Whole commands
+
+/// A device that answered, before the user agrees to enrol it with `save_peer`.
+pub struct Probed {
+    pub peer: Peer
+    /// What the device calls itself.
+    pub device_name: str
+}
+
+/// Contacts the device at `candidate`'s address and learns its ID. Saves nothing, but tells it this
+/// device's ID and name.
+pub fn probe(device: Device, program: str, candidate: Peer) -> Probed
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, Report } fails { Problem } {
+    let cmd = peer_command(program, candidate)?
+    let link = Link { buf: std.bytes.Bytes.new(), patience_ns: PATIENCE_NS, receipt_ns: PATIENCE_NS }
+    let tally = Tally {}
+    let hello = try {
+        converse(cmd, device, "", .None, mut link, mut tally)?
+    } catch {
+        Lost { reason } => {
+            fail Problem { text: "could not reach ${candidate.name} ($reason). Nothing was enrolled" }
+        }
+    }
+    if hello.id == device.id { fail Problem { text: "that is this device's own folder" } }
+    Probed { peer: Peer { id: hello.id.clone(), ..candidate.clone() }, device_name: hello.name.clone() }
+}
 
 /// Unsettled items for `to`, telling once about each one that has expired.
 priv fn pending(home: str, to: str, only: Option<str>, mut tally: Tally) -> Vec<Entry>

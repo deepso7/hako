@@ -1,0 +1,66 @@
+namespace hako
+
+test "an answer to put counts only for the item it names" {
+    let ops = ["ready", "stored", "refused", "failed", "ok", ""]
+    let same: [Verdict] = [.Ready, .Stored, .Refused, .Failed, .Unexpected, .Unexpected]
+    for i in 0..ops.len() {
+        let named = Answer { op: ops[i].clone(), id: ITEM }
+        assert judge(named, ITEM, false) == same[i]
+        // The content is asked for once.
+        assert judge(named, ITEM, true) == if i == 0 { .Unexpected } else { same[i] }
+        for ready in [false, true] {
+            assert judge(Answer { op: ops[i].clone(), id: REPLY }, ITEM, ready) == .Unexpected
+            let unnamed = judge(Answer { op: ops[i].clone() }, ITEM, ready)
+            assert unnamed == if ops[i] == "refused" && !ready { .Refused } else { .Unexpected }
+        }
+    }
+}
+
+test "nothing is saved for a peer that may not be sent to, or in answer to a reply" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        old_desk()?
+        put_text("/f", "content")?
+        let device = open_home("/desk")?
+        let peer = Peer {
+            v: LAYOUT, name: "box", id: BOX, transport: "local", address: "/box", send: false, back: true,
+        }
+        let sent = try {
+            let _ = save_for_peer("/desk", device, peer, "/f")?
+            ""
+        } catch {
+            Problem { text } => text
+            _ => ?
+        }
+        assert sent == "sending to box is not allowed. Nothing was saved"
+        let answered = try {
+            let _ = save_reply("/desk", device, parse_item(REPLY_TEXT)?, "/f")?
+            ""
+        } catch {
+            Problem { text } => text
+            _ => ?
+        }
+        assert answered == "fix.patch is itself a reply"
+        assert list_entries("/desk", .Out)?.entries.len() == 1 && std.sys.Fs.list("/desk/tmp")?.is_empty()
+
+        let allowed = save_for_peer("/desk", device, Peer { send: true, ..peer }, "/f")?.item
+        assert allowed.to == BOX && allowed.to_name == "box" && allowed.reply_to.is_none()
+        // A reply goes to whoever sent the original, not to the device it was addressed to.
+        let reply = save_reply("/desk", device, Item { from: REPLY, from_name: "far", ..parse_item(SENT_TEXT)? }, "/f")?.item
+        assert reply.to == REPLY && reply.to_name == "far"
+        assert reply.reply_to is .Some(id) && id == ITEM
+    }
+}
+
+test "only unsettled items for that device are counted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        old_desk()?
+        put_text("/f", "content")?
+        let device = open_home("/desk")?
+        let _ = save_outgoing("/desk", device, "/f", BOX, "box", .Some(ITEM))?
+        assert count_unsettled("/desk", BOX)? == 1 && count_unsettled("/desk", REPLY)? == 0
+        note_attempt("/desk", ITEM, true, "")?
+        assert count_unsettled("/desk", BOX)? == 1
+        save_receipt("/desk", ITEM, false, "no")?
+        assert count_unsettled("/desk", BOX)? == 0
+    }
+}

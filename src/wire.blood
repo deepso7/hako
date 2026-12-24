@@ -27,6 +27,31 @@ pub struct Answer {
     pub expired: bool = false
 }
 
+/// What an answer to `put` means for the item that was offered.
+@derive(Copy, Eq)
+pub enum Verdict {
+    /// Send the content.
+    Ready
+    Stored
+    Refused
+    Failed
+    /// Says nothing about this item, so the conversation cannot go on.
+    Unexpected
+}
+
+/// An answer counts only for the item it names. `ready` says whether the box already asked for the
+/// content, which it does at most once.
+pub fn judge(a: Answer, id: str, ready: bool) -> Verdict {
+    match a.op {
+        "ready" if a.id == id && !ready => .Ready
+        "stored" if a.id == id => .Stored
+        // A box that cannot read the offered record has no ID to answer with.
+        "refused" if a.id == id || (!ready && a.id.is_empty()) => .Refused
+        "failed" if a.id == id => .Failed
+        _ => .Unexpected
+    }
+}
+
 /// Takes one line off the front of `buf`, or `.None` until more bytes arrive.
 pub fn take_line(mut buf: std.bytes.Bytes) -> Option<std.bytes.Bytes> fails { Problem } {
     let n = buf.len()
