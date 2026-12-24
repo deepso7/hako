@@ -1,0 +1,267 @@
+namespace hako
+
+// Text as earlier versions saved and sent it, written out by hand. Other tests write and read
+// with the same types, so only these notice a name that changes on both sides. If one fails, old
+// folders or old machines stop working: change the code, not the text.
+
+priv const SENT_TEXT: str = r#"{"v":1,"id":"33333333-3333-4333-8333-333333333333","from":"11111111-1111-4111-8111-111111111111","from_name":"desk","to":"22222222-2222-4222-8222-222222222222","to_name":"box","name":"crash.log","size":5,"sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824","created":"2026-12-24T14:50:32.940302886Z","expires":"2026-12-31T14:50:32.940302886Z","reply_to":null}"#
+priv const REPLY_TEXT: str = r#"{"v":1,"id":"44444444-4444-4444-8444-444444444444","from":"22222222-2222-4222-8222-222222222222","from_name":"box","to":"11111111-1111-4111-8111-111111111111","to_name":"desk","name":"fix.patch","size":5,"sha256":"a4895eb44afc336fecbba6e520cd67e178dace0276655d102fceffa8e5f70570","created":"2026-12-24T14:50:32.975547087Z","expires":"2026-12-31T14:50:32.975547087Z","reply_to":"33333333-3333-4333-8333-333333333333"}"#
+
+priv const HELLO_LINE: str = r#"{"v":1,"op":"hello","id":"11111111-1111-4111-8111-111111111111","name":"desk","item":""}"#
+/// Carries `SENT_TEXT`.
+priv const PUT_LINE: str = r#"{"v":0,"op":"put","id":"","name":"","item":"{\"v\":1,\"id\":\"33333333-3333-4333-8333-333333333333\",\"from\":\"11111111-1111-4111-8111-111111111111\",\"from_name\":\"desk\",\"to\":\"22222222-2222-4222-8222-222222222222\",\"to_name\":\"box\",\"name\":\"crash.log\",\"size\":5,\"sha256\":\"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\",\"created\":\"2026-12-24T14:50:32.940302886Z\",\"expires\":\"2026-12-31T14:50:32.940302886Z\",\"reply_to\":null}"}"#
+priv const LIST_LINE: str = r#"{"v":0,"op":"list","id":"","name":"","item":""}"#
+priv const GET_LINE: str = r#"{"v":0,"op":"get","id":"44444444-4444-4444-8444-444444444444","name":"","item":""}"#
+priv const ACK_LINE: str = r#"{"v":0,"op":"ack","id":"44444444-4444-4444-8444-444444444444","name":"","item":""}"#
+/// Carries `REPLY_TEXT`.
+priv const OFFER_LINE: str = r#"{"v":0,"op":"reply","id":"44444444-4444-4444-8444-444444444444","name":"","item":"{\"v\":1,\"id\":\"44444444-4444-4444-8444-444444444444\",\"from\":\"22222222-2222-4222-8222-222222222222\",\"from_name\":\"box\",\"to\":\"11111111-1111-4111-8111-111111111111\",\"to_name\":\"desk\",\"name\":\"fix.patch\",\"size\":5,\"sha256\":\"a4895eb44afc336fecbba6e520cd67e178dace0276655d102fceffa8e5f70570\",\"created\":\"2026-12-24T14:50:32.975547087Z\",\"expires\":\"2026-12-31T14:50:32.975547087Z\",\"reply_to\":\"33333333-3333-4333-8333-333333333333\"}","path":"/box/out/44444444-4444-4444-8444-444444444444/file/fix.patch","reason":"","expired":false}"#
+
+/// Whether `got` has every field of `want` with the same value. Order and extra fields are free.
+priv fn has_fields(got: str, want: str) -> bool fails { std.json.Bad } {
+    let have = std.json.Value.parse(got)?
+    let .Object { keys, values } = std.json.Value.parse(want)? else { return false }
+    for i in 0..keys.len() {
+        let .Some(v) = have.get_view(keys[i]) else { return false }
+        if v != values[i] { return false }
+    }
+    keys.len() > 0
+}
+
+priv fn put_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// A folder made by an earlier version, holding one item in `side`.
+priv fn old_home(home: str, device: str, side: str, id: str, item: str, name: str, content: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["peers", "tmp", "in", "out", "$side/$id/file"] { std.sys.Fs.make_dir_all("$home/$dir")? }
+    put_text("$home/lock", "")?
+    put_text("$home/device.json", device)?
+    put_text("$home/$side/$id/item.json", item)?
+    put_text("$home/$side/$id/file/$name", content)?
+}
+
+priv fn old_desk() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let device = r#"{"v":1,"id":"11111111-1111-4111-8111-111111111111","name":"desk"}"#
+    old_home("/desk", device, "out", ITEM, SENT_TEXT, "crash.log", "hello")?
+}
+
+priv fn old_box() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let device = r#"{"v":1,"id":"22222222-2222-4222-8222-222222222222","name":"box"}"#
+    old_home("/box", device, "out", REPLY, REPLY_TEXT, "fix.patch", "patch")?
+}
+
+// The folder
+
+test "a saved device and its peers still read" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        put_text("/desk/peers/box.json", r#"{"v":1,"name":"box","id":"22222222-2222-4222-8222-222222222222","transport":"local","address":"/box","remote_dir":"","send":true,"back":false}"#)?
+        put_text("/desk/peers/far.json", r#"{"v":1,"name":"far","id":"44444444-4444-4444-8444-444444444444","transport":"ssh","address":"me@far.example","remote_dir":"/opt/hako","send":false,"back":true}"#)?
+        let device = open_home("/desk")?
+        assert device.v == 1 && device.id == DESK && device.name == "desk"
+        assert list_peers("/desk")?.len() == 2
+        let box = find_peer("/desk", "box")?
+        assert box.v == 1 && box.name == "box" && box.id == BOX
+        assert box.transport == "local" && box.address == "/box" && box.remote_dir == ""
+        assert box.send && !box.back
+        let far = find_peer("/desk", "far")?
+        assert far.id == REPLY && far.transport == "ssh" && far.address == "me@far.example"
+        assert far.remote_dir == "/opt/hako" && !far.send && far.back
+    }
+}
+
+test "saved items still read" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        let sent = load_entry("/desk", .Out, ITEM)?
+        assert sent.text == SENT_TEXT
+        let item = sent.item
+        assert item.v == 1 && item.id == ITEM && item.name == "crash.log" && item.size == 5
+        assert item.from == DESK && item.from_name == "desk" && item.to == BOX && item.to_name == "box"
+        assert item.sha256 == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        assert item.created == "2026-12-24T14:50:32.940302886Z" && item.expires == "2026-12-31T14:50:32.940302886Z"
+        assert item.reply_to.is_none()
+        assert std.sys.Fs.read_text(item_file("/desk", .Out, item))? == "hello"
+
+        old_home("/desk", r#"{"v":1,"id":"11111111-1111-4111-8111-111111111111","name":"desk"}"#, "in", REPLY, REPLY_TEXT, "fix.patch", "patch")?
+        let reply = find_received("/desk", "44444444")?.item
+        assert reply.reply_to is .Some(id) && id == ITEM
+        assert std.sys.Fs.read_text(item_file("/desk", .In, reply))? == "patch"
+    }
+}
+
+test "saved attempts and receipts still say what happened" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        old_desk()?
+        let item = load_entry("/desk", .Out, ITEM)?.item
+        let dir = "/desk/out/33333333-3333-4333-8333-333333333333"
+        put_text("$dir/attempt.json", r#"{"v":1,"offered":false,"error":"could not reach box"}"#)?
+        let .Some(tried) = read_attempt("/desk", ITEM)? else { fail Problem { text: "no attempt" } }
+        assert tried.v == 1 && !tried.offered && tried.error == "could not reach box"
+        assert item_state("/desk", item)? is .Waiting(error) && error == "could not reach box"
+
+        put_text("$dir/attempt.json", r#"{"v":1,"offered":true,"error":"lost contact with box"}"#)?
+        assert item_state("/desk", item)? is .Unknown(error) && error == "lost contact with box"
+
+        put_text("$dir/receipt.json", r#"{"v":1,"id":"33333333-3333-4333-8333-333333333333","stored":false,"reason":"not wanted","at":"2026-12-24T14:50:32.963555384Z"}"#)?
+        let .Some(refused) = read_receipt("/desk", ITEM)? else { fail Problem { text: "no receipt" } }
+        assert refused.v == 1 && refused.id == ITEM && !refused.stored && refused.reason == "not wanted"
+        assert refused.at == "2026-12-24T14:50:32.963555384Z"
+        assert item_state("/desk", item)? is .Refused(reason) && reason == "not wanted"
+
+        put_text("$dir/receipt.json", r#"{"v":1,"id":"33333333-3333-4333-8333-333333333333","stored":true,"reason":"","at":"2026-12-24T14:50:32.963555384Z"}"#)?
+        assert item_state("/desk", item)? is .Delivered
+
+        std.sys.Fs.make_dir_all("/desk/notices/33333333-3333-4333-8333-333333333333")?
+        assert !first_notice("/desk", ITEM)?
+        assert first_notice("/desk", REPLY)?
+    }
+}
+
+test "new folders keep the names old programs look for" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let device = init_home("/desk", "desk")?
+        for name in ["peers", "tmp", "out", "in", "lock"] { assert std.sys.Fs.exists("/desk/$name")? }
+        let saved = std.sys.Fs.read_text("/desk/device.json")?
+        assert has_fields(saved, r#"{"v":1,"name":"desk"}"#)? && has_fields(saved, "{\"id\":\"${device.id}\"}")?
+
+        save_peer("/desk", Peer {
+            v: 1, name: "far", id: BOX, transport: "ssh", address: "me@far.example", remote_dir: "/opt/hako",
+            send: true, back: false,
+        })?
+        assert has_fields(
+            std.sys.Fs.read_text("/desk/peers/far.json")?,
+            r#"{"v":1,"name":"far","id":"22222222-2222-4222-8222-222222222222","transport":"ssh","address":"me@far.example","remote_dir":"/opt/hako","send":true,"back":false}"#,
+        )?
+
+        put_text("/crash.log", "hello")?
+        let id = save_outgoing("/desk", device, "/crash.log", BOX, "box", .None)?.item.id
+        let item = std.sys.Fs.read_text("/desk/out/$id/item.json")?
+        assert has_fields(item, "{\"id\":\"$id\",\"from\":\"${device.id}\"}")?
+        assert has_fields(item, r#"{"v":1,"from_name":"desk","to":"22222222-2222-4222-8222-222222222222","to_name":"box","name":"crash.log","size":5,"sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824","created":"1970-01-01T00:00:00Z","reply_to":null}"#)?
+        assert std.sys.Fs.read_text("/desk/out/$id/file/crash.log")? == "hello"
+
+        note_attempt("/desk", id, true, "lost contact")?
+        assert has_fields(
+            std.sys.Fs.read_text("/desk/out/$id/attempt.json")?, r#"{"v":1,"offered":true,"error":"lost contact"}"#,
+        )?
+        save_receipt("/desk", id, false, "not wanted")?
+        let receipt = std.sys.Fs.read_text("/desk/out/$id/receipt.json")?
+        assert has_fields(receipt, r#"{"v":1,"stored":false,"reason":"not wanted","at":"1970-01-01T00:00:00Z"}"#)?
+        assert has_fields(receipt, "{\"id\":\"$id\"}")?
+        assert first_notice("/desk", id)? && std.sys.Fs.exists("/desk/notices/$id")?
+    }
+}
+
+/// Earlier versions refuse an item with a field they do not know, so here extra fields count too.
+test "items are written with exactly the fields old programs accept" {
+    for text in [SENT_TEXT, REPLY_TEXT] {
+        let written = std.json.encode(parse_item(text)?)
+        assert has_fields(written, text)? && has_fields(text, written)?
+    }
+}
+
+// The conversation
+
+test "messages from an old desk still read" {
+    let hello = std.json.decode<Ask>(HELLO_LINE)?
+    assert hello.v == 1 && hello.op == "hello" && hello.id == DESK && hello.name == "desk" && hello.item == ""
+    let put = std.json.decode<Ask>(PUT_LINE)?
+    assert put.op == "put" && put.item == SENT_TEXT
+    let list = std.json.decode<Ask>(LIST_LINE)?
+    assert list.op == "list" && list.id == ""
+    let get = std.json.decode<Ask>(GET_LINE)?
+    assert get.op == "get" && get.id == REPLY
+    let ack = std.json.decode<Ask>(ACK_LINE)?
+    assert ack.op == "ack" && ack.id == REPLY
+}
+
+test "messages from an old box still read" {
+    let hello = std.json.decode<Answer>(r#"{"v":1,"op":"hello","id":"22222222-2222-4222-8222-222222222222","name":"box","item":"","path":"","reason":"","expired":false}"#)?
+    assert hello.v == 1 && hello.op == "hello" && hello.id == BOX && hello.name == "box"
+    let offer = std.json.decode<Answer>(OFFER_LINE)?
+    assert offer.op == "reply" && offer.id == REPLY && offer.item == REPLY_TEXT && !offer.expired
+    assert offer.path == "/box/out/44444444-4444-4444-8444-444444444444/file/fix.patch"
+    assert std.json.decode<Answer>(OFFER_LINE.replace("\"expired\":false", "\"expired\":true"))?.expired
+    for op in ["ready", "stored", "refused", "failed", "item", "ok", "end", "error"] {
+        let line = r#"{"v":0,"op":"OP","id":"33333333-3333-4333-8333-333333333333","name":"","item":"","path":"","reason":"out of space","expired":false}"#
+        let a = std.json.decode<Answer>(line.replace("OP", op))?
+        assert a.op == op && a.id == ITEM && a.reason == "out of space"
+    }
+}
+
+test "messages may leave fields out or add new ones" {
+    let ask = std.json.decode<Ask>(r#"{"op":"list","later":[1]}"#)?
+    assert ask.op == "list" && ask.v == 0 && ask.id == "" && ask.name == "" && ask.item == ""
+    let a = std.json.decode<Answer>(r#"{"op":"end","later":{"x":1}}"#)?
+    assert a.op == "end" && a.v == 0 && a.id == "" && a.name == "" && a.item == ""
+    assert a.path == "" && a.reason == "" && !a.expired
+}
+
+test "messages are written with the names old programs read" {
+    let ask = to_line(Ask { v: 1, op: "put", id: "i", name: "n", item: "t" })
+    assert ask.ends_with("}\n") && ask.lines().len() == 1
+    assert has_fields(ask, r#"{"v":1,"op":"put","id":"i","name":"n","item":"t"}"#)?
+    let answer = to_line(Answer {
+        v: 1, op: "reply", id: "i", name: "n", item: "t", path: "/p", reason: "r", expired: true,
+    })
+    assert has_fields(answer, r#"{"v":1,"op":"reply","id":"i","name":"n","item":"t","path":"/p","reason":"r","expired":true}"#)?
+}
+
+/// Sends literal lines and file bytes to the box and answers with its output, one message per line.
+priv fn old_desk_says(input: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Problem, std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.feed_text(input)
+    serve("/box")?
+    std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+}
+
+test "an old desk can send, collect and confirm" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        old_box()?
+        let got = old_desk_says("$HELLO_LINE\n$PUT_LINE\nhello$PUT_LINE\n$LIST_LINE\n$GET_LINE\n$ACK_LINE\n$LIST_LINE\n")?
+        let want = [
+            r#"{"v":1,"op":"hello","id":"22222222-2222-4222-8222-222222222222","name":"box"}"#,
+            r#"{"op":"ready","id":"33333333-3333-4333-8333-333333333333"}"#,
+            r#"{"op":"stored","id":"33333333-3333-4333-8333-333333333333"}"#,
+            r#"{"op":"stored","id":"33333333-3333-4333-8333-333333333333"}"#,
+            OFFER_LINE.replace(",\"reason\":\"\",\"expired\":false", ""),
+            r#"{"op":"end"}"#,
+            r#"{"op":"item","id":"44444444-4444-4444-8444-444444444444"}"#,
+            // The reply's five bytes come straight before the next message.
+            r#"{"op":"ok","id":"44444444-4444-4444-8444-444444444444"}"#,
+            r#"{"op":"end"}"#,
+        ]
+        assert got.len() == want.len()
+        for i in 0..want.len() {
+            let line = if i == 7 { got[i].replace("patch{", "{") } else { got[i].clone() }
+            assert has_fields(line, want[i])?
+        }
+        assert got[7].starts_with("patch{")
+        assert std.json.decode<Answer>(got[6])?.item == REPLY_TEXT
+        assert std.sys.Fs.read_text("/box/in/33333333-3333-4333-8333-333333333333/item.json")? == SENT_TEXT
+        assert std.sys.Fs.read_text("/box/in/33333333-3333-4333-8333-333333333333/file/crash.log")? == "hello"
+        assert has_fields(
+            std.sys.Fs.read_text("/box/out/44444444-4444-4444-8444-444444444444/receipt.json")?,
+            r#"{"v":1,"id":"44444444-4444-4444-8444-444444444444","stored":true}"#,
+        )?
+    }
+}
+
+test "an old desk is told what went wrong" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        old_box()?
+        let elsewhere = PUT_LINE.replace(r#"\"to\":\"2222"#, r#"\"to\":\"4444"#)
+        let got = old_desk_says("$HELLO_LINE\n$PUT_LINE\nHELLO$elsewhere\n")?
+        assert got.len() == 4
+        assert has_fields(got[2], r#"{"op":"failed","id":"33333333-3333-4333-8333-333333333333"}"#)?
+        assert has_fields(got[3], r#"{"op":"refused","id":"33333333-3333-4333-8333-333333333333"}"#)?
+        for i in 2..4 { assert !std.json.decode<Answer>(got[i])?.reason.is_empty() }
+
+        let other = old_desk_says(HELLO_LINE.replace("\"v\":1", "\"v\":2").replace("}", "}\n"))?
+        assert other.len() == 1 && has_fields(other[0], r#"{"v":1,"op":"error"}"#)?
+    }
+}
