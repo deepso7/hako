@@ -316,8 +316,9 @@ priv fn contact_with(root: str, cmd: std.sys.Command, patience_ns: u64) -> (u8, 
     let device = open_home(home)?
     let peer = find_peer(home, "box")?
     let (code, text) = provide { std.sys.Stdio.Capture, Report.Print } {
-        let t = contact(home, device, peer, cmd, .None, patience_ns)?
-        (t.exit_code(), "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}")
+        let report = SyncReport {}
+        contact(home, device, peer, cmd, patience_ns, mut report)?
+        (Tally.of(report).exit_code(), "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}")
     }
     // For --show-output.
     std.sys.Stdio.eprintln(text)
@@ -614,7 +615,9 @@ priv fn quiet_contact(device: Device, peer: Peer, cmd: std.sys.Command) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem } {
     provide { Report.Silent } {
         try {
-            contact("/desk", device, peer, cmd, .None, 5_000_000_000)?.exit_code()
+            let report = SyncReport {}
+            contact("/desk", device, peer, cmd, 5_000_000_000, mut report)?
+            Tally.of(report).exit_code()
         } catch {
             std.sys.IoError { .. } => 1
             _ => ?

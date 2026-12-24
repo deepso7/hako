@@ -28,10 +28,6 @@ pub layer Report.Print: Report needs { std.sys.Stdio } {
             .AnswerNotSaved { item, peer, reason } => {
                 complain("could not save what $peer answered about ${item.name}: $reason")
             }
-            .Expired { item, offered } => {
-                let maybe = if offered { "; it may have arrived earlier" } else { "" }
-                say("${item.name} expired before ${item.to_name} confirmed it$maybe. Your copy is kept")
-            }
             .StateDamaged { item, reason } => complain("${item.name}: $reason")
             .NotAllowed { peer, ids } => {
                 say("Waiting: sending to $peer is not allowed, so ${ids.len()} item(s) stay here")
@@ -51,10 +47,6 @@ pub layer Report.Print: Report needs { std.sys.Stdio } {
                 say("  $path")
             }
             .ReplyConfirmed { item, peer } => say("$peer: confirmed ${item.name}, which was already here")
-            .ReplyExpired { item, original, peer, path } => {
-                say("$peer: ${item.name}, reply to ${original.name}, expired before it was collected")
-                if !path.is_empty() { say("  it is still on $peer at ${printable(path)}") }
-            }
             .ReplyIgnored { peer, reason, .. } => complain("ignored a reply from $peer: $reason")
             .ReplyNotSaved { peer, reason, .. } => {
                 complain("could not save a reply, which stays on $peer: $reason")

@@ -146,23 +146,3 @@ test "losing contact reports every item, even one whose state became unreadable"
         }?
     }
 }
-
-test "a notice that cannot be saved still stops the sync" {
-    provide { std.sys.Host } {
-        std.test.with_temp_dir("hako") { root =>
-            pair(root, "send")?
-            let device = open_home("$root/desk")?
-            let box = find_peer("$root/desk", "box")?
-            std.sys.Fs.write("$root/f", b"content")?
-            // Saved in 1970, so it is long past its week.
-            provide { std.sys.Clock.Fixed } {
-                let _ = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?
-            }
-            let item = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?.item
-            std.sys.Fs.write("$root/desk/notices", b"")?
-            let r = run_hako("$root/desk", ["sync"], "")?
-            assert r.code == 1 && r.out == "" && r.err.contains("$root/desk/notices")
-            assert item_state("$root/desk", item)? is .Waiting { .. }
-        }?
-    }
-}

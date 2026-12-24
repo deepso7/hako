@@ -1,0 +1,79 @@
+namespace hako
+
+/// What one call learned. Only what the call handled is listed, so a refusal is listed by the call
+/// that heard it and not again. It can differ from `item_state`, which says what is known now: when
+/// contact is lost while another sync delivers the item, this call still did not hear of it.
+pub struct SyncReport {
+    /// In `sync_all`, every enrolled peer.
+    pub peers: Vec<PeerReport> = []
+    /// At most one entry for each item.
+    pub sent: Vec<SentReport> = []
+    pub replies: Vec<ReplyReport> = []
+    /// Items whose record cannot be read, so not even their peer is known.
+    pub damaged: Vec<Damaged> = []
+}
+
+pub struct PeerReport {
+    pub name: str
+    /// Empty when the record cannot be read.
+    pub id: str
+    pub outcome: PeerOutcome
+}
+
+pub enum PeerOutcome {
+    /// There was nothing to send or collect, or nothing that is allowed.
+    NotContacted
+    Finished
+    NoContact { trouble: Trouble }
+    /// The peer's record cannot be used, so it was passed over.
+    BadRecord { reason: str }
+}
+
+pub struct SentReport {
+    pub item: Item
+    pub outcome: SentOutcome
+}
+
+pub enum SentOutcome {
+    Delivered
+    /// Final. The item is not offered again.
+    Refused { reason: str }
+    /// Not delivered. A later call tries again.
+    Waiting { why: Held }
+    /// Content was offered, now or earlier, so it may have arrived. A later call checks.
+    Unknown { why: Held }
+    /// Final. After `offered` it may still have arrived. Listed by every call that meets the item, so
+    /// each program decides for itself whether its user knows.
+    Expired { offered: bool }
+    /// Trouble with this device's own files. The peer may have the item, now or from earlier.
+    LocalFailure { reason: str }
+}
+
+/// Why an item is still open.
+pub enum Held {
+    /// No usable peer has the item's device. A `BadRecord` in the same report may be the reason.
+    NotEnrolled
+    /// Sending to the peer is not allowed.
+    NotAllowed
+    /// Contact failed, as the peer's own entry says.
+    NoContact
+    /// The peer answered that it could not save or check the item.
+    NotConfirmed { reason: str }
+}
+
+pub struct ReplyReport {
+    pub peer: str
+    pub outcome: ReplyOutcome
+}
+
+pub enum ReplyOutcome {
+    /// Saved here at `path`. If contact was then lost, the peer does not know yet.
+    Received { item: Item, original: Item, path: str }
+    /// It was here before, and now the peer knows.
+    AlreadyHere { item: Item, original: Item }
+    /// Listed for as long as the peer offers it. `path` is where the peer says it keeps the file, or
+    /// empty. It is not checked, so make it `printable` before showing it.
+    Expired { item: Item, original: Item, path: str }
+    /// Not accepted or not saved, so it stays on the peer. `id` is what the peer called it, unchecked.
+    Failed { id: str, reason: str }
+}

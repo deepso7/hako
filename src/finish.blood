@@ -1,0 +1,77 @@
+namespace hako
+
+// What the command makes of a report: the news of expired items, told once, and the exit code.
+
+/// How a command went overall.
+@derive(Copy)
+pub struct Tally {
+    pub failed: bool = false
+    pub waiting: bool = false
+}
+
+pub fn Tally.exit_code(t: Tally) -> u8 {
+    if t.failed { 1 } else if t.waiting { 3 } else { 0 }
+}
+
+/// Expired items are left out, because they count only when they are news.
+pub fn Tally.of(r: SyncReport) -> Tally {
+    let t = Tally { failed: !r.damaged.is_empty() }
+    for p in r.peers {
+        match p.outcome {
+            .NoContact(.WrongDevice) | .BadRecord { .. } => t.failed = true
+            .NoContact { .. } => t.waiting = true
+            .NotContacted | .Finished => {}
+        }
+    }
+    for s in r.sent {
+        match s.outcome {
+            .Refused { .. } | .LocalFailure { .. } => t.failed = true
+            // The peer's own outcome already counts, and a wrong device is not worth waiting for.
+            .Waiting(.NoContact) | .Unknown(.NoContact) => {}
+            .Waiting { .. } | .Unknown { .. } => t.waiting = true
+            .Delivered | .Expired { .. } => {}
+        }
+    }
+    for reply in r.replies {
+        if reply.outcome is .Failed { .. } { t.failed = true }
+    }
+    t
+}
+
+/// Prints each expiry the user has not been told about, then adds up the report. A notice that cannot
+/// be saved fails here, after the transfers, and is tried again by the next sync.
+pub fn finish(home: str, r: SyncReport) -> Tally needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let t = Tally.of(r)
+    for s in r.sent {
+        let .Expired(offered) = s.outcome else { continue }
+        if !first_notice(home, s.item.id)? { continue }
+        t.failed = true
+        let maybe = if offered { "; it may have arrived earlier" } else { "" }
+        say("${s.item.name} expired before ${s.item.to_name} confirmed it$maybe. Your copy is kept")
+    }
+    for reply in r.replies {
+        let .Expired { item, original, path } = reply.outcome else { continue }
+        if !first_notice(home, item.id)? { continue }
+        t.failed = true
+        say("${reply.peer}: ${item.name}, reply to ${original.name}, expired before it was collected")
+        if !path.is_empty() { say("  it is still on ${reply.peer} at ${printable(path)}") }
+    }
+    t
+}
+
+/// Whether this command has not told the user yet that the item expired. Marks it as told.
+priv fn first_notice(home: str, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = make_mark("$home/notices")?
+    make_mark("$home/notices/$id")?
+}
+
+/// Makes a private folder. Answers whether it is new.
+priv fn make_mark(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.create_dir_mode(path, 448)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .Exists => false
+        e => fail e
+    }
+}

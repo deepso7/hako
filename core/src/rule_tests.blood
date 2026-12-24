@@ -66,7 +66,7 @@ test "only unsettled items for that device are counted" {
         let device = open_home("/desk")?
         let _ = save_outgoing("/desk", device, "/f", BOX, "box", .Some(ITEM))?
         assert count_unsettled("/desk", BOX)? == 1 && count_unsettled("/desk", REPLY)? == 0
-        note_attempt("/desk", ITEM, true, "")?
+        let _ = note_attempt("/desk", ITEM, true, "")?
         assert count_unsettled("/desk", BOX)? == 1
         save_receipt("/desk", ITEM, false, "no")?
         assert count_unsettled("/desk", BOX)? == 0

@@ -1,7 +1,8 @@
 namespace hako
 
 /// Something that just happened while talking to a peer. Told as it happens and kept nowhere, so
-/// the folder stays the only record. Anything a peer said in a `reason` is safe to print.
+/// the folder stays the only record. That an item expired is not told: the report of a call lists it.
+/// Anything a peer said in a `reason` is safe to print.
 pub enum Event {
     /// The peer confirmed that it saved the item.
     Delivered { item: Item, peer: str }
@@ -14,8 +15,6 @@ pub enum Event {
     LocalFailure { item: Item, reason: str }
     /// The peer answered, but this device could not save the answer. The peer may have the item.
     AnswerNotSaved { item: Item, peer: str, reason: str }
-    /// Told once for each item.
-    Expired { item: Item, offered: bool }
     /// What is known about the item cannot be read, so it was passed over.
     StateDamaged { item: Item, reason: str }
     /// Sending to this peer is not allowed, so these items stay here.
@@ -31,8 +30,6 @@ pub enum Event {
     ReplyReceived { item: Item, original: Item, peer: str, path: str }
     /// The reply was here before, and now the peer knows.
     ReplyConfirmed { item: Item, peer: str }
-    /// Told once for each reply. `path` is where the peer says it keeps the file, or empty.
-    ReplyExpired { item: Item, original: Item, peer: str, path: str }
     /// `id` is what the peer called the reply, unchecked.
     ReplyIgnored { id: str, peer: str, reason: str }
     /// Trouble on this device. The reply stays on the peer; `id` is unchecked.

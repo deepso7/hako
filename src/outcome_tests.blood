@@ -1,0 +1,320 @@
+namespace hako
+
+/// What `r` says about each item, in order, as "NAME OUTCOME".
+priv fn sent_lines(r: SyncReport) -> str {
+    let lines: Vec<str> = []
+    for s in r.sent {
+        let outcome = match s.outcome {
+            .Delivered => "delivered"
+            .Refused(reason) => "refused ($reason)"
+            .Waiting(why) => "waiting ${held_text(why)}"
+            .Unknown(why) => "unknown ${held_text(why)}"
+            .Expired(offered) => "expired $offered"
+            .LocalFailure(_) => "local failure"
+        }
+        lines.push("${s.item.name} $outcome")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn held_text(why: Held) -> str {
+    match why {
+        .NotEnrolled => "not enrolled"
+        .NotAllowed => "not allowed"
+        .NoContact => "no contact"
+        .NotConfirmed(reason) => "not confirmed ($reason)"
+    }
+}
+
+priv fn peer_lines(r: SyncReport) -> str {
+    let lines: Vec<str> = []
+    for p in r.peers {
+        let outcome = match p.outcome {
+            .NotContacted => "not contacted"
+            .Finished => "finished"
+            .NoContact(.WrongDevice) => "wrong device"
+            .NoContact(.Unreachable(_)) => "unreachable"
+            .NoContact(.Lost(_)) => "lost"
+            .BadRecord(_) => "bad record"
+        }
+        lines.push("${p.name} $outcome")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn reply_lines(r: SyncReport) -> str {
+    let lines: Vec<str> = []
+    for reply in r.replies {
+        lines.push(match reply.outcome {
+            .Received { item, original, .. } => "${item.name} received for ${original.name}"
+            .AlreadyHere { item, original } => "${item.name} already here for ${original.name}"
+            .Expired { item, original, .. } => "${item.name} expired for ${original.name}"
+            .Failed { id, reason } => "$id failed ($reason)"
+        })
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Saves a file called `name` for the device `to`.
+priv fn put_out(root: str, name: str, to: str) -> Item
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.write("$root/$name", b"content")?
+    save_outgoing("$root/desk", open_home("$root/desk")?, "$root/$name", to, "box", .None)?.item
+}
+
+priv fn deliver_quietly(root: str, program: str, id: str) -> SyncReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
+    provide { Report.Silent } { deliver("$root/desk", program, id)? }
+}
+
+priv fn deliver_code(root: str, id: str) -> Option<Code>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    try {
+        let _ = deliver_quietly(root, "/no/such/program", id)?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+/// One contact with a shell script in place of the box. `$1` is the desk's folder.
+priv fn contact_script(root: str, script: str) -> SyncReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
+    let home = "$root/desk"
+    let cmd = stand_in("sh", ["-c", script.clone(), "sh", home.clone()])
+    let report = SyncReport {}
+    provide { Report.Silent } {
+        contact(home, open_home(home)?, find_peer(home, "box")?, cmd, PATIENCE_NS, mut report)?
+    }
+    report
+}
+
+/// Shell words that print one message.
+priv fn says(a: Answer) -> str { "printf '%s' '${to_line(a)}'; " }
+
+priv fn greets(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    says(Answer { v: PROTOCOL, op: "hello", id: find_peer("$root/desk", "box")?.id.clone(), name: "box" })
+}
+
+test "deliver answers for one item without contact when there is nothing to do" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let box = find_peer(home, "box")?
+            for id in [REPLY, "", "../x", "33333333"] { assert deliver_code(root, id)? is .Some(.NotFound) }
+            let desk = open_home(home)?
+            let reply = save_outgoing(home, desk, "$home/device.json", box.id, "box", .Some(ITEM))?.item
+            assert deliver_code(root, reply.id)? is .Some(.NotAllowed)
+            let broken = put_out(root, "broken", box.id)?
+            std.sys.Fs.write("${item_dir(home, .Out, broken.id)}/item.json", b"{")?
+            assert deliver_code(root, broken.id)? is .Some(.Damaged)
+
+            let done = put_out(root, "done", box.id)?
+            save_receipt(home, done.id, true, "")?
+            let refused = put_out(root, "refused", box.id)?
+            save_receipt(home, refused.id, false, "no")?
+            let late = provide { std.sys.Clock.Fixed } { put_out(root, "late", box.id)? }
+            let unread = put_out(root, "unread", box.id)?
+            std.sys.Fs.write("${item_dir(home, .Out, unread.id)}/attempt.json", b"{")?
+            let known: Vec<(Item, u8, str)> = [
+                (done.clone(), 0, "done delivered"), (refused.clone(), 1, "refused refused (no)"),
+                (late.clone(), 0, "late expired false"), (unread.clone(), 1, "unread local failure"),
+            ]
+            for (item, code, line) in known {
+                let r = deliver_quietly(root, "/no/such/program", item.id)?
+                assert sent_lines(r) == line && r.peers.is_empty() && Tally.of(r).exit_code() == code
+            }
+            // The user has not been told, so the command still has to.
+            assert !std.sys.Fs.exists("$home/notices/${late.id}")?
+        }?
+    }
+}
+
+test "deliver goes by the item's device, whatever happened to its peer" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let box = find_peer(home, "box")?
+            let first = put_out(root, "f", box.id)?
+            let other = put_out(root, "g", box.id)?
+
+            save_peer(home, Peer { send: false, ..box.clone() })?
+            let barred = deliver_quietly(root, program(), first.id)?
+            assert sent_lines(barred) == "f waiting not allowed" && peer_lines(barred) == "box not contacted"
+            assert Tally.of(barred).exit_code() == 3
+
+            let synced = provide { Report.Silent } { sync_all(home, program())? }
+            assert sent_lines(synced) == "f waiting not allowed\ng waiting not allowed"
+            assert peer_lines(synced) == "box finished"
+
+            // The name now belongs to a different device, which must not hear of the item.
+            remove_peer(home, "box")?
+            let stranger = init_home("$root/new", "box")?
+            save_peer(home, Peer { id: stranger.id.clone(), address: "$root/new", ..box.clone() })?
+            let _ = note_attempt(home, first.id, true, "")?
+            let gone = deliver_quietly(root, program(), first.id)?
+            assert sent_lines(gone) == "f unknown not enrolled" && gone.peers.is_empty()
+            assert Tally.of(gone).exit_code() == 3
+            std.sys.Fs.write("$home/peers/bad.json", b"{")?
+            let unsure = deliver_quietly(root, program(), first.id)?
+            assert sent_lines(unsure) == "f unknown not enrolled" && peer_lines(unsure) == "bad bad record"
+            assert Tally.of(unsure).exit_code() == 1
+
+            // The item's device is back under another name. A peer that cannot be read is not its concern.
+            std.sys.Fs.remove("$home/peers/bad.json")?
+            save_peer(home, Peer { name: "attic", ..box })?
+            std.sys.Fs.write("$home/peers/bad.json", b"{")?
+            let desk = open_home(home)?.id
+            let far = open_home("$root/box")?
+            let answer = save_outgoing("$root/box", far, "$root/f", desk, "desk", .Some(other.id.clone()))?
+            let r = deliver_quietly(root, program(), first.id)?
+            assert sent_lines(r) == "f delivered" && peer_lines(r) == "attic finished" && Tally.of(r).exit_code() == 0
+            assert r.replies.is_empty() && read_receipt("$root/box", answer.item.id)?.is_none()
+            assert item_state(home, other)? is .Waiting { .. }
+            assert check_side("$root/box", .In)? == 1 && check_side("$root/new", .In)? == 0
+        }?
+    }
+}
+
+test "a refusal is reported by the call that heard it and not again" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let item = put_out(root, "f", find_peer("$root/desk", "box")?.id)?
+            let no = says(Answer { op: "refused", id: item.id.clone(), reason: "no\u{1b}" })
+            let r = contact_script(root, "${greets(root)?}$no exec cat >/dev/null")?
+            assert sent_lines(r) == "f refused (no?)" && peer_lines(r) == "box finished" && Tally.of(r).exit_code() == 1
+            let again = contact_script(root, "exit 1")?
+            assert again.sent.is_empty() && peer_lines(again) == "box not contacted" && Tally.of(again).exit_code() == 0
+        }?
+    }
+}
+
+test "a call that lost contact does not claim what another sync delivered" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let item = put_out(root, "f", find_peer("$root/desk", "box")?.id)?
+            // The other sync finishes between this one's look at the item and its loss of contact.
+            let receipt = std.json.encode(Receipt { v: LAYOUT, id: item.id.clone(), stored: true, reason: "", at: "" })
+            let r = contact_script(root, "printf '%s' '$receipt' > \"$$1/out/${item.id}/receipt.json\"")?
+            assert item_state("$root/desk", item)? is .Delivered
+            assert sent_lines(r) == "f unknown no contact" && peer_lines(r) == "box unreachable"
+            assert Tally.of(r).exit_code() == 3
+        }?
+    }
+}
+
+test "each item has one outcome even when contact is lost part way" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let box = find_peer(home, "box")?.id
+            let items: Vec<Item> = []
+            for name in ["a", "b", "c", "d", "e"] {
+                items.push(put_out(root, name, box)?)
+                // Listed by the time they were saved.
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            std.sys.Fs.write(item_file(home, .Out, items[1]), b"short")?
+            let script = greets(root)?
+            script.push(says(Answer { op: "stored", id: items[0].id.clone() }))
+            script.push(says(Answer { op: "failed", id: items[2].id.clone(), reason: "busy" }))
+            script.push(says(Answer { op: "ready", id: items[3].id.clone() }))
+            // Hangs up once the content of "d" is on its way.
+            script.push("while [ ! -e \"$$1/out/${items[3].id}/attempt.json\" ]; do sleep 0.01; done")
+            let r = contact_script(root, script)?
+            assert sent_lines(r) == std.text.join([
+                "a delivered", "b local failure", "c waiting not confirmed (busy)", "d unknown no contact",
+                "e waiting no contact",
+            ], "\n")
+            assert peer_lines(r) == "box lost" && Tally.of(r).exit_code() == 1
+            assert item_state(home, items[3])? is .Unknown { .. }
+        }?
+    }
+}
+
+test "a sync reports every peer, item and damaged record" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let box = find_peer(home, "box")?
+            let _ = put_out(root, "f", box.id)?
+            let _ = put_out(root, "orphan", REPLY)?
+            // An expired item for a device that is gone stays quiet.
+            provide { std.sys.Clock.Fixed } { let _ = put_out(root, "old", REPLY)? }
+            let broken = put_out(root, "broken", box.id)?
+            std.sys.Fs.write("${item_dir(home, .Out, broken.id)}/item.json", b"{")?
+            std.sys.Fs.write("$home/peers/bad.json", b"{")?
+            let r = provide { Report.Silent } { sync_all(home, program())? }
+            assert sent_lines(r) == "f delivered\norphan waiting not enrolled"
+            assert peer_lines(r) == "bad bad record\nbox finished"
+            assert r.damaged.len() == 1 && r.damaged[0].id == broken.id && Tally.of(r).exit_code() == 1
+        }?
+    }
+}
+
+test "every reply the peer offered has an outcome" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let (home, far) = ("$root/desk", "$root/box")
+            let device = open_home(far)?
+            let desk = open_home(home)?.id
+            let sent = put_out(root, "question", device.id)?
+            assert deliver_quietly(root, program(), sent.id)?.sent.len() == 1
+            for name in ["good", "gone"] {
+                std.sys.Fs.write("$root/$name", b"content")?
+                let _ = save_reply(far, sent.id, "$root/$name")?
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            std.sys.Fs.write("$root/late", b"content")?
+            provide { std.sys.Clock.Fixed } {
+                let _ = save_outgoing(far, device, "$root/late", desk, "desk", .Some(sent.id.clone()))?
+            }
+            let listed = list_entries(far, .Out)?.entries
+            assert listed.len() == 3
+            let (good, gone) = (listed[1].item.clone(), listed[2].item.clone())
+            std.sys.Fs.remove(item_file(far, .Out, gone))?
+
+            let failed = "${gone.id} failed (box could not hand over gone: "
+            let first = provide { Report.Silent } { sync_all(home, program())? }
+            assert reply_lines(first).starts_with("late expired for question\ngood received for question\n$failed")
+            assert first.replies.len() == 3 && Tally.of(first).exit_code() == 1
+            assert first.replies[1].outcome is .Received { path, .. } && path == item_file(home, .In, good)
+
+            // The confirmation is lost, and the expired reply is still on offer.
+            std.sys.Fs.remove("${item_dir(far, .Out, good.id)}/receipt.json")?
+            let again = provide { Report.Silent } { sync_all(home, program())? }
+            assert reply_lines(again).starts_with("late expired for question\ngood already here for question\n$failed")
+            assert check_side(home, .In)? == 1
+        }?
+    }
+}
+
+test "a reply is reported as received when only its confirmation is lost" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let sent = put_out(root, "f", find_peer("$root/desk", "box")?.id)?
+            assert deliver_quietly(root, program(), sent.id)?.sent.len() == 1
+            let reply = save_reply("$root/box", sent.id, "$root/f")?
+            let script = greets(root)?
+            script.push(says(Answer { op: "reply", id: "x\u{1b}", item: "{}" }))
+            script.push(says(Answer { op: "reply", id: reply.item.id.clone(), item: reply.text.clone() }))
+            script.push(says(Answer { op: "end" }))
+            script.push(says(Answer { op: "item", id: reply.item.id.clone(), item: reply.text.clone() }))
+            // Hangs up only after the desk's greeting, "list" and "get".
+            script.push("printf content; read -r _; read -r _; read -r _")
+            let r = contact_script(root, script)?
+            assert reply_lines(r) == "x? failed (the item record is not valid)\nf received for f"
+            assert peer_lines(r) == "box lost" && Tally.of(r).exit_code() == 1
+            assert check_side("$root/desk", .In)? == 1 && read_receipt("$root/box", reply.item.id)?.is_none()
+        }?
+    }
+}

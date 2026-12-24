@@ -1,6 +1,6 @@
 namespace outside
 
-/// Sends a file and collects a reply using only the library: `outside HAKO_PROGRAM EMPTY_FOLDER`.
+/// Sends a file, collects a reply and replaces a device using only the library: `outside HAKO_PROGRAM EMPTY_FOLDER`.
 /// Prints nothing unless it fails, and this package never asks for `.Stdio`.
 pub fn main()
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
@@ -8,7 +8,10 @@ pub fn main()
     let args = std.os.args()
     if args.len() != 2 { fail hako.Problem { text: "usage: outside HAKO_PROGRAM EMPTY_FOLDER" } }
     std.sys.Process.ignore_sigpipe()
-    provide { hako.Report.Silent } { round_trip(args[0], args[1])? }
+    provide { hako.Report.Silent } {
+        round_trip(args[0], args[1])?
+        replace_box(args[0], args[1])?
+    }
 }
 
 priv fn round_trip(program: str, root: str)
@@ -30,16 +33,57 @@ priv fn round_trip(program: str, root: str)
 
     let sent = hako.save(desk_home, "box", "$root/question")?.item
     expect(hako.item_state(desk_home, sent)? is .Waiting { .. }, "saving a file contacted the box")?
-    expect(hako.sync_all(desk_home, program)?.exit_code() == 0, "the first sync did not finish")?
+    expect(deliver_code(desk_home, program, sent.from)? is .Some(.NotFound), "it delivered an item that is not there")?
+    let first = hako.deliver(desk_home, program, sent.id)?
+    expect(first.sent.len() == 1 && first.sent[0].outcome is .Delivered, "the question did not arrive")?
     expect(hako.item_state(desk_home, sent)? is .Delivered, "the question was not delivered")?
 
     std.sys.Fs.write("$root/answer", b"answer")?
     let reply = hako.save_reply(box_home, sent.id, "$root/answer")?.item
-    expect(hako.sync_all(desk_home, program)?.exit_code() == 0, "the second sync did not finish")?
+    let second = hako.sync_all(desk_home, program)?
+    expect(second.peers.len() == 1 && second.peers[0].outcome is .Finished, "the sync did not finish")?
+    expect(second.sent.is_empty() && second.replies.len() == 1, "the sync handled something else")?
+    expect(
+        second.replies[0].outcome is .Received { item, original, .. } && item.id == reply.id && original.id == sent.id,
+        "the report does not name the reply and its question",
+    )?
     let collected = hako.find_received(desk_home, reply.id)?.item
     expect(collected.reply_to is .Some(id) && id == sent.id, "the reply does not name the question")?
     expect(std.sys.Fs.read_text(hako.item_file(desk_home, .In, collected))? == "answer", "the reply is damaged")?
     expect(hako.item_state(box_home, reply)? is .Delivered, "the box does not know its reply arrived")?
+}
+
+/// An item saved for one device is never sent to another that took over its name, and says so.
+priv fn replace_box(program: str, root: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, hako.Report }
+    fails { std.sys.IoError, hako.Problem } {
+    let (desk_home, new_home) = ("$root/desk", "$root/new")
+    std.sys.Fs.write("$root/later", b"later")?
+    let old = hako.find_peer(desk_home, "box")?
+    let kept = hako.save(desk_home, "box", "$root/later")?.item
+    let _ = hako.init_home(new_home, "box")?
+    hako.remove_peer(desk_home, "box")?
+    let target = hako.Target { name: "box", place: .Local(new_home.clone()), send: true, back: true }
+    hako.enrol(desk_home, hako.probe(desk_home, program, target)?)?
+
+    let one = hako.deliver(desk_home, program, kept.id)?
+    expect(one.peers.is_empty(), "it contacted a device the item is not for")?
+    expect_unenrolled(one, kept.id)?
+    let all = hako.sync_all(desk_home, program)?
+    expect(all.peers.len() == 1 && all.peers[0].id != old.id, "the sync did not list the new device")?
+    expect_unenrolled(all, kept.id)?
+    expect(hako.list_entries(new_home, .In)?.entries.is_empty(), "the new device got the old one's item")?
+
+    // The first device is back, under another name.
+    let back = hako.Target { name: "attic", place: .Local(old.address.clone()), send: true, back: true }
+    hako.enrol(desk_home, hako.probe(desk_home, program, back)?)?
+    let last = hako.deliver(desk_home, program, kept.id)?
+    expect(last.sent.len() == 1 && last.sent[0].outcome is .Delivered, "the item did not reach its own device")?
+}
+
+priv fn expect_unenrolled(r: hako.SyncReport, id: str) fails { hako.Problem } {
+    expect(r.sent.len() == 1 && r.sent[0].item.id == id, "the report does not list the item")?
+    expect(r.sent[0].outcome is .Waiting(.NotEnrolled), "the report does not say that its device is not enrolled")?
 }
 
 /// The code that saving a file for `box` is refused with, or `.None` when it is saved.
@@ -47,6 +91,18 @@ priv fn save_code(home: str, path: str) -> Option<hako.Code>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     try {
         let _ = hako.save(home, "box", path)?
+        .None
+    } catch {
+        hako.Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+/// The code that delivering the item `id` is refused with, or `.None` when it is not refused.
+priv fn deliver_code(home: str, program: str, id: str) -> Option<hako.Code>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, hako.Report } fails { std.sys.IoError } {
+    try {
+        let _ = hako.deliver(home, program, id)?
         .None
     } catch {
         hako.Problem { code, .. } => .Some(code)

@@ -115,7 +115,7 @@ priv fn run(command: Hako) -> u8
             0
         }
         .Send { file, to } => send(home, file, to)?,
-        .Sync => sync_all(home, std.sys.Process.self_path()?)?.exit_code(),
+        .Sync => finish(home, sync_all(home, std.sys.Process.self_path()?)?)?.exit_code(),
         .Inbox => inbox(home)?,
         .Back { id, file } => back(home, id, file)?,
         .Stdio => {
@@ -128,14 +128,10 @@ priv fn run(command: Hako) -> u8
 priv fn send(home: str, file: str, to: str) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
-    let device = open_home(home)?
-    let peer = find_peer(home, to)?
     let program = std.sys.Process.self_path()?
     let e = save(home, to, file)?
     say("Saved ${summary(e.item)}")
-    // Contacting the peer read above would skip an item for any other device without a word.
-    if e.item.to != peer.id { fail Problem { text: "$to was enrolled again just now. Run \"hako sync\" to send it" } }
-    let t = contact(home, device, peer, peer_command(program, peer)?, .Some(e.item.id.clone()), PATIENCE_NS)?
+    let t = finish(home, deliver(home, program, e.item.id)?)?
     if t.waiting { say("Run \"hako sync\" to try again. Expires ${day_text(e.item.expires)}") }
     t.exit_code()
 }
@@ -160,10 +156,13 @@ priv fn status(home: str) -> u8
     let sent = list_entries(home, .Out)?
     let received = list_entries(home, .In)?
     if sent.entries.is_empty() && received.entries.is_empty() { say("${device.name} has no items yet") }
-    let tally = Tally {}
+    let failed = false
     for e in sent.entries {
         let to = e.item.to_name
-        let .Some(known) = readable_state(home, e.item, mut tally) else { continue }
+        let .Ok(known) = readable_state(home, e.item) else {
+            failed = true
+            continue
+        }
         let state = match known {
             .Delivered => if e.item.reply_to is .Some(_) { "collected" } else { "delivered" }
             .Refused(reason) => "refused: $reason"
@@ -186,7 +185,7 @@ priv fn status(home: str) -> u8
         say("${summary(e.item)}  from ${e.item.from_name}  received${answers(home, e.item)}")
     }
     let code = report_damaged(sent, received)
-    if tally.failed { 1 } else { code }
+    if failed { 1 } else { code }
 }
 
 /// Names the item a reply belongs to, when this device still has it.
