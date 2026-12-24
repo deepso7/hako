@@ -21,6 +21,7 @@ test "a separate program sends and collects without printing" {
             let status = run(hako, "$root/desk", [])?
             assert status.status is .Code(0)
             assert status.stdout.contains("  question  8 B  to box  delivered")
+            assert status.stdout.contains("  later  5 B  to box  delivered")
             assert status.stdout.contains("  answer  6 B  from box  received, reply to question")
         }?
     }

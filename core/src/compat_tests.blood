@@ -142,7 +142,7 @@ test "new folders keep the names old programs look for" {
         assert has_fields(item, r#"{"v":1,"from_name":"desk","to":"22222222-2222-4222-8222-222222222222","to_name":"box","name":"crash.log","size":5,"sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824","created":"1970-01-01T00:00:00Z","reply_to":null}"#)?
         assert std.sys.Fs.read_text("/desk/out/$id/file/crash.log")? == "hello"
 
-        note_attempt("/desk", id, true, "lost contact")?
+        let _ = note_attempt("/desk", id, true, "lost contact")?
         assert has_fields(
             std.sys.Fs.read_text("/desk/out/$id/attempt.json")?, r#"{"v":1,"offered":true,"error":"lost contact"}"#,
         )?
@@ -273,7 +273,9 @@ test "an old box can receive, hand over and be told" {
             let peer = find_peer("$root/desk", "box")?
             // A fixed clock, so the item never expires.
             provide { std.sys.Clock.Fixed, Report.Silent } {
-                assert contact("$root/desk", device, peer, old_box, .None, 5_000_000_000)?.exit_code() == 0
+                let report = SyncReport {}
+                contact("$root/desk", device, peer, old_box, 5_000_000_000, mut report)?
+                assert report.tally.exit_code() == 0
             }
 
             let asked = std.sys.Fs.read_text("$root/asked")?.trim().lines()
