@@ -1,0 +1,122 @@
+namespace hakod
+
+// What the daemon makes of one sync: the lines worth logging, and how long to wait.
+
+/// Seconds between syncs.
+@derive(Copy)
+pub struct Pace {
+    pub every: u64
+    /// The longest wait while syncs keep failing.
+    pub longest: u64
+}
+
+/// The wait after a sync that followed a wait of `last` seconds.
+pub fn Pace.next(pace: Pace, last: u64, troubled: bool) -> u64 {
+    if !troubled { return pace.every }
+    if last >= pace.longest / 2 { pace.longest } else { last * 2 }
+}
+
+/// Whether trying again soon would only repeat work that keeps failing. A peer that cannot be reached
+/// does not slow down the others, but content that is sent again and again does.
+pub fn is_troubled(r: hako.SyncReport) -> bool {
+    let (reached, unreached, wasted) = (false, false, false)
+    for p in r.peers {
+        match p.outcome {
+            .Finished => reached = true
+            .NoContact(.Lost { .. }) => wasted = true
+            .NoContact { .. } => unreached = true
+            .NotContacted | .BadRecord { .. } => {}
+        }
+    }
+    for s in r.sent {
+        match s.outcome {
+            .Delivered => return false
+            .Waiting(.NotConfirmed { .. }) | .Unknown(.NotConfirmed { .. }) => wasted = true
+            _ => {}
+        }
+    }
+    for reply in r.replies {
+        match reply.outcome {
+            .Received { .. } => return false
+            .Failed { .. } => wasted = true
+            .AlreadyHere { .. } | .Expired { .. } => {}
+        }
+    }
+    wasted || (unreached && !reached)
+}
+
+/// One line for each thing the sync learned. Expired items are left out: every report lists them
+/// again, and telling the user is up to the `hako` command. `elsewhere` has the peers that only another
+/// program can reach.
+pub fn describe(r: hako.SyncReport, elsewhere: Vec<hako.Peer>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in r.peers {
+        match p.outcome {
+            .Finished => out.push("in contact with ${p.name}")
+            .NoContact(trouble) => out.push(trouble.text(p.name))
+            .BadRecord(reason) => out.push(skipped_text(p.name, reason, elsewhere))
+            .NotContacted => {}
+        }
+    }
+    for s in r.sent {
+        let what = label(s.item)
+        let to = s.item.to_name
+        let foreign = elsewhere.any({ p => p.id == s.item.to })
+        match s.outcome {
+            .Delivered => out.push("delivered $what to $to")
+            .Refused(reason) => out.push("$to refused $what: $reason")
+            .Waiting(why) => if held_text(why, to, foreign) is .Some(text) { out.push("$what is waiting: $text") }
+            .Unknown(why) => if held_text(why, to, foreign) is .Some(text) { out.push("$what may have arrived: $text") }
+            .LocalFailure(reason) => out.push("trouble with $what on this device: $reason")
+            .Expired { .. } => {}
+        }
+    }
+    for reply in r.replies {
+        match reply.outcome {
+            .Received { item, original, path } => {
+                out.push("received ${label(item)} from ${reply.peer}, reply to ${original.name}: $path")
+            }
+            .AlreadyHere { item, .. } => out.push("confirmed ${label(item)} to ${reply.peer}")
+            .Failed { id, reason } => out.push("did not get reply ${hako.short_id(id)} from ${reply.peer}: $reason")
+            .Expired { .. } => {}
+        }
+    }
+    for d in r.damaged { out.push("damaged item ${hako.short_id(d.id)}: ${d.reason}") }
+    out
+}
+
+/// The lines that the sync before did not have, so that lasting trouble is logged once.
+pub fn news(before: Vec<str>, now: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in now {
+        if !before.contains(line) { out.push(line.clone()) }
+    }
+    out
+}
+
+priv fn label(item: hako.Item) -> str { "${hako.short_id(item.id)} ${item.name}" }
+
+/// Whether a peer's transport is one that `hakod` does not have, and not just a damaged record.
+pub fn is_foreign(transport: str) -> bool {
+    transport != "local" && transport != "ssh" && hako.is_device_name(transport)
+}
+
+priv fn skipped_text(name: str, reason: str, elsewhere: Vec<hako.Peer>) -> str {
+    for p in elsewhere {
+        if p.name == name {
+            return "leaving $name to the program that connects to it: hakod has no \"${p.transport}\" transport"
+        }
+    }
+    "skipped $name: $reason"
+}
+
+/// `.None` when the peer's own line already says why.
+priv fn held_text(why: hako.Held, to: str, foreign: bool) -> Option<str> {
+    match why {
+        .NoContact => .None
+        .NotEnrolled if foreign => .Some("only the program that connects to $to can send it")
+        .NotEnrolled => .Some("$to is not enrolled or was skipped")
+        .NotAllowed => .Some("sending to $to is not allowed")
+        .NotConfirmed(reason) => .Some("$to did not confirm it ($reason)")
+    }
+}

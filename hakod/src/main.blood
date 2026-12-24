@@ -1,0 +1,177 @@
+namespace hakod
+
+priv const DAY: u64 = 86_400
+/// How long a sync that was cut short may take to end, for example while the disk hangs. Exiting
+/// anyway is safe, as after a crash: the next sync settles it.
+priv const GRACE_NS: u64 = 10_000_000_000
+
+/// Keeps one Hako folder in sync with the devices it has enrolled, until it is stopped.
+@derive(cli.Command)
+@cli.Command(
+    name: "hakod", version: "0.1.0", about: "Sends and collects for one Hako folder until you stop it",
+    after_help: "The folder is $$HAKO_HOME, or ~/.local/share/hako. Stop it with Ctrl-C or SIGTERM.",
+)
+pub struct Hakod {
+    /// Seconds between syncs [default: 30]
+    @cli.Command(value_name: "SECONDS")
+    every: Option<u64>
+    /// The longest wait in seconds while syncs keep failing [default: 600, or --every if longer]
+    @cli.Command(value_name: "SECONDS")
+    longest: Option<u64>
+    /// The hako program to use [default: the one beside hakod]
+    @cli.Command(value_name: "PATH", complete: "files")
+    hako: Option<str>
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    std.sys.Process.ignore_sigpipe()
+    cli.run<Hakod> { args =>
+        let every = args.every ?? 30
+        let longest = args.longest ?? std.num.max(600, every)
+        if every == 0 || longest < every || longest > DAY {
+            complain("--every must be at least 1, and --longest from that up to $DAY")
+            return 2
+        }
+        try {
+            let (home, program) = (home_path()?, args.hako ?? program_beside()?)
+            provide { std.sys.Signals.Live, std.tasks.PoolTasks } { run(home, program, Pace { every, longest })? }
+            0
+        } catch {
+            hako.Problem { text, .. } => {
+                complain(text)
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                complain("${hako.printable(path)}: ${kind.message()}")
+                1
+            }
+        }
+    }
+}
+
+priv fn home_path() -> str needs { std.sys.Env } fails { hako.Problem } {
+    if std.sys.Env.var("HAKO_HOME") is .Some(path) && !path.is_empty() { return path.clone() }
+    let .Some(user) = std.sys.home_dir() else { fail hako.Problem { text: "HOME is not set" } }
+    "$user/.local/share/hako"
+}
+
+priv fn program_beside() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    std.path.join(std.path.parent(std.sys.Process.self_path()?) ?? "", "hako")
+}
+
+/// Holds the folder's daemon lock for as long as it runs. The system frees it however the process
+/// ends. It is not the library's own `lock`, which is only for short changes.
+priv fn run(home: str, program: str, pace: Pace)
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+    }
+    fails { std.sys.IoError, hako.Problem } {
+    let device = hako.open_home(home)?
+    let path = std.path.OsPath.from_str("$home/hakod.lock")
+    let lock = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 384)?
+    defer std.sys.Fs.close_quiet(move lock)
+    try {
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => {
+            fail hako.Problem { code: .Conflict, text: "another hakod is already running for $home" }
+        }
+        e => fail e
+    }
+
+    // Opened before any other thread starts, so that no thread is ended by these signals.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.SignalWatcher.close(move signals)?
+    say("syncing ${device.name} at $home every ${pace.every} s")
+    sync_until_stopped(home, program, pace, signals)?
+    say("stopped")
+}
+
+priv fn sync_until_stopped(home: str, program: str, pace: Pace, signals: std.sys.SignalWatcher)
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+    }
+    fails { std.sys.IoError } {
+    let ended = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ended)
+    scope {
+        let work = fork {
+            sync_for_ever(home, program, pace)
+            ended.notify_all()
+        }
+        let trouble: Option<std.sys.IoError> = try {
+            while std.sys.Signals.wait(signals, .None)?.is_none() {}
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        // Wakes a wait between syncs, and cuts short a contact that is under way.
+        std.tasks.scope_token().cancel()
+        if !ended.wait_timeout(GRACE_NS) {
+            say("stopped during a sync; the next one settles it")
+            std.sys.Process.exit(if trouble.is_some() { 1 } else { 0 })
+        }
+        std.tasks.Task.join_ok(move work)
+        if trouble is .Some(e) { fail e.clone() }
+    }
+}
+
+/// One sync at a time, until the task is cancelled.
+priv fn sync_for_ever(home: str, program: str, pace: Pace)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let before: Vec<str> = []
+    let wait = pace.every
+    while true {
+        let (lines, troubled) = sync_once(home, program)
+        if std.tasks.scope_cancelled() { return }
+        for line in news(before, lines) { say(line) }
+        before = lines
+        wait = pace.next(wait, troubled)
+        try {
+            std.tasks.sleep(std.time.seconds(wait.to_i64()))?
+        } catch {
+            std.tasks.Cancelled { .. } => return
+        }
+    }
+}
+
+priv fn sync_once(home: str, program: str) -> (Vec<str>, bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    provide { hako.Report.Silent } {
+        try {
+            let report = hako.sync_all(home, program)?
+            (describe(report, reached_otherwise(home, report)), is_troubled(report))
+        } catch {
+            hako.Problem { text, .. } => (["sync failed: $text"], true)
+            std.sys.IoError { kind, path } => (["sync failed: ${hako.printable(path)}: ${kind.message()}"], true)
+        }
+    }
+}
+
+/// The peers that were passed over only because another program connects to them. Their records are
+/// good, so the log must not read as if they need repair.
+priv fn reached_otherwise(home: str, r: hako.SyncReport) -> Vec<hako.Peer> needs { std.sys.Fs } {
+    let out: Vec<hako.Peer> = []
+    for p in r.peers {
+        if !(p.outcome is .BadRecord { .. }) { continue }
+        let found: Option<hako.Peer> = try {
+            hako.read_peer(home, p.name)?
+        } catch {
+            hako.Problem { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        if found is .Some(peer) && is_foreign(peer.transport) { out.push(peer.clone()) }
+    }
+    out
+}
+
+/// Syncing matters more than the log when its reader has gone away.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$line\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => complain("could not write to the log: ${kind.message()}")
+    }
+}
+
+priv fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("hakod: $line") }

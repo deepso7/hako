@@ -1,0 +1,7 @@
+Package {
+    name: "hakod.testkit"
+    version: "0.1.0"
+    entry: "hakod.testkit.main"
+    src: "src"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Scheduler]
+}

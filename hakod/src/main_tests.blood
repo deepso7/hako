@@ -1,0 +1,305 @@
+namespace hakod
+
+// These run the built programs, so build them first, all three into build/.
+
+priv const TERM: i32 = 15
+priv const KILL: i32 = 9
+
+/// The program that `variable` names, or the one in the workspace's `build`.
+priv fn program(name: str, variable: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var(variable) ?? "build/$name"
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => "missing: build $name first" }
+}
+
+priv fn testkit() -> str needs { std.sys.Env, std.sys.Fs } { program("hakod-testkit", "HAKOD_TESTKIT_BIN") }
+
+priv fn hako_program() -> str needs { std.sys.Env, std.sys.Fs } { program("hako", "HAKO_BIN") }
+
+/// Starts the daemon with quick syncs. Everything it prints is added to `$root/log`. A failed
+/// assertion ends the test process without any cleanup, so a watcher ends the daemon then.
+priv fn start(root: str, home: str, hako_path: str) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(testkit())
+    for a in ["watch", program("hakod", "HAKOD_BIN")] { std.sys.arg(mut cmd, a) }
+    for a in ["--every", "1", "--longest", "2", "--hako", hako_path.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["HAKO_HOME=$home"])
+    let options = std.sys.SpawnOptions {
+        stdout: .File { path: "$root/log", append: true }, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped()
+    }
+    std.sys.spawn_io(cmd, options)?
+}
+
+/// Sends `signal` and answers how the daemon exited, or `.None` when it still runs after `seconds`.
+priv fn stop(mut c: std.sys.IoChild, signal: i32, seconds: u64) -> Option<std.sys.Exit>
+    fails { std.sys.IoError } {
+    c.write_all("$signal\n")?
+    c.wait_within(seconds * 1_000_000_000)?
+}
+
+/// Ends the daemon if it still runs. Killing the watcher first would leave the daemon behind.
+priv fn finish(move c: std.sys.IoChild) needs { std.sys.Process } {
+    c.close_stdin()
+    let _ = try c.wait_within(5_000_000_000)
+    std.sys.IoChild.abort(move c)
+}
+
+priv fn log(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("$root/log")?
+}
+
+/// Tries `ready` for up to a minute.
+@inline
+priv fn soon(ready: () -> bool fails E) -> bool needs { std.sys.Clock } fails { std.sys.IoError, E } {
+    for _ in 0..1200 {
+        if ready()? { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Sets up `desk` and `box` under `root` and enrols the box, all through the library.
+priv fn pair(root: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, hako.Problem } {
+    let _ = hako.init_home("$root/desk", "desk")?
+    let _ = hako.init_home("$root/box", "box")?
+    let target = hako.Target { name: "box", place: .Local("$root/box"), send: true, back: true }
+    provide { hako.Report.Silent } { hako.enrol("$root/desk", hako.probe("$root/desk", hako_program(), target)?)? }
+}
+
+priv fn save(root: str, name: str) -> hako.Item
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    std.sys.Fs.write("$root/$name", std.bytes.of_str("content of $name"))?
+    hako.save("$root/desk", "box", "$root/$name")?.item
+}
+
+priv fn is_delivered(home: str, item: hako.Item) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    hako.item_state(home, item)? is .Delivered
+}
+
+/// Whether the process whose ID is in the file `path` still exists.
+priv fn is_running(path: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let pid = std.num.parse_u64(std.sys.Fs.read_text(path)?.trim())?
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// What the testkit's `hako` answers: it is the box, and ready for the content of `item`.
+priv fn write_ready(root: str, item: hako.Item) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hello = hako.to_line(hako.Answer { v: hako.PROTOCOL, op: "hello", id: item.to.clone(), name: "box" })
+    let ready = hako.to_line(hako.Answer { op: "ready", id: item.id.clone() })
+    std.sys.Fs.write("$root/box.says", std.bytes.of_str("$hello$ready"))?
+}
+
+test "files and replies make the round trip with nobody running a sync" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let daemon = start(root, "$root/desk", hako_program())?
+            defer finish(move daemon)
+            for name in ["first", "second"] {
+                // Saving contacts nobody, so only the daemon can move these.
+                let item = save(root, name)?
+                assert soon() { is_delivered("$root/desk", item)? }?
+                std.sys.Fs.write("$root/answer", std.bytes.of_str("answer to $name"))?
+                let reply = hako.save_reply("$root/box", item.id, "$root/answer")?.item
+                assert soon() { is_delivered("$root/box", reply)? }?
+                let got = hako.find_received("$root/desk", reply.id)?.item
+                assert got.reply_to is .Some(id) && id == item.id
+                assert std.sys.Fs.read_text(hako.item_file("$root/desk", .In, got))? == "answer to $name"
+            }
+            assert hako.list_entries("$root/box", .In)?.entries.len() == 2
+            assert hako.list_entries("$root/desk", .In)?.entries.len() == 2
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+            assert log(root)?.ends_with("\nstopped\n")
+        }?
+    }
+}
+
+test "a box that was away gets its item once it is back" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            std.sys.Fs.rename("$root/box", "$root/away")?
+            let item = save(root, "late")?
+            let daemon = start(root, "$root/desk", hako_program())?
+            defer finish(move daemon)
+            assert soon() { log(root)?.contains("could not reach box") }?
+            // Long enough for more tries, which say nothing new.
+            std.sys.Clock.sleep(std.time.seconds(4))
+            assert log(root)?.split("could not reach box").len() == 2
+            assert hako.item_state("$root/desk", item)? is .Waiting { .. }
+            assert !std.sys.Fs.exists("$root/box")?
+
+            std.sys.Fs.rename("$root/away", "$root/box")?
+            assert soon() { is_delivered("$root/desk", item)? }?
+            assert soon() { log(root)?.contains("in contact with box\ndelivered ${hako.short_id(item.id)} late to box\n") }?
+            assert hako.list_entries("$root/box", .In)?.entries.len() == 1
+        }?
+    }
+}
+
+test "one daemon runs for each folder, whatever it is called" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let first = start(root, "$root/desk", hako_program())?
+            defer finish(move first)
+            assert soon() { log(root)?.contains("in contact with box") }?
+            std.sys.Fs.symlink("$root/desk", "$root/alias")?
+            for home in ["$root/desk", "$root/desk/", "$root/alias"] {
+                assert std.sys.IoChild.wait(move start(root, home, hako_program())?)? is .Code(1)
+                assert log(root)?.ends_with("hakod: another hakod is already running for $home\n")
+            }
+            // Another folder is free, and the first daemon was not disturbed.
+            let other = start(root, "$root/box", hako_program())?
+            defer finish(move other)
+            assert soon() { log(root)?.contains("syncing box at ") }?
+            let still = save(root, "still")?
+            assert soon() { is_delivered("$root/desk", still)? }?
+
+            // Even a killed daemon leaves the folder free for the next one.
+            assert stop(mut first, KILL, 5)? is .Some(_)
+            assert std.sys.Fs.stat("$root/desk/hakod.lock")?.mode % 512 == 384
+            let item = save(root, "after")?
+            let next = start(root, "$root/desk", hako_program())?
+            defer finish(move next)
+            assert soon() { is_delivered("$root/desk", item)? }?
+        }?
+    }
+}
+
+test "stopping does not wait for a silent box, and leaves no process behind" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let item = save(root, "f")?
+            let daemon = start(root, "$root/desk", testkit())?
+            defer finish(move daemon)
+            assert soon() { std.sys.Fs.exists("$root/box.pid")? }?
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+            assert !is_running("$root/box.pid")?
+            assert hako.item_state("$root/desk", item)? is .Waiting { .. }
+
+            let next = start(root, "$root/desk", hako_program())?
+            defer finish(move next)
+            assert soon() { is_delivered("$root/desk", item)? }?
+        }?
+    }
+}
+
+test "stopping does not wait for a box that takes no more of a file" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            std.sys.Fs.write("$root/f", std.rand.stream_bytes(1, 1_000_000))?
+            let item = hako.save("$root/desk", "box", "$root/f")?.item
+            write_ready(root, item)?
+            let daemon = start(root, "$root/desk", testkit())?
+            defer finish(move daemon)
+            assert soon() { hako.item_state("$root/desk", item)? is .Unknown { .. } }?
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+            assert !is_running("$root/box.pid")?
+            assert !log(root)?.contains("stopped during a sync")
+
+            let next = start(root, "$root/desk", hako_program())?
+            defer finish(move next)
+            assert soon() { is_delivered("$root/desk", item)? }?
+            assert hako.list_entries("$root/box", .In)?.entries.len() == 1
+        }?
+    }
+}
+
+test "stopping has a time limit when a sync cannot be cut short" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let item = save(root, "f")?
+            write_ready(root, item)?
+            // The library waits without a limit for this lock, before it sends any content.
+            let lock = std.sys.Fs.open("$root/desk/lock", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .Exclusive)?
+            let daemon = start(root, "$root/desk", testkit())?
+            defer finish(move daemon)
+            assert soon() { std.sys.Fs.exists("$root/box.pid")? }?
+            std.sys.Clock.sleep(std.time.millis(500))
+            assert stop(mut daemon, TERM, 20)? is .Some(.Code(0))
+            assert log(root)?.ends_with("\nstopped during a sync; the next one settles it\n")
+            assert hako.item_state("$root/desk", item)? is .Waiting { .. }
+            std.sys.Fs.lock(lock, .Unlock)?
+
+            let next = start(root, "$root/desk", hako_program())?
+            defer finish(move next)
+            assert soon() { is_delivered("$root/desk", item)? }?
+        }?
+    }
+}
+
+test "the command still tells its user about expired items" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            // Saved in 1970, so it is long past its week.
+            provide { std.sys.Clock.Fixed } { let _ = save(root, "old")? }
+            let daemon = start(root, "$root/desk", hako_program())?
+            defer finish(move daemon)
+            assert soon() { log(root)?.contains("in contact with box") }?
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+            assert !log(root)?.contains("old")
+            assert !std.sys.Fs.exists("$root/desk/notices")?
+            let cmd = std.sys.command(hako_program())
+            std.sys.arg(mut cmd, "sync")
+            cmd.env = .Some(["HAKO_HOME=$root/desk"])
+            let told = std.sys.IoChild.close(move std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)?
+            assert told.status is .Code(1) && told.stdout.contains("old expired before box confirmed it")
+        }?
+    }
+}
+
+test "a peer that needs another program is left alone, and the others are synced" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let far = hako.init_home("$root/far", "far")?
+            let place = hako.Place.Other { transport: "example.relay", address: "somewhere" }
+            let target = hako.Target { name: "far", place, send: true, back: true }
+            hako.enrol("$root/desk", hako.Probed { target, id: far.id.clone(), device_name: "far", unsettled: .Ok(0) })?
+            let record = std.sys.Fs.read("$root/desk/peers/far.json")?
+            std.sys.Fs.write("$root/note", b"note")?
+            let held = hako.save("$root/desk", "far", "$root/note")?.item
+            let item = save(root, "f")?
+            let daemon = start(root, "$root/desk", hako_program())?
+            defer finish(move daemon)
+            assert soon() { is_delivered("$root/desk", item)? }?
+            // Long enough for more syncs, which say nothing new.
+            std.sys.Clock.sleep(std.time.seconds(3))
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+            let text = log(root)?
+            assert text.split("leaving far to the program that connects to it").len() == 2
+            assert text.split("${hako.short_id(held.id)} note is waiting: only the program").len() == 2
+            assert !text.contains("skipped") && !text.contains("nrol")
+            assert hako.item_state("$root/desk", held)? is .Waiting { .. }
+            assert std.sys.Fs.read("$root/desk/peers/far.json")? == record
+        }?
+    }
+}
+
+test "a folder that is not set up is refused and left alone" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            std.sys.Fs.create_dir_mode("$root/empty", 448)?
+            for home in ["$root/empty", "$root/none"] {
+                assert std.sys.IoChild.wait(move start(root, home, hako_program())?)? is .Code(1)
+                assert log(root)?.ends_with("hakod: there is no Hako folder at $home\n")
+            }
+            assert std.sys.Fs.list("$root/empty")?.is_empty() && !std.sys.Fs.exists("$root/none")?
+        }?
+    }
+}

@@ -69,6 +69,23 @@ hako peer add box --ssh box --remote-dir /home/you/hako-trial --allow send,retur
 
 On the box, use the same `HAKO_HOME` for `inbox` and `back`. The folder must be an absolute path of letters, digits, `.`, `_`, `-` and `/`. To remove the trial, run `hako peer remove box` on the desk and delete the folder.
 
+## Sync by itself
+
+`hakod` sends what is unsettled and collects replies until you stop it, so nobody has to run `hako sync`. Run it on the desk, the side that connects. The box needs nothing new.
+
+```sh
+blood build hakod.main -o build/hakod
+build/hakod
+```
+
+- **It stays in the terminal.** Stop it with Ctrl-C or `SIGTERM`. It does not install itself, start at login or listen for connections, and it only contacts devices you have enrolled.
+- **It syncs every 30 seconds,** or every `--every SECONDS`. While syncs keep failing, the wait doubles up to 10 minutes, or `--longest SECONDS`. One device that is off does not slow down the others while another one answers.
+- **One runs for each Hako folder.** A second one exits `1`. You can still use `hako` meanwhile.
+- **Stopping is quick and safe.** A transfer under way is cut short, and the next sync settles it. If something else holds it up, such as a disk that hangs, it exits after 10 seconds anyway.
+- **It logs a lasting problem once,** not on every try. It never mentions expired items: `hako` lists them, and `hako sync` still tells you once.
+- **It connects to local folders and over SSH only.** A device that another program enrolled over a connection of its own stays enrolled, and `hakod` logs once that it leaves the device to that program.
+- **It uses the `hako` program beside it** for a folder on this machine, or the one named by `--hako PATH`.
+
 ## Trust
 
 - **SSH proves which machine answered.** Hako refuses host keys that you haven't accepted, or that have changed. It also checks that the Hako folder has the ID you enrolled, before sending any file or file name.
@@ -106,7 +123,7 @@ On the box, use the same `HAKO_HOME` for `inbox` and `back`. The folder must be 
 - **The desk is not told about a reply the box cannot read.** If the box's record or receipt for a reply is damaged, the box leaves that reply out and `hako sync` can still exit `0`. Run `hako` on the box to see it.
 - **Received files are inert.** They are never opened or run, and are saved without execute permission.
 - **One regular file per item, up to 100 MiB.** No folders yet.
-- **Nothing happens in the background.** Items move only when you run `send` or `sync`.
+- **Nothing happens in the background** unless you leave `hakod` running. Otherwise items move only when you run `send` or `sync`.
 - **Undelivered items expire after 7 days.** Your copy is kept. `hako sync` says so once, after everything else it prints, and exits `1` that time. For a device that is not enrolled, it says so once the device is back. If Hako cannot save that it told you, `hako sync` still delivers and collects first, then prints the storage error and exits `1`. A later sync tells you.
 - **Nothing is cleaned up yet.** Each side keeps its own copy of every item, so disk use only grows.
 - **Slow links need patience.** Over SSH, Hako waits up to 5 minutes for the box to confirm a file after sending its last byte.
@@ -121,12 +138,14 @@ All source, including the tests, is Blood.
 blood check
 blood lint
 blood build hako.main -o build/hako
+blood build hakod.main -o build/hakod
+blood build hakod.testkit.main -o build/hakod-testkit
 blood test --timeout 240
 ```
 
 The longer timeout matters on macOS, where flushing to disk is slower and Blood's 30-second default is too short for some tests.
 
-Build before testing: some tests run `build/hako`, or the program named by `$HAKO_BIN`. They also use `cat`, `pkill`, `sh`, `sleep` and `tail`, and need about 1 GB in `$TMPDIR`. A simulated disk covers write errors, a full disk and power cuts. The tests check the `ssh` command and run its remote half in a local shell, but they do not connect over SSH.
+Build before testing: some tests run these three programs, or the ones named by `$HAKO_BIN`, `$HAKOD_BIN` and `$HAKOD_TESTKIT_BIN`. They also use `cat`, `pkill`, `sh`, `sleep` and `tail`, and need about 1 GB in `$TMPDIR`. A simulated disk covers write errors, a full disk and power cuts. The tests check the `ssh` command and run its remote half in a local shell, but they do not connect over SSH.
 
 The rules, the folder and the conversation are a library, `hako`, in `core/`. The command is a separate package, `hako.cli`, at the root. It adds the arguments, the text and the exit codes. The library never prints: it tells typed events, and `Stdio` is not among its permissions.
 
@@ -150,7 +169,16 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `finish.blood` | News of expired items, told once, and the exit code |
 | `main.blood` | Commands and their output |
 
-Tests that run the built program are in `src/`; the library's own are in `core/src/`.
+`hakod` is a third package, in `hakod/`. It uses only the library, never the command's code.
+
+| File in `hakod/src/` | Holds |
+|---|---|
+| `round.blood` | What to log about a sync, and how long to wait for the next one |
+| `main.blood` | The options, the lock, the loop and stopping |
+
+`hakod/testkit/` is a program for those tests only. It ends a daemon whose test died, and stands in for a `hako` that hangs.
+
+Tests that run a built program are in `src/` and `hakod/src/`; the library's own are in `core/src/`.
 
 Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. It also does the first two over a connection of its own, without starting a process. To run it on the current commit, from this folder after a build:
 
@@ -186,7 +214,7 @@ To reach a device without starting a program, provide a `Transport` and use the 
 
 - **Prove who is on the other end, in both directions.** `serve` trusts the ID a desk gives, and the desk can only compare the box's ID with the enrolled one. Over SSH, the SSH login and host key prove the rest. Hako adds no encryption or sign-in to a connection of yours.
 - **Give up in time.** `open` limits its own wait, and reading and writing are told how long to wait. `Connection` is not told, so end it when the desk is gone.
-- **Sync such devices yourself.** The `hako` command and `sync_all` pass over them as records they cannot use, and `hako sync` exits `1`. In the same way, your transport's `check` decides which records it takes.
+- **Sync such devices yourself.** The `hako` command, `hakod` and `sync_all` pass over them as records they cannot use, and `hako sync` exits `1`. In the same way, your transport's `check` decides which records it takes.
 
 `outside/src/memory.blood` is a small example, with both sides in one program.
 

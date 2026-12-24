@@ -1,0 +1,80 @@
+namespace hakod.testkit
+
+// A program for hakod's tests only. `watch PROGRAM ARGS` keeps a program from outliving its test, and
+// `stdio` stands in for a `hako` that answers a little and then hangs.
+
+pub fn main() -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "stdio" {
+        hang(std.sys.Env.var("HAKO_HOME") ?? "")?
+        return 0
+    }
+    if args.len() < 2 || args[0] != "watch" {
+        std.sys.Stdio.eprintln("usage: hakod-testkit watch PROGRAM [ARGS] | stdio")
+        return 2
+    }
+    let cmd = std.sys.command(args[1])
+    for a in args.slice(2, args.len()) { std.sys.arg(mut cmd, a) }
+    provide { std.tasks.PoolTasks } { watch(cmd)? }
+}
+
+/// Runs `cmd` and exits as it does. Each line of standard input is the number of a signal to send it.
+/// At the end of input it is killed, and the system ends the input however the test process ends.
+priv fn watch(cmd: std.sys.Command) -> u8
+    needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, ..std.sys.SpawnOptions.piped() }
+    let c = std.sys.spawn_io(cmd, options)?
+    let pid = c.pid().to_u64()
+    scope {
+        let relay = fork { relay_signals(pid) }
+        let exit = try std.sys.IoChild.wait(move c)
+        // The relay may still be waiting for input, so this does not return through the scope.
+        std.sys.Process.exit(match exit {
+            .Ok(.Code(n)) => n
+            .Ok(.Signal(n)) => 128 + n
+            _ => 255
+        })
+        std.tasks.Task.join_ok(move relay)
+    }
+    255
+}
+
+priv fn relay_signals(pid: u64) needs { std.sys.Process, std.sys.Stdio } {
+    let typed = std.bytes.Bytes.new()
+    while true {
+        typed.clear()
+        let n = try { std.sys.Stdio.read_in(mut typed)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        let signal = try {
+            std.num.parse_i64(typed.to_str()?.trim())?
+        } catch {
+            std.Malformed { .. } => break
+            std.Overflow { .. } => break
+        }
+        send(pid, signal.to_i32())
+    }
+    send(pid, 9)
+}
+
+priv fn send(pid: u64, signal: i32) needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        std.sys.Process.kill(pid, signal)?
+    } catch {
+        std.os.Errno { code } => std.sys.Stdio.eprintln("hakod-testkit: could not signal $pid: error $code")
+    }
+}
+
+/// Saves its process ID in `HOME.pid`, answers what `HOME.says` holds, and then neither reads nor
+/// answers. Ends within half a minute, or as soon as `HOME.pid` is gone.
+priv fn hang(home: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.write("$home.new", std.bytes.of_str("${std.sys.Process.pid()}"))?
+    std.sys.Fs.rename("$home.new", "$home.pid")?
+    if std.sys.Fs.exists("$home.says")? { std.sys.Stdio.write_out(std.sys.Fs.read("$home.says")?)? }
+    for _ in 0..600 {
+        if !std.sys.Fs.exists("$home.pid")? { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
