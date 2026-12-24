@@ -69,17 +69,19 @@ pub enum PeerCommand {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     std.sys.Process.ignore_sigpipe()
-    cli.run<Hako> { command =>
-        try {
-            run(command)?
-        } catch {
-            Problem { text } => {
-                complain(text)
-                1
-            }
-            std.sys.IoError { kind, path } => {
-                complain("${printable(path)}: ${storage_reason(kind)}")
-                1
+    provide { Report.Print } {
+        cli.run<Hako> { command =>
+            try {
+                run(command)?
+            } catch {
+                Problem { text } => {
+                    complain(text)
+                    1
+                }
+                std.sys.IoError { kind, path } => {
+                    complain("${printable(path)}: ${storage_reason(kind)}")
+                    1
+                }
             }
         }
     }
@@ -94,7 +96,7 @@ priv fn home_path() -> str needs { std.sys.Env } fails { Problem } {
 }
 
 priv fn run(command: Hako) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
     let home = home_path()?
     match command {
@@ -124,13 +126,12 @@ priv fn run(command: Hako) -> u8
 }
 
 priv fn send(home: str, file: str, to: str) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     let peer = find_peer(home, to)?
-    if !peer.send { fail Problem { text: "sending to ${peer.name} is not allowed. Nothing was saved" } }
     let program = std.sys.Process.self_path()?
-    let e = save_outgoing(home, device, file, peer.id, peer.name, .None)?
+    let e = save_for_peer(home, device, peer, file)?
     say("Saved ${summary(e.item)}")
     let t = contact(home, device, peer, peer_command(program, peer)?, .Some(e.item.id.clone()), PATIENCE_NS)?
     if t.waiting { say("Run \"hako sync\" to try again. Expires ${day_text(e.item.expires)}") }
@@ -141,8 +142,7 @@ priv fn back(home: str, id: str, file: str) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     let original = find_received(home, id)?.item
-    if original.reply_to is .Some(_) { fail Problem { text: "${original.name} is itself a reply" } }
-    let e = save_outgoing(home, device, file, original.from, original.from_name, .Some(original.id.clone()))?
+    let e = save_reply(home, device, original, file)?
     say("Saved ${summary(e.item)}, reply to ${original.name}")
     say("Waiting for ${original.from_name} to collect it")
     0
@@ -208,15 +208,15 @@ priv fn inbox(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.s
 }
 
 priv fn report_damaged(a: Listing, b: Listing) -> u8 needs { std.sys.Stdio } {
-    for text in a.damaged { complain("damaged item $text") }
-    for text in b.damaged { complain("damaged item $text") }
+    for d in a.damaged { complain_damaged(d.id, d.reason) }
+    for d in b.damaged { complain_damaged(d.id, d.reason) }
     if a.damaged.is_empty() && b.damaged.is_empty() { 0 } else { 1 }
 }
 
 priv fn peer_add(
     home: str, name: str, local: Option<str>, ssh: Option<str>, remote_dir: Option<str>, allow: Vec<str>,
 ) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     if !is_device_name(name) {
@@ -260,32 +260,16 @@ priv fn peer_add(
         complain("say where it is: --ssh HOST or --local PATH")
         return 2
     }
-    let cmd = peer_command(std.sys.Process.self_path()?, candidate)?
-    let link = Link { buf: std.bytes.Bytes.new(), patience_ns: PATIENCE_NS, receipt_ns: PATIENCE_NS }
-    let tally = Tally {}
-    let hello = try {
-        converse(cmd, device, "", .None, mut link, mut tally)?
-    } catch {
-        Lost { reason } => fail Problem { text: "could not reach $name ($reason). Nothing was enrolled" }
-    }
-    if hello.id == device.id { fail Problem { text: "that is this device's own folder" } }
-    let peer = Peer { id: hello.id.clone(), ..candidate }
-    say("${hello.name} answered with ID ${hello.id}")
-    let resumed: u64 = 0
-    for e in list_entries(home, .Out)?.entries {
-        if e.item.to != peer.id || e.item.reply_to is .Some(_) { continue }
-        match item_state(home, e.item)? {
-            .Waiting { .. } | .Unknown { .. } => resumed += 1
-            _ => {}
-        }
-    }
+    let found = probe(device, std.sys.Process.self_path()?, candidate)?
+    say("${found.device_name} answered with ID ${found.peer.id}")
+    let resumed = count_unsettled(home, found.peer.id)?
     if resumed > 0 { say("$resumed unsettled item(s) will be sent to it on the next sync") }
     std.sys.Stdio.write_out("Enrol it as $name? [y/N] ")?
     if !read_yes()? {
         say("Nothing was enrolled")
         return 1
     }
-    save_peer(home, peer)?
+    save_peer(home, found.peer)?
     say("Enrolled $name")
     0
 }

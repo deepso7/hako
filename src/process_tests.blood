@@ -307,15 +307,18 @@ priv fn stand_in(program: str, args: [str]) -> std.sys.Command {
 
 /// One contact with `cmd` in place of the box. Answers the exit code and everything it printed.
 priv fn contact_with(root: str, cmd: std.sys.Command, patience_ns: u64) -> (u8, str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, Problem, std.Malformed } {
     let home = "$root/desk"
     let device = open_home(home)?
     let peer = find_peer(home, "box")?
-    provide { std.sys.Stdio.Capture } {
+    let (code, text) = provide { std.sys.Stdio.Capture, Report.Print } {
         let t = contact(home, device, peer, cmd, .None, patience_ns)?
         (t.exit_code(), "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}")
     }
+    // For --show-output.
+    std.sys.Stdio.eprintln(text)
+    (code, text)
 }
 
 test "killing the box at any moment loses and repeats nothing" {
@@ -605,7 +608,7 @@ priv fn seed_desk(device: Device, peer: Peer, sent: Option<Entry>) needs { std.s
 
 priv fn quiet_contact(device: Device, peer: Peer, cmd: std.sys.Command) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem } {
-    provide { std.sys.Stdio.Capture } {
+    provide { Report.Silent } {
         try {
             contact("/desk", device, peer, cmd, .None, 5_000_000_000)?.exit_code()
         } catch {

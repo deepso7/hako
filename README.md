@@ -133,4 +133,6 @@ Build before testing: some tests run `build/hako`, or the program named by `$HAK
 | `box.blood` | The side that answers, run as `hako stdio` |
 | `link.blood` | How the other side is started: directly, or through `ssh` |
 | `desk.blood` | The side that connects, sends and collects |
-| `main.blood` | Commands and output |
+| `report.blood` | The events the desk tells while it works |
+| `print.blood` | The line printed for each event |
+| `main.blood` | Commands and their output |
