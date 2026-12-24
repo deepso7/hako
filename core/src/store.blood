@@ -181,9 +181,7 @@ priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoE
 
 pub fn init_home(home: str, name: str) -> Device
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem } {
-    if !is_device_name(name) {
-        fail Problem { text: "a name may use letters, digits, '.', '_' and '-', up to 64 characters" }
-    }
+    check_device_name(name)?
     if read_record("$home/device.json")? is .Some(_) {
         fail Problem { code: .Conflict, text: "$home is already set up" }
     }
@@ -273,6 +271,7 @@ pub fn list_peers(home: str) -> Vec<Peer> needs { std.sys.Fs } fails { std.sys.I
     peers
 }
 
+/// Saves `peer` as it is. `enrol` checks it first.
 pub fn save_peer(home: str, peer: Peer) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
         for other in list_peers(home)? {
@@ -444,19 +443,27 @@ pub fn save_outgoing(
     Entry { item, text }
 }
 
-/// Saves a copy of `path` to deliver to `peer`, unless sending to it is not allowed.
-pub fn save_for_peer(home: str, device: Device, peer: Peer, path: str) -> Entry
+/// Saves a copy of the file at `path` to deliver to the enrolled device `peer`. Sends nothing. Once
+/// this succeeds, try again with `sync_all`: saving again would make a second item.
+pub fn save(home: str, peer: str, path: str) -> Entry
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
-    if !peer.send {
-        fail Problem { code: .NotAllowed, text: "sending to ${peer.name} is not allowed. Nothing was saved" }
+    let device = open_home(home)?
+    let to = find_peer(home, peer)?
+    if !to.send {
+        fail Problem { code: .NotAllowed, text: "sending to ${to.name} is not allowed. Nothing was saved" }
     }
-    save_outgoing(home, device, path, peer.id, peer.name, .None)?
+    save_outgoing(home, device, path, to.id, to.name, .None)?
 }
 
-/// Saves a copy of `path` for the sender of `original` to collect. A reply cannot be answered.
-pub fn save_reply(home: str, device: Device, original: Item, path: str) -> Entry
+/// Saves a copy of the file at `path` for the sender of the received item `id` to collect. `id` is
+/// the whole ID; `find_received` finds an item by its start. A reply cannot be answered.
+pub fn save_reply(home: str, id: str, path: str) -> Entry
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
-    if original.reply_to is .Some(_) { fail Problem { code: .NotAllowed, text: "${original.name} is itself a reply" } }
+    let device = open_home(home)?
+    let original = load_entry(home, .In, id)?.item
+    if original.reply_to is .Some(_) {
+        fail Problem { code: .NotAllowed, text: "${original.name} is itself a reply" }
+    }
     save_outgoing(home, device, path, original.from, original.from_name, .Some(original.id.clone()))?
 }
 

@@ -81,6 +81,12 @@ pub fn is_device_name(s: str) -> bool {
     true
 }
 
+pub fn check_device_name(s: str) fails { Problem } {
+    if !is_device_name(s) {
+        fail Problem { text: "a name may use letters, digits, '.', '_' and '-', up to 64 characters" }
+    }
+}
+
 pub fn is_sha256(s: str) -> bool {
     if s.len() != 64 { return false }
     for i in 0..s.len() {

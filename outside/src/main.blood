@@ -15,26 +15,43 @@ priv fn round_trip(program: str, root: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, hako.Report }
     fails { std.sys.IoError, std.Malformed, hako.Problem } {
     let (desk_home, box_home) = ("$root/desk", "$root/box")
-    let desk = hako.init_home(desk_home, "desk")?
-    let box = hako.init_home(box_home, "box")?
-    let peer = hako.probe(desk, program, hako.Peer {
-        v: hako.LAYOUT, name: "box", id: "", transport: "local", address: box_home.clone(), send: true, back: true,
-    })?.peer
-    hako.save_peer(desk_home, peer)?
-
+    let _ = hako.init_home(desk_home, "desk")?
+    let _ = hako.init_home(box_home, "box")?
     std.sys.Fs.write("$root/question", b"question")?
-    let sent = hako.save_for_peer(desk_home, desk, peer, "$root/question")?.item
+    expect(save_code(desk_home, "$root/question")? is .Some(.NotEnrolled), "it saved a file for an unknown device")?
+
+    // A program would show the user who answered before it goes on to `enrol`.
+    let target = hako.Target { name: "box", place: .Local(box_home.clone()), send: false, back: true }
+    let found = hako.probe(desk_home, program, target)?
+    expect(hako.list_peers(desk_home)?.is_empty(), "looking at a device enrolled it")?
+    hako.enrol(desk_home, found)?
+    expect(save_code(desk_home, "$root/question")? is .Some(.NotAllowed), "it saved a file it may not send")?
+    hako.enrol(desk_home, hako.Probed { target: hako.Target { send: true, ..target }, ..found })?
+
+    let sent = hako.save(desk_home, "box", "$root/question")?.item
+    expect(hako.item_state(desk_home, sent)? is .Waiting { .. }, "saving a file contacted the box")?
     expect(hako.sync_all(desk_home, program)?.exit_code() == 0, "the first sync did not finish")?
     expect(hako.item_state(desk_home, sent)? is .Delivered, "the question was not delivered")?
 
-    let received = hako.find_received(box_home, sent.id)?.item
     std.sys.Fs.write("$root/answer", b"answer")?
-    let reply = hako.save_reply(box_home, box, received, "$root/answer")?.item
+    let reply = hako.save_reply(box_home, sent.id, "$root/answer")?.item
     expect(hako.sync_all(desk_home, program)?.exit_code() == 0, "the second sync did not finish")?
     let collected = hako.find_received(desk_home, reply.id)?.item
     expect(collected.reply_to is .Some(id) && id == sent.id, "the reply does not name the question")?
     expect(std.sys.Fs.read_text(hako.item_file(desk_home, .In, collected))? == "answer", "the reply is damaged")?
     expect(hako.item_state(box_home, reply)? is .Delivered, "the box does not know its reply arrived")?
+}
+
+/// The code that saving a file for `box` is refused with, or `.None` when it is saved.
+priv fn save_code(home: str, path: str) -> Option<hako.Code>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    try {
+        let _ = hako.save(home, "box", path)?
+        .None
+    } catch {
+        hako.Problem { code, .. } => .Some(code)
+        _ => ?
+    }
 }
 
 priv fn expect(ok: bool, otherwise: str) fails { hako.Problem } {

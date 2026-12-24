@@ -137,7 +137,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `connection.blood` | What the answering side reads from and writes to |
 | `box.blood` | The side that answers |
 | `link.blood` | How the other side is started: directly, or through `ssh` |
-| `desk.blood` | The side that connects, sends and collects |
+| `desk.blood` | The side that connects, enrols, sends and collects |
 | `report.blood` | The events the desk tells while it works |
 
 | File in `src/` | Holds |
@@ -161,4 +161,16 @@ HAKO_BIN=$hako/build/hako blood test
 git -C "$hako" tag -d outside-check
 ```
 
-The library has no release yet, and its names can still change.
+The library has no release yet, and its names can still change. These are the calls a program starts with:
+
+| Call | What it does |
+|---|---|
+| `init_home`, `open_home` | Sets up a Hako folder, or reads whose it is |
+| `probe` | Contacts a device and says who answered. Saves nothing, but tells the device this one's ID and name |
+| `enrol` | Remembers a probed device. Call it only after the user has agreed to the ID |
+| `save` | Saves a copy of a file for an enrolled device. Sends nothing |
+| `save_reply` | Saves a reply to a received item, for the other side to collect |
+| `sync_all` | Delivers what is unsettled and collects replies |
+| `list_entries`, `item_state` | Reads the items and their last known state |
+
+`probe` and `sync_all` need the path of a `hako` program, and tell events to a `Report`; `Report.Silent` ignores them. A refusal is a `Problem` with a `text` to show and a `code` to act on. Trouble with a file or the disk is a `std.sys.IoError`. `outside/src/main.blood` shows most of this in use.

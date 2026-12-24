@@ -1,0 +1,58 @@
+namespace hako
+
+priv fn probe_code(home: str, target: Target) -> Option<Code>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    try {
+        let _ = provide { Report.Silent } { probe(home, program(), target)? }
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+test "a probe says who answered and saves nothing" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            let home = "$root/desk"
+            let desk = init_home(home, "desk")?
+            let box = init_home("$root/box", "attic")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let _ = save_outgoing(home, desk, "$root/f", box.id, "box", .None)?
+            let target = Target { name: "box", place: .Local("$root/desk/../box"), send: true, back: true }
+            let found = provide { Report.Silent } { probe(home, program(), target)? }
+            assert found.id == box.id && found.device_name == "attic" && found.target.name == "box"
+            assert found.target.place is .Local(path) && path == std.sys.Fs.resolve("$root/box")?
+            assert found.unsettled is .Ok(1)
+            for side in ["desk", "box"] { assert std.sys.Fs.list("$root/$side/peers")?.is_empty() }
+
+            assert probe_code(home, Target { place: .Local(home.clone()), ..target.clone() })? is .Some(.NotAllowed)
+            assert probe_code(home, Target { place: .Local("$root/none"), ..target.clone() })? is .Some(.Unreachable)
+            assert probe_code(home, Target { place: .Local(root.clone()), ..target.clone() })? is .Some(.Unreachable)
+            assert probe_code(home, Target { name: "../box", ..target.clone() })? is .Some(.Other)
+            let option = Place.Ssh { address: "-x", remote_dir: "" }
+            assert probe_code(home, Target { place: option, ..target })? is .Some(.Other)
+        }?
+    }
+}
+
+test "peer add names the device before it stops at a damaged item" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let home = "$root/desk"
+            std.sys.Fs.write("$root/f", b"content")?
+            for way in 0..4 {
+                let entry = save(home, "box", "$root/f")?
+                let attempt = "${item_dir(home, .Out, entry.item.id)}/attempt.json"
+                damage_record(attempt, way)?
+                let before = std.sys.Fs.read("$home/peers/box.json")?
+                let r = run_hako(home, ["peer", "add", "box", "--local", "$root/box", "--allow", "return"], "y\n")?
+                assert r.code == 1 && r.out == "box answered with ID ${entry.item.to}\n"
+                assert r.err.starts_with("hako: $attempt")
+                assert std.sys.Fs.read("$home/peers/box.json")? == before
+                std.sys.Fs.remove_tree(item_dir(home, .Out, entry.item.id))?
+            }
+        }?
+    }
+}
