@@ -228,7 +228,7 @@ priv fn lock_file(home: str) -> str { "$home/lock" }
 
 // Peers
 
-priv fn read_peer(home: str, name: str) -> Option<Peer> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+pub fn read_peer(home: str, name: str) -> Option<Peer> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let path = "$home/peers/$name.json"
     let .Some(text) = read_record(path)? else { return .None }
     let peer = try {
@@ -246,12 +246,21 @@ pub fn find_peer(home: str, name: str) -> Peer needs { std.sys.Fs } fails { std.
     peer
 }
 
-pub fn list_peers(home: str) -> Vec<Peer> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let peers: Vec<Peer> = []
+/// Every name that has a peer record, whether or not the record can be read.
+pub fn peer_names(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
     for e in std.sys.Fs.list("$home/peers")? {
         if !e.name.ends_with(".json") { continue }
         let name = e.name[0..e.name.len() - 5].clone()
-        if !is_device_name(name) { continue }
+        if is_device_name(name) { names.push(name) }
+    }
+    names
+}
+
+/// Fails on any damaged record, so that enrolling never misses a device it should have compared.
+pub fn list_peers(home: str) -> Vec<Peer> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let peers: Vec<Peer> = []
+    for name in peer_names(home)? {
         if read_peer(home, name)? is .Some(p) { peers.push(p.clone()) }
     }
     peers

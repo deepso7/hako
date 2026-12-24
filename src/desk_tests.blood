@@ -1,0 +1,55 @@
+namespace hako
+
+test "a peer record that cannot be used does not hold back the other peers" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let device = open_home("$root/desk")?
+            let box = find_peer("$root/desk", "box")?
+            let good = std.sys.Fs.read("$root/desk/peers/box.json")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let lost = save_outgoing("$root/desk", device, "$root/f", REPLY, "a", .None)?.item
+
+            let record = Peer { name: "a", id: REPLY, ..box.clone() }
+            let unusable: Vec<Vec<u8>> = [
+                b"",
+                b"{\"v\":1",
+                [255, 254],
+                std.bytes.of_str(std.json.encode(Peer { v: LAYOUT + 1, ..record.clone() })),
+                std.bytes.of_str(std.json.encode(Peer { id: "x", ..record.clone() })),
+                std.bytes.of_str(std.json.encode(Peer { transport: "pigeon", ..record.clone() })),
+                std.bytes.of_str(std.json.encode(Peer { transport: "ssh", address: "-x", ..record.clone() })),
+            ]
+            for i in 0..unusable.len() + 1 {
+                // One on each side of the good peer, whichever way the folder is listed.
+                for name in ["a", "z"] {
+                    let path = "$root/desk/peers/$name.json"
+                    if i < unusable.len() {
+                        std.sys.Fs.write(path, unusable[i])?
+                    } else {
+                        std.sys.Fs.remove(path)?
+                        std.sys.Fs.create_dir_mode(path, 448)?
+                    }
+                }
+                let item = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?.item
+                let sent = run_hako("$root/desk", ["sync"], "")?
+                assert sent.code == 1 && sent.out.contains("Delivered f to box")
+                assert sent.err.contains("hako: skipped a: ") && sent.err.contains("hako: skipped z: ")
+                assert sent.out.contains("Waiting: a is not enrolled or was skipped, so f was not sent")
+                assert item_state("$root/desk", item)? is .Delivered
+                assert item_state("$root/desk", lost)? is .Waiting { .. }
+
+                assert run_hako("$root/box", ["back", item.id.clone(), "$root/f"], "")?.code == 0
+                let collected = run_hako("$root/desk", ["sync"], "")?
+                assert collected.code == 1 && collected.out.contains("received f, reply to f")
+                assert check_side("$root/desk", .In)? == i + 1
+                assert std.sys.Fs.read("$root/desk/peers/box.json")? == good
+            }
+
+            for name in ["a", "z"] { std.sys.Fs.remove_tree("$root/desk/peers/$name.json")? }
+            let after = run_hako("$root/desk", ["sync"], "")?
+            assert after.code == 3 && after.err == ""
+            assert after.out == "Waiting: a is not enrolled, so f was not sent\n"
+        }?
+    }
+}
