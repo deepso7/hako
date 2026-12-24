@@ -258,7 +258,7 @@ A program with its own way of connecting can let other devices in without SSH. *
 - **A pairing belongs to one key at each end.** If this device's own key changes, its pairings stay in the folder but do not count until both sides pair again. Pass in the key your transport really uses, each time: Hako refuses one that differs from the pairing, but cannot tell which is right.
 - **`remove_peer` and `hako peer remove` end a pairing.** Once they return, nothing more from that device is saved or confirmed. A reply that is being sent stops within 512 KiB.
 - **End quiet connections yourself.** `serve_peer` has no time limit, and does not limit how much a paired device may store.
-- **A denied device hears so and can try again.** On its side, the report's `collect_refused` says why it got no replies, and `hako sync` exits `1`. Items it sent still count as delivered.
+- **A denied device hears so and can try again.** On its side, the report's `collect_refused` says why it got no replies, and `hako sync` exits `1` and `hakod` logs it once. Items it sent still count as delivered.
 
 #### Before you upgrade a folder
 
