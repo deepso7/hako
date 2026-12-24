@@ -1,0 +1,9 @@
+namespace hako
+
+/// Standard input and output, which is how the desk talks to `hako stdio`.
+pub layer Connection.Standard: Connection needs { std.sys.Stdio } {
+    fn read_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in_max(mut into, max_bytes)?
+    }
+    fn write(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out(bytes)? }
+}

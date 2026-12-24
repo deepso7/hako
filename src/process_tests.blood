@@ -2,6 +2,9 @@ namespace hako
 
 // These run the built program, so build it first: blood build hako.main -o build/hako
 
+priv const ITEM: str = "33333333-3333-4333-8333-333333333333"
+priv const REPLY: str = "44444444-4444-4444-8444-444444444444"
+
 /// The program under test: `$HAKO_BIN`, or `build/hako` in the package folder.
 priv fn program() -> str needs { std.sys.Env, std.sys.Fs } {
     let path = std.sys.Env.var("HAKO_BIN") ?? "build/hako"
@@ -483,8 +486,9 @@ test "forged replies are ignored" {
             std.sys.Fs.write("$root/f", b"content")?
             let elsewhere = save_outgoing("$root/desk", device, "$root/f", REPLY, "other", .None)?.item.id
             let good = Item {
-                from: box.id.clone(), from_name: "box", to: device.id.clone(), to_name: "desk",
-                reply_to: .Some(elsewhere.clone()), ..sample_item(ITEM, "r", b"hi")
+                v: LAYOUT, id: ITEM, from: box.id.clone(), from_name: "box", to: device.id.clone(), to_name: "desk",
+                name: "r", size: 2, sha256: std.enc.hex_32(std.crypto.sha256(b"hi")),
+                created: "1970-01-01T00:00:00Z", expires: "1970-01-08T00:00:00Z", reply_to: .Some(elsewhere.clone()),
             }
             let forged = [
                 good.clone(),

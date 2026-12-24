@@ -119,7 +119,7 @@ priv fn run(command: Hako) -> u8
         .Inbox => inbox(home)?,
         .Back { id, file } => back(home, id, file)?,
         .Stdio => {
-            serve(home)?
+            provide { Connection.Standard } { serve(home)? }
             0
         }
     }

@@ -1,0 +1,61 @@
+namespace hako
+
+/// Runs one session that offers `item` without content. Answers what the box said about it.
+priv fn offer(item: Item) -> Answer
+    needs { std.sys.Fs, std.sys.Stdio.CaptureControl, Connection, std.sys.Clock, std.sys.Random }
+    fails { std.Malformed, std.json.Bad } {
+    feed_hello()
+    feed_put(item, b"")
+    let _ = session()?
+    let lines = std.sys.Stdio.Capture.stdout_text()?.trim().lines()
+    std.json.decode<Answer>(lines[lines.len() - 1])?
+}
+
+test "a record the box cannot read is a failure to retry, not a refusal" {
+    let item = sample_item(ITEM, "a.log", b"one")
+    let text = std.json.encode(item)
+    let long = text.clone()
+    for _ in 0..MAX_RECORD { long.push(" ") }
+    let damaged: Vec<Option<Vec<u8>>> = [
+        .None,
+        .Some(b""),
+        .Some(b"\xff\xfe"),
+        .Some(b"{}"),
+        .Some(std.bytes.of_str(text[0..text.len() / 2])),
+        .Some(std.bytes.of_str(long)),
+        .Some(std.bytes.of_str(std.json.encode(Item { v: 2, ..item.clone() }))),
+        .Some(std.bytes.of_str(std.json.encode(Item { name: "../x", ..item.clone() }))),
+        // Valid, but it belongs in another folder.
+        .Some(std.bytes.of_str(std.json.encode(Item { id: REPLY, ..item.clone() }))),
+    ]
+    for bytes in damaged {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            seed_box()?
+            feed_hello()
+            feed_put(item, b"one")
+            assert session()? == "ready stored"
+
+            let record = "${item_dir("/box", .In, ITEM)}/item.json"
+            if bytes is .Some(b) { std.sys.Fs.write(record, b.clone())? } else { std.sys.Fs.remove(record)? }
+            let a = offer(item)?
+            assert a.op == "failed" && a.id == ITEM
+            assert !a.reason.is_empty() && !a.reason.contains("/box")
+
+            std.sys.Fs.write(record, std.bytes.of_str(text))?
+            assert offer(item)?.op == "stored"
+            assert inbox_names()? == "a.log"
+        }
+    }
+}
+
+test "a valid record that differs is still refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        seed_box()?
+        feed_hello()
+        feed_put(sample_item(ITEM, "a.log", b"one"), b"one")
+        assert session()? == "ready stored"
+        let a = offer(sample_item(ITEM, "b.log", b"one"))?
+        assert a.op == "refused" && a.id == ITEM && a.reason == "a different item already has this ID"
+        assert inbox_names()? == "a.log"
+    }
+}
