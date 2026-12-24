@@ -1,9 +1,11 @@
 namespace hako
 
 // Which devices may ask this one for something, once a transport has proved who is calling. Nothing
-// here proves an identity or contacts a device, and `serve` does not ask these rules. The functions
-// stay private to this package until there is a program that can prove who is calling.
+// here proves an identity or contacts a device. `serve` does not ask these rules.
 
+/// The layout of a folder that was ever paired. Programs from before pairing refuse such a folder.
+/// Otherwise their `peer remove` would say that a device is gone and leave its pairing behind.
+priv const PAIRED_LAYOUT: u64 = 2
 priv const MAX_KEY: u64 = 256
 
 /// Who is at the other end of a connection. The program that owns the transport fills it in from what
@@ -66,14 +68,13 @@ pub enum Scope {
 
 // Cards
 
-/// This device's card. `identity` is its own, as the transport shows it to others.
-priv fn make_card(home: str, identity: Identity) -> Card needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+priv fn card_for(home: str, mine: Identity) -> Card needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
-    check_identity(identity)?
-    Card { v: LAYOUT, id: device.id.clone(), name: device.name.clone(), identity: identity.clone() }
+    check_identity(mine)?
+    Card { v: LAYOUT, id: device.id.clone(), name: device.name.clone(), identity: mine.clone() }
 }
 
-priv fn read_card(text: str) -> Card fails { Problem } {
+priv fn parse_card(text: str) -> Card fails { Problem } {
     if text.len() > MAX_RECORD { fail Problem { code: .Damaged, text: "the card is too long" } }
     let card = try {
         std.json.decode<Card>(text)?
@@ -110,19 +111,17 @@ priv fn is_same(a: Identity, b: Identity) -> bool { a.transport == b.transport &
 
 // Pairing
 
-/// Pairs with the device that `card` describes, for exactly what `consent` allows. Contacts nobody,
-/// and the other device has to do the same with this one's card. Pairing the same device again under
-/// its name replaces what it may do. A new key needs `remove_peer` first.
-///
-/// The ID on a card is a claim, so show the user `count_held` for it before asking.
-priv fn pair(home: str, card: Card, consent: Consent) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+priv fn save_pairing(home: str, mine: Identity, card: Card, consent: Consent)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
+    check_identity(mine)?
     check_device_name(consent.name)?
     check_card(card)?
     if card.id != consent.id || !is_same(card.identity, consent.identity) {
         fail Problem { code: .NotAllowed, text: "the card is not the one that was confirmed. Nothing was enrolled" }
     }
     check_other(device, card.id)?
+    if is_same(card.identity, mine) { fail Problem { code: .NotAllowed, text: "that is this device's own key" } }
     let new = Pairing {
         v: LAYOUT, name: consent.name.clone(), id: card.id.clone(), identity: card.identity.clone(),
         accept: consent.accept, collect: consent.collect,
@@ -140,6 +139,9 @@ priv fn pair(home: str, card: Card, consent: Consent) needs { std.sys.Fs } fails
                     },
                 }
             }
+        }
+        if device.v != PAIRED_LAYOUT {
+            write_record("$home/device.json", std.json.encode(Device { v: PAIRED_LAYOUT, ..device.clone() }))?
         }
         let _ = make_dir(pairing_dir(home))?
         sync_dir(home)?
@@ -185,9 +187,20 @@ priv fn list_pairings(home: str) -> Vec<Pairing> needs { std.sys.Fs } fails { st
     out
 }
 
-/// How many items and replies for the device `id` are still here, and not known to be settled. A
-/// device paired under that ID could be handed them.
-priv fn count_held(home: str, id: str) -> u64
+/// What to call the device that sent `item`: the name this user gave it, if it is paired. The name in
+/// the item is only what the sender says, and could be that of another device.
+pub fn sender_name(home: str, item: Item) -> str needs { std.sys.Fs } {
+    let paired = try {
+        list_pairings(home)?
+    } catch {
+        Problem { .. } => []
+        std.sys.IoError { .. } => []
+    }
+    for p in paired { if p.id == item.from { return p.name.clone() } }
+    item.from_name.clone()
+}
+
+priv fn held_for(home: str, id: str) -> u64
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let count: u64 = 0
     for e in list_entries(home, .Out)?.entries {
@@ -202,8 +215,7 @@ priv fn count_held(home: str, id: str) -> u64
 
 // Asking
 
-/// The paired device that `who` belongs to. Ask before reading or answering anything on a new
-/// connection, and close it without a word on any failure: the reason is for this device's user only.
+/// The paired device that `who` belongs to.
 priv fn admit(home: str, who: Identity) -> Pairing needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     check_identity(who)?
     let found: Option<Pairing> = .None
@@ -224,19 +236,16 @@ priv fn admit(home: str, who: Identity) -> Pairing needs { std.sys.Fs } fails { 
     p
 }
 
-/// Whether the caller that proved to be `who`, and says its ID is `claimed`, may do what `scope` says.
-/// Ask again for every request, because each answer is only as old as the records it read. Work that
-/// is already under way when a device is removed is not stopped by this.
-priv fn authorize(home: str, who: Identity, claimed: str, scope: Scope) -> Pairing
+/// Whether the paired device `id`, proved by `who`, may do what `scope` says. Fails when `who` is not
+/// that device, or not any more. The answer holds for as long as the caller holds the lock.
+priv fn authorize(home: str, who: Identity, id: str, scope: Scope) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let p = admit(home, who)?
-    if p.id != claimed {
+    if p.id != id {
         fail Problem { code: .NotAllowed, text: "${p.name} does not have the ID it was paired with" }
     }
-    let allowed = match scope {
+    match scope {
         .Accept => p.accept
         .Collect => p.collect
     }
-    if !allowed { fail Problem { code: .NotAllowed, text: "${p.name} is not allowed to do that" } }
-    p
 }

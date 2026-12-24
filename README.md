@@ -245,6 +245,6 @@ Every report lists the expired items it met, again each time, so your program ke
 - **Both sides pair.** Each owner gives the other a public card and confirms its ID and key another way. Each decides alone what the other device may do: put items here, collect its replies, or nothing, which is the default.
 - **The key decides who is calling.** The program that owns the connection has to prove it. An ID or name that the caller sends never lets it in.
 - **Enrolling a device over SSH or locally pairs nothing,** and pairing does not say how to reach a device.
-- **`hako peer remove` also ends a pairing.** Every later question is refused, but a transfer already under way is not stopped. An older `hako` leaves the pairing in `pairs/` in the Hako folder.
+- **`hako peer remove` also ends a pairing.** Every later question is refused, but a transfer already under way is not stopped. A `hako` from before pairing refuses a folder that was ever paired, because its `peer remove` would leave the pairing in place.
 
 A refusal is a `Problem` with a `text` to show and a `code` to act on. Trouble with a file or the disk is a `std.sys.IoError`. `outside/src/main.blood` shows most of this in use.

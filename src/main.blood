@@ -182,7 +182,7 @@ priv fn status(home: str) -> u8
         say("${summary(e.item)}  to $to  $state")
     }
     for e in received.entries {
-        say("${summary(e.item)}  from ${e.item.from_name}  received${answers(home, e.item)}")
+        say("${summary(e.item)}  from ${sender_name(home, e.item)}  received${answers(home, e.item)}")
     }
     let code = report_damaged(sent, received)
     if failed { 1 } else { code }
@@ -205,7 +205,7 @@ priv fn inbox(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.s
     let received = list_entries(home, .In)?
     if received.entries.is_empty() { say("Nothing received yet") }
     for e in received.entries {
-        say("${summary(e.item)}  from ${e.item.from_name}${answers(home, e.item)}")
+        say("${summary(e.item)}  from ${sender_name(home, e.item)}${answers(home, e.item)}")
         say("  ${item_file(home, .In, e.item)}")
     }
     report_damaged(received, Listing { entries: [], damaged: [] })

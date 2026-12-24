@@ -219,7 +219,9 @@ pub fn open_home(home: str) -> Device needs { std.sys.Fs } fails { std.sys.IoErr
     } catch {
         std.json.Bad { .. } => fail Problem { code: .Damaged, text: "$home/device.json is damaged" }
     }
-    if device.v != LAYOUT { fail Problem { text: "$home was made by a different version of Hako" } }
+    if device.v != LAYOUT && device.v != PAIRED_LAYOUT {
+        fail Problem { text: "$home was made by a different version of Hako" }
+    }
     if !is_id(device.id) || !is_device_name(device.name) {
         fail Problem { code: .Damaged, text: "$home/device.json is damaged" }
     }
