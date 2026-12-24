@@ -256,6 +256,7 @@ A program with its own way of connecting can let other devices in without SSH. *
 - **Both sides pair.** Each owner confirms the other's ID and key some other way than the card came, and decides alone what the other may do.
 - **`remove_peer` and `hako peer remove` end a pairing.** Once they return, nothing more from that device is saved or confirmed. A reply that is being sent stops within 512 KiB.
 - **End quiet connections yourself.** `serve_peer` has no time limit, and does not limit how much a paired device may store.
+- **A denied device hears so and can try again.** On its side, the report's `collect_refused` says why it got no replies, and `hako sync` exits `1`. Items it sent still count as delivered.
 - **Pairing changes the folder for good.** A `hako` from before pairing then refuses the folder, also over SSH, because its `peer remove` would leave the pairing in place.
 
 A refusal is a `Problem` with a `text` to show and a `code` to act on. Trouble with a file or the disk is a `std.sys.IoError`. `outside/src/main.blood` shows most of this in use.

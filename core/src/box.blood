@@ -67,7 +67,7 @@ priv fn may_ask(home: str, desk: str, guest: Option<Identity>, op: str) -> bool
 
 /// The user can still allow it, and a desk never retries a refused item, so an item only "failed".
 priv fn denial(ask: Ask) -> Answer {
-    let reason = "this device does not allow that now"
+    let reason = "that is not allowed now"
     if ask.op != "put" { return Answer { op: "refused", id: ask.id.clone(), reason } }
     try {
         Answer { op: "failed", id: parse_item(ask.item)?.id.clone(), reason }
