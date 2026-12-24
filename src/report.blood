@@ -9,8 +9,11 @@ pub enum Event {
     Refused { item: Item, peer: str, reason: str }
     /// The peer could not say that it saved the item. A later sync tries again.
     NotConfirmed { item: Item, peer: str, reason: str }
-    /// Trouble on this device while sending. The peer may have the item all the same.
+    /// Trouble on this device before the item was offered in this contact. The peer may still have it
+    /// from an earlier one.
     LocalFailure { item: Item, reason: str }
+    /// The peer answered, but this device could not save the answer. The peer may have the item.
+    AnswerNotSaved { item: Item, peer: str, reason: str }
     /// Told once for each item.
     Expired { item: Item, offered: bool }
     /// What is known about the item cannot be read, so it was passed over.
@@ -19,7 +22,8 @@ pub enum Event {
     NotAllowed { peer: str, ids: Vec<str> }
     /// No usable peer has the item's device. One that was `skipped` in this sync may be the reason.
     NotEnrolled { item: Item, skipped: bool }
-    /// Contact failed. `StillWaiting` or `MayHaveArrived` follows for each item it left open.
+    /// Contact failed. For each item it left open, `StillWaiting`, `MayHaveArrived` or
+    /// `StateDamaged` follows.
     NoContact { peer: str, trouble: Trouble }
     StillWaiting { item: Item }
     MayHaveArrived { item: Item }

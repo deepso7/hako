@@ -53,3 +53,116 @@ test "a peer record that cannot be used does not hold back the other peers" {
         }?
     }
 }
+
+test "an answer that cannot be saved does not mean the item was not sent" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let device = open_home("$root/desk")?
+            let box = find_peer("$root/desk", "box")?
+            std.sys.Fs.write("$root/f", b"content")?
+            let hello = to_line(Answer { v: PROTOCOL, op: "hello", id: box.id.clone(), name: "box" })
+            for (op, record) in [("stored", "receipt"), ("refused", "receipt"), ("failed", "attempt")] {
+                for damage in ["printf '{' >", "mkdir"] {
+                    let id = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?.item.id
+                    let dir = item_dir("$root/desk", .Out, id)
+                    let said = to_line(Answer { op: op.clone(), id: id.clone(), reason: "busy" })
+                    std.sys.Fs.write("$root/script", std.bytes.of_str("$hello$said"))?
+                    // The desk has already read the item's state when it starts this.
+                    let cmd = stand_in("sh", ["-c", "$damage '$dir/$record.json'; cat '$root/script'; exec cat >/dev/null"])
+                    let (code, text) = contact_with(root, cmd, PATIENCE_NS)?
+                    assert code == 1 && text.contains("could not save what box answered about f: ")
+                    assert !text.contains("was not sent") && !text.contains("Delivered") && !text.contains("refused")
+                    std.sys.Fs.remove_tree(dir)?
+                }
+            }
+
+            let item = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?.item
+            std.sys.Fs.write(item_file("$root/desk", .Out, item), b"short")?
+            let r = run_hako("$root/desk", ["sync"], "")?
+            assert r.code == 1 && r.err == "hako: f was not sent: the saved copy is damaged\n"
+        }?
+    }
+}
+
+/// Ways a small record can be unreadable: not valid, not text, too long, or not a file at all.
+priv fn damage_record(path: str, way: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match way {
+        0 => std.sys.Fs.write(path, b"{")?
+        1 => std.sys.Fs.write(path, b"\xff\xfe")?
+        2 => std.sys.Fs.write(path, noise(0, MAX_RECORD + 1))?
+        _ => std.sys.Fs.create_dir_mode(path, 448)?
+    }
+}
+
+test "an item whose state cannot be read does not hide or hold back the others" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let device = open_home("$root/desk")?
+            let box = find_peer("$root/desk", "box")?
+            std.sys.Fs.write("$root/bad", b"bad")?
+            std.sys.Fs.write("$root/f", b"content")?
+            for record in ["attempt", "receipt"] {
+                for way in 0..4 {
+                    // One for a peer that is enrolled and one for a peer that is not.
+                    let known = save_outgoing("$root/desk", device, "$root/bad", box.id, "box", .None)?.item.id
+                    let other = save_outgoing("$root/desk", device, "$root/bad", REPLY, "gone", .None)?.item.id
+                    let stuck = save_outgoing("$root/desk", device, "$root/f", REPLY, "gone", .None)?.item.id
+                    let good = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?.item
+                    let paths = ["${item_dir("$root/desk", .Out, known)}/$record.json", "${item_dir("$root/desk", .Out, other)}/$record.json"]
+                    for path in paths { damage_record(path, way)? }
+
+                    let status = run_hako("$root/desk", [], "")?
+                    assert status.code == 1 && status.out.contains("${short_id(good.id)}  f  7 B  to box  waiting")
+                    let sync = run_hako("$root/desk", ["sync"], "")?
+                    assert sync.code == 1 && sync.out.contains("Delivered f to box")
+                    assert sync.out.contains("Waiting: gone is not enrolled, so f was not sent")
+                    for r in [status, sync] {
+                        assert r.err.lines().len() == 2
+                        for path in paths { assert r.err.contains("hako: bad: $path") }
+                    }
+                    assert item_state("$root/desk", good)? is .Delivered
+                    for id in [known, other, stuck] { std.sys.Fs.remove_tree(item_dir("$root/desk", .Out, id))? }
+                }
+            }
+            assert run_hako("$root/desk", ["sync"], "")?.code == 0
+        }?
+    }
+}
+
+test "losing contact reports every item, even one whose state became unreadable" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let device = open_home("$root/desk")?
+            let box = find_peer("$root/desk", "box")?
+            for name in ["bad", "f"] { std.sys.Fs.write("$root/$name", b"content")? }
+            let bad = save_outgoing("$root/desk", device, "$root/bad", box.id, "box", .None)?.item.id
+            let _ = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?
+            let cmd = stand_in("sh", ["-c", "printf '{' > '${item_dir("$root/desk", .Out, bad)}/attempt.json'"])
+            let (code, text) = contact_with(root, cmd, PATIENCE_NS)?
+            assert code == 1 && text.contains("  f is saved and waiting") && text.contains("hako: bad: ")
+        }?
+    }
+}
+
+test "a notice that cannot be saved still stops the sync" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let device = open_home("$root/desk")?
+            let box = find_peer("$root/desk", "box")?
+            std.sys.Fs.write("$root/f", b"content")?
+            // Saved in 1970, so it is long past its week.
+            provide { std.sys.Clock.Fixed } {
+                let _ = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?
+            }
+            let item = save_outgoing("$root/desk", device, "$root/f", box.id, "box", .None)?.item
+            std.sys.Fs.write("$root/desk/notices", b"")?
+            let r = run_hako("$root/desk", ["sync"], "")?
+            assert r.code == 1 && r.out == "" && r.err.contains("$root/desk/notices")
+            assert item_state("$root/desk", item)? is .Waiting { .. }
+        }?
+    }
+}
