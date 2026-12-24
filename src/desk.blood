@@ -230,7 +230,8 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
 
         tell(mut c, link, Ask { op: "put", item: entry.text.clone() })?
         let first = hear(mut c, mut link)?
-        let last = if first.op == "ready" && first.id == item.id {
+        let ready = first.op == "ready" && first.id == item.id
+        let last = if ready {
             mark_offered(e.home, item.id)?
             stream_file(mut c, link, fd, item.size)?
             hear_receipt(mut c, mut link)?
@@ -242,12 +243,13 @@ priv fn push_item(mut c: std.sys.IoChild, mut link: Link, e: Errand, entry: Entr
                 save_receipt(e.home, item.id, true, "")?
                 say("Delivered ${item.name} to $to")
             }
-            "refused" => {
+            // A box that cannot read the offered record has no ID to answer with.
+            "refused" if last.id == item.id || (!ready && last.id.is_empty()) => {
                 save_receipt(e.home, item.id, false, last.reason)?
                 complain("$to refused ${item.name}: ${printable(last.reason)}")
                 tally.failed = true
             }
-            "failed" => {
+            "failed" if last.id == item.id => {
                 note_attempt(e.home, item.id, false, last.reason)?
                 say("Waiting: $to did not confirm ${item.name} (${printable(last.reason)})")
                 tally.waiting = true
@@ -512,7 +514,23 @@ pub fn sync_all(home: str, program: str) -> Tally
     let device = open_home(home)?
     clear_stale_stages(home)?
     let total = Tally {}
-    let peers = list_peers(home)?
+    let peers: Vec<Peer> = []
+    let skipped = false
+    for name in peer_names(home)? {
+        // Only trouble with this peer's record is caught here, not trouble during contact.
+        let trouble = try {
+            let .Some(peer) = read_peer(home, name)? else { continue }
+            let _ = peer_command(program, peer)?
+            peers.push(peer)
+            continue
+        } catch {
+            Problem { text } => text
+            std.sys.IoError { kind, .. } => storage_reason(kind)
+        }
+        complain("skipped $name: $trouble")
+        skipped = true
+        total.failed = true
+    }
     for peer in peers {
         let t = contact(home, device, peer, peer_command(program, peer)?, .None, PATIENCE_NS)?
         total.failed = total.failed || t.failed
@@ -523,7 +541,8 @@ pub fn sync_all(home: str, program: str) -> Tally
         if e.item.reply_to is .Some(_) || peers.any({ p => p.id == e.item.to }) { continue }
         match item_state(home, e.item)? {
             .Waiting { .. } | .Unknown { .. } => {
-                say("Waiting: ${e.item.to_name} is not enrolled, so ${e.item.name} was not sent")
+                let why = if skipped { "is not enrolled or was skipped" } else { "is not enrolled" }
+                say("Waiting: ${e.item.to_name} $why, so ${e.item.name} was not sent")
                 total.waiting = true
             }
             _ => {}

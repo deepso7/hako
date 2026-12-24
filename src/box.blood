@@ -72,10 +72,15 @@ priv fn serve_put(home: str, device: Device, desk: str, text: str, mut buf: std.
         answer(Answer { op: "refused", id: item.id.clone(), reason: refusal })?
         return
     }
+    // The desk never retries a refusal, so only a real conflict is one.
     let before = try {
-        Answer { op: if confirm_stored(home, .In, item.id, text)? { "stored" } else { "ready" }, id: item.id.clone() }
+        match find_stored(home, .In, item.id, text)? {
+            .Absent => Answer { op: "ready", id: item.id.clone() },
+            .Same => Answer { op: "stored", id: item.id.clone() },
+            .Different => Answer { op: "refused", id: item.id.clone(), reason: ID_TAKEN },
+        }
     } catch {
-        Problem { text: reason } => Answer { op: "refused", id: item.id.clone(), reason }
+        Problem { text: reason } => Answer { op: "failed", id: item.id.clone(), reason }
         std.sys.IoError { kind, .. } => Answer { op: "failed", id: item.id.clone(), reason: storage_reason(kind) }
     }
     answer(before)?

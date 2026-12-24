@@ -4,6 +4,7 @@ priv const DIR_MODE: u32 = 448
 priv const FILE_MODE: u32 = 384
 pub const CHUNK: u64 = 262_144
 priv const STALE_NS: i64 = 86_400_000_000_000
+pub const ID_TAKEN: str = "a different item already has this ID"
 
 /// This machine's own identity, written once by `init`.
 @derive(std.Json)
@@ -81,6 +82,14 @@ pub struct Content {
 pub enum Published {
     New
     Already
+}
+
+/// What a folder holds under an item's ID.
+@derive(Copy, Eq)
+pub enum Stored {
+    Absent
+    Same
+    Different
 }
 
 pub fn side_dir(home: str, side: Side) -> str {
@@ -219,7 +228,7 @@ priv fn lock_file(home: str) -> str { "$home/lock" }
 
 // Peers
 
-priv fn read_peer(home: str, name: str) -> Option<Peer> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+pub fn read_peer(home: str, name: str) -> Option<Peer> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let path = "$home/peers/$name.json"
     let .Some(text) = read_record(path)? else { return .None }
     let peer = try {
@@ -237,12 +246,21 @@ pub fn find_peer(home: str, name: str) -> Peer needs { std.sys.Fs } fails { std.
     peer
 }
 
-pub fn list_peers(home: str) -> Vec<Peer> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let peers: Vec<Peer> = []
+/// Every name that has a peer record, whether or not the record can be read.
+pub fn peer_names(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
     for e in std.sys.Fs.list("$home/peers")? {
         if !e.name.ends_with(".json") { continue }
         let name = e.name[0..e.name.len() - 5].clone()
-        if !is_device_name(name) { continue }
+        if is_device_name(name) { names.push(name) }
+    }
+    names
+}
+
+/// Fails on any damaged record, so that enrolling never misses a device it should have compared.
+pub fn list_peers(home: str) -> Vec<Peer> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let peers: Vec<Peer> = []
+    for name in peer_names(home)? {
         if read_peer(home, name)? is .Some(p) { peers.push(p.clone()) }
     }
     peers
@@ -340,15 +358,31 @@ pub fn publish(home: str, side: Side, dir: str, item: Item, text: str) -> Publis
     result
 }
 
-/// Whether this exact item is already stored, flushed so that it is safe to say so.
+/// Looks for this exact item, flushed so that it is safe to say it is stored. Only a valid record can
+/// show that the ID is taken; a missing or damaged one fails, because it may yet be repaired.
+pub fn find_stored(home: str, side: Side, id: str, text: str) -> Stored
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !std.sys.Fs.exists(item_dir(home, side, id))? { return .Absent }
+    let have = try {
+        load_entry(home, side, id)?
+    } catch {
+        // This text can reach the other side, so it names no path.
+        Problem { .. } => fail Problem { text: "the stored record is missing or damaged" }
+        _ => ?
+    }
+    if have.text != text { return .Different }
+    sync_dir(side_dir(home, side))?
+    .Same
+}
+
+/// Whether this exact item is already stored. A different item with the same ID is a `Problem`.
 pub fn confirm_stored(home: str, side: Side, id: str, text: str) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let dir = item_dir(home, side, id)
-    if !std.sys.Fs.exists(dir)? { return false }
-    let same = if read_record("$dir/item.json")? is .Some(have) { have == text } else { false }
-    if !same { fail Problem { text: "a different item already has this ID" } }
-    sync_dir(side_dir(home, side))?
-    true
+    match find_stored(home, side, id, text)? {
+        .Absent => false,
+        .Same => true,
+        .Different => fail Problem { text: ID_TAKEN },
+    }
 }
 
 /// Saves a private copy of `path` in `out`, ready to deliver or to be collected.
