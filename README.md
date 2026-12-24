@@ -114,7 +114,7 @@ presence: box last reached 91 s ago
 |---|---|
 | `hako init --name NAME` | Sets up the Hako folder: `$HAKO_HOME`, or `~/.local/share/hako` |
 | `hako peer add NAME --ssh HOST --allow send,return` | Shows the other side's ID, asks you to confirm, then remembers it. Use `--local PATH` for a folder on this machine |
-| `hako peer remove NAME` | Stops all contact |
+| `hako peer remove NAME` | Stops all contact. Spell the name as you enrolled it |
 | `hako send FILE --to NAME` | Saves a copy, then tries to deliver it |
 | `hako sync` | Retries what is unsettled and collects replies |
 | `hako` | Lists items and their last known state |

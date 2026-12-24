@@ -166,7 +166,7 @@ priv fn save_pairing(home: str, mine: Identity, card: Card, consent: Consent)
         mine: mine.clone(), accept: consent.accept, collect: consent.collect,
     }
     std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
-        check_taken(home, new.name, new.id)?
+        check_taken(home, new.name, new.id, !has_record(pairing_dir(home), new.name)?)?
         for other in list_pairings(home)? {
             // This device may have changed its key since, but a key was never both its own and another's.
             if is_same(new.identity, other.mine) || is_same(new.mine, other.identity) {

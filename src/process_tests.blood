@@ -182,6 +182,35 @@ test "permissions and removal stop contact" {
     }
 }
 
+test "a name in another case neither replaces nor removes a device" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            let home = "$root/desk"
+            assert run_hako(home, ["init", "--name", "desk"], "")?.code == 0
+            for side in ["one", "two"] { assert run_hako("$root/$side", ["init", "--name", side.clone()], "")?.code == 0 }
+            assert run_hako(home, ["peer", "add", "Box", "--local", "$root/one", "--allow", "send"], "y\n")?.code == 0
+            let record = std.sys.Fs.read_text("$home/peers/Box.json")?
+            for side in ["one", "two"] {
+                let r = run_hako(home, ["peer", "add", "box", "--local", "$root/$side", "--allow", "send"], "y\n")?
+                assert r.code == 1 && r.err.contains("already enrolled")
+            }
+            for name in ["box", "BOX"] {
+                let r = run_hako(home, ["peer", "remove", name.clone()], "")?
+                assert r.code == 1 && r.err == "hako: $name is not enrolled\n"
+            }
+            assert std.sys.Fs.read_text("$home/peers/Box.json")? == record
+            assert std.sys.Fs.list("$home/peers")?.len() == 1
+
+            // A damaged record goes by its own spelling as well.
+            std.sys.Fs.write("$home/peers/Box.json", b"{")?
+            assert run_hako(home, ["peer", "remove", "box"], "")?.code == 1
+            assert run_hako(home, ["peer", "remove", "Box"], "")?.code == 0
+            assert std.sys.Fs.list("$home/peers")?.is_empty()
+            assert run_hako(home, ["peer", "add", "box", "--local", "$root/two", "--allow", "send"], "y\n")?.code == 0
+        }?
+    }
+}
+
 test "a different device at the same address learns nothing" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hako") { root =>
