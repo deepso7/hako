@@ -1,0 +1,140 @@
+namespace hakod
+
+// When each device last answered as the enrolled one. Kept in memory only, and taken from the syncs
+// that happen anyway, so it says nothing about files and never causes a contact.
+
+priv const SECOND: u64 = 1_000_000_000
+/// How far the two clocks may drift apart before an age is no longer trusted.
+priv const MAX_DRIFT: u64 = 5 * SECOND
+
+/// One instant on both clocks. The first may stand still while the machine sleeps, and the second jumps
+/// when it is set, so an age needs both.
+@derive(Copy)
+pub struct Moment {
+    pub ticks: u64
+    pub wall: i64
+}
+
+pub fn Moment.now() -> Moment needs { std.sys.Clock } {
+    Moment { ticks: std.sys.Clock.now(), wall: std.sys.Clock.wall().ns }
+}
+
+/// A try at reaching a peer, whatever came of it.
+pub struct Contact {
+    pub peer: hako.Peer
+    /// Before connecting, so an age is never too short.
+    pub began: Moment
+}
+
+/// A device that has answered since the daemon started.
+pub struct Seen {
+    pub peer: hako.Peer
+    pub reached: Moment
+    /// Whether another device answered in its place after that.
+    pub replaced: bool = false
+    /// Whether it was last logged as recent. `.None` before the first line.
+    pub told: Option<bool> = .None
+}
+
+/// Notes every contact on its way to the transport below.
+pub layer Timed(contacts: view Mutex<Vec<Contact>>): hako.Transport needs { hako.Transport, std.sys.Clock } {
+    fn open(peer: hako.Peer) fails { hako.Lost } {
+        let began = Moment.now()
+        contacts.with { mut c => c.push(Contact { peer: peer.clone(), began }) }
+        hako.Transport.open(peer)?
+    }
+    ..
+}
+
+/// How long a device counts as recently reached, in nanoseconds: three syncs at the usual pace.
+pub fn recent_ns(pace: Pace) -> u64 { pace.every * 3 * SECOND }
+
+/// Adds what one sync learned. Contact lost after the greeting still reached the device.
+pub fn learn(mut seen: Vec<Seen>, r: hako.SyncReport, contacts: Vec<Contact>) {
+    for p in r.peers {
+        match p.outcome {
+            .Finished | .NoContact(.Lost { .. }) => {
+                for c in contacts {
+                    if c.peer.id == p.id && c.peer.name == p.name { reach(mut seen, c) }
+                }
+            }
+            .NoContact(.WrongDevice) => {
+                for i in 0..seen.len() {
+                    if seen[i].peer.id == p.id { seen[i].replaced = true }
+                }
+            }
+            .NoContact { .. } | .NotContacted | .BadRecord { .. } => {}
+        }
+    }
+}
+
+priv fn reach(mut seen: Vec<Seen>, c: Contact) {
+    for i in 0..seen.len() {
+        if seen[i].peer.id == c.peer.id {
+            seen[i] = Seen { peer: c.peer.clone(), reached: c.began, told: seen[i].told }
+            return
+        }
+    }
+    seen.push(Seen { peer: c.peer.clone(), reached: c.began })
+}
+
+/// Forgets devices that are no longer enrolled, or are now looked for in another place.
+pub fn keep_enrolled(mut seen: Vec<Seen>, enrolled: Vec<hako.Peer>) {
+    let kept: Vec<Seen> = []
+    for s in seen {
+        for p in enrolled {
+            if p.id == s.peer.id && is_same_place(p, s.peer) {
+                kept.push(Seen { peer: p.clone(), ..s.clone() })
+                break
+            }
+        }
+    }
+    seen = kept
+}
+
+priv fn is_same_place(a: hako.Peer, b: hako.Peer) -> bool {
+    a.transport == b.transport && a.address == b.address && a.remote_dir == b.remote_dir
+}
+
+/// One line for each device that became recent, or stopped being so, since the last call.
+pub fn changes(mut seen: Vec<Seen>, recent: u64, now: Moment) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..seen.len() {
+        let (age, sure) = age_of(seen[i].reached, now)
+        let is_recent = !seen[i].replaced && sure && age < recent
+        if seen[i].told is .Some(before) && before == is_recent { continue }
+        seen[i].told = .Some(is_recent)
+        let name = seen[i].peer.name
+        let ago = "${age / SECOND} s ago"
+        out.push(if is_recent {
+            "presence: $name recently reached, $ago"
+        } else if seen[i].replaced {
+            "presence: $name last reached $ago, and a different device answered since"
+        } else if !sure {
+            "presence: $name last reached about $ago, but the clock jumped or the machine slept"
+        } else {
+            "presence: $name last reached $ago"
+        })
+    }
+    out
+}
+
+/// How long until a device that was logged as recent stops being so.
+pub fn next_lapse(seen: Vec<Seen>, recent: u64, now: Moment) -> Option<u64> {
+    let soonest: Option<u64> = .None
+    for s in seen {
+        if !(s.told is .Some(true)) { continue }
+        let (age, _) = age_of(s.reached, now)
+        let left = if age < recent { recent - age } else { 0 }
+        soonest = .Some(std.num.min(left, soonest ?? left))
+    }
+    soonest
+}
+
+/// The longer of the two clocks' answers, and whether they agree.
+priv fn age_of(since: Moment, now: Moment) -> (u64, bool) {
+    let ticks = now.ticks - since.ticks
+    if now.wall < since.wall { return (ticks, false) }
+    let wall = (now.wall - since.wall).to_u64()
+    if wall > ticks { (wall, wall - ticks <= MAX_DRIFT) } else { (ticks, ticks - wall <= MAX_DRIFT) }
+}
