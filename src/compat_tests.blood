@@ -251,6 +251,45 @@ test "an old desk can send, collect and confirm" {
     }
 }
 
+test "an old box can receive, hand over and be told" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            old_home("$root/desk", r#"{"v":1,"id":"11111111-1111-4111-8111-111111111111","name":"desk"}"#, "out", ITEM, SENT_TEXT, "crash.log", "hello")?
+            put_text("$root/desk/peers/box.json", r#"{"v":1,"name":"box","id":"22222222-2222-4222-8222-222222222222","transport":"local","address":"/box","remote_dir":"","send":true,"back":true}"#)?
+            let answers: Vec<str> = [
+                r#"{"v":1,"op":"hello","id":"22222222-2222-4222-8222-222222222222","name":"box","item":"","path":"","reason":"","expired":false}"#,
+                r#"{"v":0,"op":"ready","id":"33333333-3333-4333-8333-333333333333","name":"","item":"","path":"","reason":"","expired":false}"#,
+                r#"{"v":0,"op":"stored","id":"33333333-3333-4333-8333-333333333333","name":"","item":"","path":"","reason":"","expired":false}"#,
+                OFFER_LINE,
+                r#"{"v":0,"op":"end","id":"","name":"","item":"","path":"","reason":"","expired":false}"#,
+                OFFER_LINE.replace("\"op\":\"reply\"", "\"op\":\"item\""),
+                r#"patch{"v":0,"op":"ok","id":"44444444-4444-4444-8444-444444444444","name":"","item":"","path":"","reason":"","expired":false}"#,
+            ]
+            put_text("$root/answers", "${std.text.join(answers, "\n")}\n")?
+            // Stands in for the old box: gives its answers, then keeps everything the desk sent.
+            let old_box = stand_in("sh", ["-c", "cat '$root/answers'; exec cat > '$root/asked'"])
+            // A fixed clock, so the item never expires.
+            provide { std.sys.Clock.Fixed } {
+                assert contact_with(root, old_box, 5_000_000_000)?.0 == 0
+            }
+
+            let asked = std.sys.Fs.read_text("$root/asked")?.trim().lines()
+            assert asked.len() == 5
+            assert has_fields(asked[0], r#"{"v":1,"op":"hello","id":"11111111-1111-4111-8111-111111111111","name":"desk"}"#)?
+            assert has_fields(asked[1], "{\"op\":\"put\",\"item\":${std.json.encode(SENT_TEXT)}}")?
+            // The item's five bytes come straight before the next message.
+            assert asked[2].starts_with("hello{") && has_fields(asked[2].replace("hello{", "{"), r#"{"op":"list"}"#)?
+            assert has_fields(asked[3], r#"{"op":"get","id":"44444444-4444-4444-8444-444444444444"}"#)?
+            assert has_fields(asked[4], r#"{"op":"ack","id":"44444444-4444-4444-8444-444444444444"}"#)?
+
+            assert read_receipt("$root/desk", ITEM)? is .Some(r) && r.stored
+            let reply = "$root/desk/in/44444444-4444-4444-8444-444444444444"
+            assert std.sys.Fs.read_text("$reply/item.json")? == REPLY_TEXT
+            assert std.sys.Fs.read_text("$reply/file/fix.patch")? == "patch"
+        }?
+    }
+}
+
 test "an old desk is told what went wrong" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Live } {
         old_box()?
