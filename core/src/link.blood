@@ -41,10 +41,12 @@ priv fn is_plain(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
 }
 
-/// The caller's own name for a transport. The names Hako uses itself are taken, and so is `p2p`: that
-/// is for a device that has proved its ID, which nothing here can check yet.
+/// Kept for a device that has proved its ID, which nothing here can check yet. No peer is saved with it.
+priv const PROVED_TRANSPORT: str = "p2p"
+
+/// The caller's own name for a transport. The names Hako uses itself are taken.
 priv fn is_other_transport(s: str) -> bool {
-    is_device_name(s) && s != "local" && s != "ssh" && s != "p2p"
+    is_device_name(s) && s != "local" && s != "ssh" && s != PROVED_TRANSPORT
 }
 
 /// One line of text, short enough to leave room in the peer's record.
