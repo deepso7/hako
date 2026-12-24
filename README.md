@@ -148,4 +148,17 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 
 Tests that run the built program are in `src/`; the library's own are in `core/src/`.
 
+Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file and collects a reply through the library alone, and prints nothing. To run it on the current commit, from this folder after a build:
+
+```sh
+hako=$PWD
+git tag outside-check
+cp -R outside /tmp/hako-outside && cd /tmp/hako-outside
+blood pkg add "file://$hako" --tag outside-check --path core --name hako --caps Clock,Fs,Process,Random
+blood check
+blood build outside.main -o build/outside
+HAKO_BIN=$hako/build/hako blood test
+git -C "$hako" tag -d outside-check
+```
+
 The library has no release yet, and its names can still change.
