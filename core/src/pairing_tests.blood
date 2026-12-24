@@ -378,6 +378,21 @@ test "a key of this device is never taken for another device" {
     }
 }
 
+test "the new pairs folder is flushed before anything is saved in it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, PrintedSteps } {
+        old_desk()?
+        upgrade_home("/desk")?
+        std.sys.Stdio.Capture.clear_stderr()
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        let steps: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stderr_text()?.lines() {
+            // The temporary name is different every time.
+            steps.push(if line.starts_with("create /desk/pairs/") { "create record" } else { line.clone() })
+        }
+        assert steps == ["make /desk/pairs", "flush /desk", "create record", "flush /desk/pairs"]
+    }
+}
+
 test "only an upgrade that was asked for changes the folder" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
         old_desk()?
