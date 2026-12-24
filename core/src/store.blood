@@ -253,8 +253,13 @@ pub fn find_peer(home: str, name: str) -> Peer needs { std.sys.Fs } fails { std.
 
 /// Every name that has a peer record, whether or not the record can be read.
 pub fn peer_names(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    record_names("$home/peers")?
+}
+
+/// The names of the records in `dir`.
+priv fn record_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let names: Vec<str> = []
-    for e in std.sys.Fs.list("$home/peers")? {
+    for e in std.sys.Fs.list(dir)? {
         if !e.name.ends_with(".json") { continue }
         let name = e.name[0..e.name.len() - 5].clone()
         if is_device_name(name) { names.push(name) }
@@ -277,34 +282,49 @@ pub fn save_peer(home: str, peer: Peer) needs { std.sys.Fs } fails { std.sys.IoE
         fail Problem { code: .NotAllowed, text: "${peer.name} has not proved its ID, so it cannot be saved as p2p" }
     }
     std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
-        for other in list_peers(home)? {
-            if other.name == peer.name && other.id != peer.id {
-                fail Problem {
-                    code: .Conflict,
-                    text: "${peer.name} is already enrolled as a different device. Remove it first",
-                }
-            }
-            if other.name != peer.name && other.id == peer.id {
-                fail Problem { code: .Conflict, text: "that device is already enrolled as ${other.name}" }
-            }
-        }
+        check_taken(home, peer.name, peer.id)?
         write_record("$home/peers/${peer.name}.json", std.json.encode(peer))?
     }?
 }
 
+/// A name stands for one device and a device has one name, however it is enrolled.
+priv fn check_taken(home: str, name: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let known = [(p.name.clone(), p.id.clone()) for p in list_peers(home)?]
+    for p in list_pairings(home)? { known.push((p.name.clone(), p.id.clone())) }
+    for (other_name, other_id) in known {
+        if other_name == name && other_id != id {
+            fail Problem { code: .Conflict, text: "$name is already enrolled as a different device. Remove it first" }
+        }
+        if other_name != name && other_id == id {
+            fail Problem { code: .Conflict, text: "that device is already enrolled as $other_name" }
+        }
+    }
+}
+
+/// Forgets a device: how to reach it, and what it may ask for if it is paired.
 pub fn remove_peer(home: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if !is_device_name(name) { fail Problem { code: .NotEnrolled, text: "${printable(name)} is not enrolled" } }
     std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
-        try {
-            std.sys.Fs.remove("$home/peers/$name.json")?
-        } catch {
-            std.sys.IoError { kind, .. } if kind is .NotFound => {
-                fail Problem { code: .NotEnrolled, text: "$name is not enrolled" }
-            }
-            e => fail e
+        // What it may do here goes first, in case the rest fails.
+        let paired = remove_record(pairing_dir(home), name)?
+        if !remove_record("$home/peers", name)? && !paired {
+            fail Problem { code: .NotEnrolled, text: "$name is not enrolled" }
         }
-        sync_dir("$home/peers")?
     }?
+}
+
+/// Removes a record for good. Answers whether there was one.
+priv fn remove_record(dir: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = try {
+        std.sys.Fs.remove("$dir/$name.json")?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => false
+        e => fail e
+    }
+    // Flushed even when it is gone already: the removal before this one may have failed to.
+    if found || std.sys.Fs.exists(dir)? { sync_dir(dir)? }
+    found
 }
 
 // Staging and publishing

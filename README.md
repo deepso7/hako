@@ -175,6 +175,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `desk.blood` | The side that connects, enrols, sends and collects |
 | `report.blood` | The events the desk tells while it works |
 | `outcome.blood` | What a call returns about each peer, item and reply |
+| `pairing.blood` | Which devices may ask this one for something, by proved key. Not in use yet |
 
 | File in `src/` | Holds |
 |---|---|
@@ -236,5 +237,14 @@ To reach a device without starting a program, provide a `Transport` and use the 
 `deliver` and `sync_all` return a `SyncReport`: one outcome for each peer, item and reply that the call handled. A call that does not fail may still have delivered nothing, so read `sent`. For example, an item whose device is no longer enrolled is listed as `Waiting` or `Unknown`, with `NotEnrolled` as the reason. A report says what that call learned and `item_state` says what is known now, so the two can differ.
 
 Every report lists the expired items it met, again each time, so your program keeps its own record of what its user has seen. The command keeps its record in `notices/` in the Hako folder. The library never reads or writes that, so your program cannot use up the command's notices.
+
+### Pairing, not in use yet
+
+`pairing.blood` holds the rules for two devices that talk without SSH. **They are rules and records only.** No command or library call pairs devices yet, nothing carries or proves the connection, and `serve` does not ask these rules. It believes the ID it is told, so never offer it to a network.
+
+- **Both sides pair.** Each owner gives the other a public card and confirms its ID and key another way. Each decides alone what the other device may do: put items here, collect its replies, or nothing, which is the default.
+- **The key decides who is calling.** The program that owns the connection has to prove it. An ID or name that the caller sends never lets it in.
+- **Enrolling a device over SSH or locally pairs nothing,** and pairing does not say how to reach a device.
+- **`hako peer remove` also ends a pairing.** Every later question is refused, but a transfer already under way is not stopped. An older `hako` leaves the pairing in `pairs/` in the Hako folder.
 
 A refusal is a `Problem` with a `text` to show and a `code` to act on. Trouble with a file or the disk is a `std.sys.IoError`. `outside/src/main.blood` shows most of this in use.
