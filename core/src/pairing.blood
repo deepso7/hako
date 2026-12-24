@@ -227,17 +227,33 @@ priv fn list_pairings(home: str) -> Vec<Pairing> needs { std.sys.Fs } fails { st
     out
 }
 
+/// The pairings that can be read, and the first disk error met on the way. A record that cannot be read
+/// allows nothing, and does not shut out the other devices.
+priv fn readable_pairings(home: str) -> (Vec<Pairing>, Option<std.sys.IoError>) needs { std.sys.Fs } {
+    let out: Vec<Pairing> = []
+    let trouble: Option<std.sys.IoError> = .None
+    let names = try { pairing_names(home)? } catch { e => return ([], .Some(e)) }
+    for name in names {
+        try {
+            if read_pairing(home, name)? is .Some(p) { out.push(p.clone()) }
+        } catch {
+            Problem { .. } => continue
+            std.sys.IoError { kind, path } => if trouble.is_none() { trouble = .Some(std.sys.IoError { kind, path }) }
+        }
+    }
+    (out, trouble)
+}
+
 /// What to call the device that sent `item`: the name this user gave it, if it is paired. The name in
 /// the item is only what the sender says, and could be that of another device.
-pub fn sender_name(home: str, item: Item) -> str needs { std.sys.Fs } {
-    let paired = try {
-        list_pairings(home)?
-    } catch {
-        Problem { .. } => []
-        std.sys.IoError { .. } => []
-    }
-    for p in paired { if p.id == item.from { return p.name.clone() } }
-    item.from_name.clone()
+pub fn sender_name(home: str, item: Item) -> str needs { std.sys.Fs } { name_of(home, item.from, item.from_name) }
+
+/// As `sender_name`, for the device that `item` is for. A reply names it as it named itself.
+pub fn recipient_name(home: str, item: Item) -> str needs { std.sys.Fs } { name_of(home, item.to, item.to_name) }
+
+priv fn name_of(home: str, id: str, claimed: str) -> str needs { std.sys.Fs } {
+    for p in readable_pairings(home).0 { if p.id == id { return p.name.clone() } }
+    claimed.clone()
 }
 
 priv fn held_for(home: str, id: str) -> u64
@@ -262,20 +278,17 @@ priv fn admit(home: str, guest: Guest) -> Pairing needs { std.sys.Fs } fails { s
         fail Problem { code: .NotEnrolled, text: "this folder has not been upgraded for pairing" }
     }
     let found: Option<Pairing> = .None
-    for name in pairing_names(home)? {
-        // A record that cannot be read allows nothing, and does not shut out the other devices.
-        let read: Option<Pairing> = try {
-            read_pairing(home, name)?
-        } catch {
-            Problem { .. } => .None
-            std.sys.IoError { .. } => .None
-        }
-        let .Some(p) = read else { continue }
+    let (paired, trouble) = readable_pairings(home)
+    for p in paired {
         if !is_same(p.identity, guest.who) { continue }
         if found.is_some() { fail Problem { code: .Conflict, text: "more than one paired device has that key" } }
         found = .Some(p.clone())
     }
-    let .Some(p) = found else { fail Problem { code: .NotEnrolled, text: "the caller is not paired" } }
+    let .Some(p) = found else {
+        // The record that could not be read may be the caller's.
+        if trouble is .Some(e) { fail e.clone() }
+        fail Problem { code: .NotEnrolled, text: "the caller is not paired" }
+    }
     // Its owner agreed to another key of this device. The pairing stays, but both have to pair again.
     if !is_same(p.mine, guest.mine) {
         fail Problem { code: .NotAllowed, text: "${p.name} was paired with another key of this device. Pair again" }

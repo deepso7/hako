@@ -211,6 +211,31 @@ test "a name in another case neither replaces nor removes a device" {
     }
 }
 
+test "a paired device goes by the name its user chose, and what is sent stays as it was" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let box = "$root/box"
+            std.sys.Fs.write("$root/f", b"f")?
+            let id = saved_id(run_hako("$root/desk", ["send", "$root/f", "--to", "box"], "")?)
+            let desk = open_home("$root/desk")?.id
+            // As a program that hosts paired devices leaves the folder, beside a damaged record.
+            std.sys.Fs.write("$box/device.json", std.bytes.of_str(std.json.encode(Device { v: 2, ..open_home(box)? })))?
+            std.sys.Fs.create_dir_mode("$box/pairs", 448)?
+            std.sys.Fs.write("$box/pairs/a.json", b"{")?
+            let keys = r#""identity":{"transport":"example.link","key":"A"},"mine":{"transport":"example.link","key":"B"}"#
+            std.sys.Fs.write("$box/pairs/laptop.json", std.bytes.of_str("{\"v\":1,\"name\":\"laptop\",\"id\":\"$desk\",$keys}"))?
+
+            assert run_hako(box, ["back", id, "$root/f"], "")?.out.ends_with("\nWaiting for laptop to collect it\n")
+            let status = run_hako(box, [], "")?.out
+            assert status.contains("  to laptop  waiting for laptop to collect it") && status.contains("  from laptop  ")
+            assert !status.contains("desk")
+            assert list_entries(box, .Out)?.entries[0].item.to_name == "desk"
+            assert run_hako("$root/desk", ["sync"], "")?.out.contains("received f, reply to f")
+        }?
+    }
+}
+
 test "a different device at the same address learns nothing" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hako") { root =>

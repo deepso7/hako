@@ -54,9 +54,10 @@ priv fn check_aliases() needs { std.sys.Fs, std.test.Asserts } fails { std.sys.I
         for id in [REPLY, BOX] { assert save_code(known_as(name, id))? is .Some(.Conflict) }
         assert pair_code(far, agree(name, far))? is .Some(.Conflict)
         assert pair_code(box_card(), agree(name, box_card()))? is .Some(.Conflict)
-        assert remove_code(name)? is .Some(.NotEnrolled)
+        assert remove_code(name)? is .Some(.NotEnrolled) && find_code(name)? is .Some(.NotEnrolled)
     }
-    assert std.sys.Fs.read_text("/desk/peers/Box.json")? == peer && peer_names("/desk")? == ["Box"]
+    assert std.sys.Fs.read_text("/desk/peers/Box.json")? == peer && find_code("Box")?.is_none()
+    assert peer_names("/desk")? == ["Box"]
     assert pairing_names("/desk")?.is_empty()
 
     // The same with only a pairing to collide with.

@@ -393,6 +393,50 @@ test "the new pairs folder is flushed before anything is saved in it" {
     }
 }
 
+/// Fails to open one file, as a disk with an error would.
+layer Unreadable(move path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(p: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if p == path { fail std.sys.io(.Other { code: 5 }, p) }
+        std.sys.Fs.open(p, how)?
+    }
+    ..
+}
+
+/// What stops the box from putting an item here.
+priv fn put_trouble() -> str needs { std.sys.Fs } {
+    try {
+        check_guest("/desk", BOX, .Some(box_guest()), .Accept)?
+        "none"
+    } catch {
+        Revoked { .. } => "revoked"
+        std.sys.IoError { .. } => "disk"
+    }
+}
+
+test "a disk error is not taken for a pairing that ended" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), Consent { accept: true, ..agree("box", box_card()) })?
+        // One record is listed before the box's, and one after it.
+        for (name, id, key) in [("a", REPLY, "KeyA"), ("z", ITEM, "KeyZ")] {
+            let card = Card { id: id.clone(), identity: identity_of(key), ..box_card() }
+            save_pairing("/desk", identity_of(OWN_KEY), card, agree(name, card))?
+        }
+        for name in ["a", "z"] { provide { Unreadable("/desk/pairs/$name.json") } { assert put_trouble() == "none" } }
+        provide { Unreadable("/desk/pairs/box.json") } {
+            assert put_trouble() == "disk"
+            // Damage elsewhere does not hide the disk error, and is not one itself.
+            put_text("/desk/pairs/a.json", "{")?
+            put_text("/desk/pairs/z.json", "{")?
+            assert put_trouble() == "disk"
+        }
+        assert put_trouble() == "none"
+        put_text("/desk/pairs/box.json", "{")?
+        assert put_trouble() == "revoked"
+    }
+}
+
 test "only an upgrade that was asked for changes the folder" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
         old_desk()?
@@ -525,6 +569,10 @@ test "an item from a paired device is shown under the name this user gave it" {
         assert sender_name("/desk", item) == "far"
         save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
         assert sender_name("/desk", item) == "box"
-        assert sender_name("/desk", Item { from: REPLY, ..item }) == "far"
+        // Trouble with another record does not bring the claimed name back.
+        put_text("/desk/pairs/a.json", "{")?
+        assert sender_name("/desk", item) == "box"
+        assert sender_name("/desk", Item { from: REPLY, ..item.clone() }) == "far"
+        provide { Unreadable("/desk/pairs/a.json") } { assert sender_name("/desk", item) == "box" }
     }
 }

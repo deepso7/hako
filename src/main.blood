@@ -142,7 +142,7 @@ priv fn back(home: str, id: str, file: str) -> u8
     let original = find_received(home, id)?.item
     let e = save_reply(home, original.id, file)?
     say("Saved ${summary(e.item)}, reply to ${original.name}")
-    say("Waiting for ${original.from_name} to collect it")
+    say("Waiting for ${recipient_name(home, e.item)} to collect it")
     0
 }
 
@@ -158,7 +158,7 @@ priv fn status(home: str) -> u8
     if sent.entries.is_empty() && received.entries.is_empty() { say("${device.name} has no items yet") }
     let failed = false
     for e in sent.entries {
-        let to = e.item.to_name
+        let to = recipient_name(home, e.item)
         let .Ok(known) = readable_state(home, e.item) else {
             failed = true
             continue

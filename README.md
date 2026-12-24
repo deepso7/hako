@@ -250,7 +250,7 @@ A program with its own way of connecting can let other devices in without SSH. *
 | `count_held` | Counts what is still here for an ID. Show it before pairing, because the ID on a card is only a claim |
 | `pair` | Remembers the device on a card and what it may do: put items here, collect its replies, or nothing, which is the default |
 | `serve_peer` | Answers one paired device over your `Connection`. You pass in both keys, as your transport proved them |
-| `sender_name` | The name your user gave the device that sent an item |
+| `sender_name`, `recipient_name` | The name your user gave the device that sent an item, or that it is for |
 
 - **Your transport must prove both ends.** Hako compares the keys you pass in and cannot tell whether they were proved. An ID or name that the caller sends never lets it in.
 - **Use `serve_peer`, never `serve`, where others can connect.** `serve` believes the ID it is told, so it is only for desks that could get in anyway, as over SSH. Pairing does not change it.
