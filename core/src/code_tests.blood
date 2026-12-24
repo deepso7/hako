@@ -58,7 +58,7 @@ test "a missing item and a damaged one have different codes" {
     }
 }
 
-test "codes tell an unknown peer from a damaged record and a taken name" {
+test "codes tell an unknown peer from a damaged record, a taken name and an unproved one" {
     provide { std.sys.MemFs } {
         old_desk()?
         for name in ["box", "../device"] {
@@ -69,6 +69,8 @@ test "codes tell an unknown peer from a damaged record and a taken name" {
             v: LAYOUT, name: "box", id: BOX, transport: "local", address: "/box", send: true, back: true,
         }
         assert save_code(peer)?.is_none()
+        assert save_code(Peer { transport: "p2p", ..peer.clone() })? is .Some(.NotAllowed)
+        assert find_peer("/desk", "box")?.transport == "local"
         assert save_code(Peer { name: "far", ..peer.clone() })? is .Some(.Conflict)
         assert save_code(Peer { id: REPLY, ..peer })? is .Some(.Conflict)
         put_text("/desk/peers/box.json", "{")?

@@ -1,12 +1,17 @@
 namespace outside
 
 /// Sends a file, collects a reply and replaces a device using only the library: `outside HAKO_PROGRAM EMPTY_FOLDER`.
+/// With `outside EMPTY_FOLDER` it does the first two over its own connection and starts no program.
 /// Prints nothing unless it fails, and this package never asks for `.Stdio`.
 pub fn main()
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, std.Malformed, hako.Problem } {
     let args = std.os.args()
-    if args.len() != 2 { fail hako.Problem { text: "usage: outside HAKO_PROGRAM EMPTY_FOLDER" } }
+    if args.len() == 1 {
+        provide { std.tasks.PoolTasks } { outside.memory.round_trip(args[0])? }
+        return
+    }
+    if args.len() != 2 { fail hako.Problem { text: "usage: outside [HAKO_PROGRAM] EMPTY_FOLDER" } }
     std.sys.Process.ignore_sigpipe()
     provide { hako.Report.Silent } {
         round_trip(args[0], args[1])?

@@ -136,8 +136,9 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `store.blood` | The folder layout, saving, and item state |
 | `wire.blood` | The messages between the two sides |
 | `connection.blood` | What the answering side reads from and writes to |
+| `transport.blood` | What the connecting side opens, reads from and writes to, and the version that starts a program |
 | `box.blood` | The side that answers |
-| `link.blood` | How the other side is started: directly, or through `ssh` |
+| `link.blood` | The command that starts the other side: directly, or through `ssh` |
 | `desk.blood` | The side that connects, enrols, sends and collects |
 | `report.blood` | The events the desk tells while it works |
 | `outcome.blood` | What a call returns about each peer, item and reply |
@@ -151,7 +152,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 
 Tests that run the built program are in `src/`; the library's own are in `core/src/`.
 
-Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. To run it on the current commit, from this folder after a build:
+Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. It also does the first two over a connection of its own, without starting a process. To run it on the current commit, from this folder after a build:
 
 ```sh
 hako=$PWD
@@ -175,9 +176,19 @@ The library has no release yet, and its names can still change. These are the ca
 | `save_reply` | Saves a reply to a received item, for the other side to collect |
 | `deliver` | Delivers one saved item to its device, and does nothing else |
 | `sync_all` | Delivers what is unsettled and collects replies |
+| `probe_over`, `deliver_over`, `sync_all_over` | The same three over a connection of your own |
+| `serve` | Answers a desk over a connection of your own |
 | `list_entries`, `item_state` | Reads the items and their last known state |
 
 `probe`, `deliver` and `sync_all` need the path of a `hako` program, and tell events to a `Report`; `Report.Silent` ignores them.
+
+To reach a device without starting a program, provide a `Transport` and use the `_over` calls. They need no `Process`. The device's side provides a `Connection` and calls `serve`. Enrol the device with `Place.Other`, which records your own name for the transport and an address that only it reads. The protocol, the folder and the time limits stay the same. Three things are yours to get right:
+
+- **Prove who is on the other end, in both directions.** `serve` trusts the ID a desk gives, and the desk can only compare the box's ID with the enrolled one. Over SSH, the SSH login and host key prove the rest. Hako adds no encryption or sign-in to a connection of yours.
+- **Give up in time.** `open` limits its own wait, and reading and writing are told how long to wait. `Connection` is not told, so end it when the desk is gone.
+- **Sync such devices yourself.** The `hako` command and `sync_all` pass over them as records they cannot use, and `hako sync` exits `1`. In the same way, your transport's `check` decides which records it takes.
+
+`outside/src/memory.blood` is a small example, with both sides in one program.
 
 `deliver` and `sync_all` return a `SyncReport`: one outcome for each peer, item and reply that the call handled. A call that does not fail may still have delivered nothing, so read `sent`. For example, an item whose device is no longer enrolled is listed as `Waiting` or `Unknown`, with `NotEnrolled` as the reason. A report says what that call learned and `item_state` says what is known now, so the two can differ.
 

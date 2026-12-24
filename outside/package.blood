@@ -3,5 +3,5 @@ Package {
     version: "0.1.0"
     entry: "outside.main"
     src: "src"
-    caps: [.Fs, .Process, .Env, .Clock, .Random]
+    caps: [.Fs, .Process, .Env, .Clock, .Random, .Scheduler]
 }

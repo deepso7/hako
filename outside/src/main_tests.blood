@@ -26,3 +26,22 @@ test "a separate program sends and collects without printing" {
         }?
     }
 }
+
+test "a separate program reaches a device over its own connection" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("outside") { root =>
+            let hako = std.sys.Env.var("HAKO_BIN") ?? "HAKO_BIN is not set"
+            let trip = run(std.sys.Fs.resolve("build/outside")?, root, [root.clone()])?
+            assert trip.stderr == "" && trip.stdout == ""
+            assert trip.status is .Code(0)
+            // The command reads the folder as its own, but cannot reach a device enrolled like this.
+            let status = run(hako, "$root/desk", [])?
+            assert status.status is .Code(0)
+            assert status.stdout.contains("  question  8 B  to box  delivered")
+            assert status.stdout.contains("  answer  6 B  from box  received, reply to question")
+            let sync = run(hako, "$root/desk", ["sync"])?
+            assert sync.status is .Code(1) && sync.stdout == ""
+            assert sync.stderr == "hako: skipped box: box is reached in a way this version does not know\n"
+        }?
+    }
+}
