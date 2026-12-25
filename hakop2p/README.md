@@ -2,11 +2,11 @@
 
 `hakop2p` lets a program send Hako files over [MiniP2P](https://github.com/deepso7/minip2p), where each device proves its key to the other. It is optional: the `hako` library, `hako` and `hakod` do not use it.
 
-**Experimental, and for one machine only.** The pinned [binding](https://github.com/deepso7/minip2p-blood) 0.17.0 sets these limits:
+**Experimental: for trying out on one machine, not for real use.** The pinned [binding](https://github.com/deepso7/minip2p-blood) 0.17.0 sets these limits:
 
 - **Loopback only.** A node listens on `127.0.0.1`, and this package refuses to dial anything else.
 - **Keys do not last.** Every node gets a new key, which cannot be saved. Once a node is closed, its pairings and address are of no use, and both sides have to pair and enrol again.
-- **Linux on x86-64 only,** with glibc. The binding includes a prebuilt native library, which runs with your program's privileges.
+- **Linux on x86-64 only,** with glibc. There is no Mac version. The binding includes a prebuilt native library, which runs with your program's privileges.
 - **The protocol is called `/echo/1`** on the wire, because the binding cannot choose another name.
 
 The binding is tested with Blood 0.0.22. This package builds and passes its tests with 0.0.20, like the rest of Hako.
@@ -40,11 +40,12 @@ That also gives you `hako` and `minip2p`, at the versions this package was teste
 
 Both folders have to be upgraded and paired first, as the main [README](../README.md#letting-paired-devices-in) describes. Then one side calls `serve_next` in a loop, and the other enrols it and syncs. A node can do both at once, from two tasks. `src/node_tests.blood` shows all of it.
 
-## What it promises
+## What it does
 
-- **A caller is who its key says.** The handshake proves both keys. `serve_next` asks MiniP2P which of the keys you name is at the other end, and gives that one to `serve_peer`. Nothing a caller says about itself counts, and `hako.serve` is never used.
+- **A caller is who its key says, with the pinned 0.17.0.** The handshake proves both keys. `serve_next` asks MiniP2P which of the keys you name is at the other end, and gives that one to `serve_peer`. Nothing a caller says about itself counts, and `hako.serve` is never used. This rests on how that version finds a connection by its key, so check `caller_of` again before moving to another.
 - **A stranger gets no answer,** and what it says is not looked at.
 - **Lost contact is safe.** Sync again: a file is stored once, however often it was sent.
+- **Removing a device does not stop a sync that this side already started.** `hako.remove_peer` cuts off a device that is calling here, even in the middle of a file. A `deliver_over` or `sync_all_over` that is running can still send to it, and only the next one leaves it out.
 - **A quiet caller is dropped** after 30 seconds. Callers are answered one at a time, so it keeps the others waiting that long.
 - **Keep calling.** A node does its network work only inside these calls. One that is left alone for 30 seconds loses its connections, and the next call connects again.
 

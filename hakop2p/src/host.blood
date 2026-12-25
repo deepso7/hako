@@ -73,6 +73,8 @@ priv fn next_call(mut flows: Vec<Flow>) -> Option<minip2p.StreamKey> {
 /// proved key, and connecting to a key that is already connected gives that very connection, without
 /// using the address. So a key whose connection is `conn` is the caller's. The address is for TCP, which
 /// the binding does not have, so asking for a key that is not connected fails at once and sends nothing.
+///
+/// **This was checked for binding 0.17.0 only.** Check it again before the pin moves.
 priv fn caller_of(node: Shared<Mutex<Node>>, conn: u64, callers: [hako.Identity]) -> Option<hako.Identity>
     needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     for who in callers {

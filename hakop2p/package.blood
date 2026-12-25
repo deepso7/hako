@@ -1,4 +1,5 @@
-/// `hakop2p`: Hako over MiniP2P, between programs on one machine. Optional: nothing in Hako uses it.
+/// `hakop2p`: Hako over MiniP2P, between programs on one Linux machine. Experimental and optional:
+/// nothing in Hako uses it. `caller_of` relies on how binding 0.17.0 works, so check it before moving the pin.
 Package {
     name: "hakop2p"
     version: "0.1.0"

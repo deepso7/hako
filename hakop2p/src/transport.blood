@@ -28,7 +28,10 @@ pub layer Dialed(node: view Shared<Mutex<Node>>): hako.Transport
         let .Some(key) = line.with_mutex({ mut l => l }) else { fail std.sys.io(.BrokenPipe, "") }
         write_some(node, key, bytes, timeout_ns)?
     }
-    fn finish() { if line.with_mutex({ mut l => l }) is .Some(key) { say_goodbye(node, key) } }
+    fn finish() {
+        // Taken, because another task may have the stream before `close`.
+        if line.with_mutex({ mut l => std.mem.replace(mut l, .None) }) is .Some(key) { say_goodbye(node, key) }
+    }
     fn close() {
         if line.with_mutex({ mut l => std.mem.replace(mut l, .None) }) is .Some(key) { hang_up(node, key) }
     }
@@ -122,9 +125,13 @@ priv fn say_goodbye(node: Shared<Mutex<Node>>, key: minip2p.StreamKey)
     hang_up(node, key)
     let since = std.sys.Clock.now()
     while try { pause(node, since, GOODBYE_NS)? } catch { std.sys.IoError { .. } => false } {
-        let ended = node.with_mutex { mut n =>
-            if find(n.flows, key) is .Some(i) { n.flows[i].heard_end } else { true }
-        }
-        if ended { return }
+        if node.with_mutex({ mut n => is_over(n.flows, key) }) { return }
     }
+}
+
+/// Whether the conversation that this side ended on the stream is over.
+priv fn is_over(flows: [Flow], key: minip2p.StreamKey) -> bool {
+    let .Some(i) = find(flows, key) else { return true }
+    // Another task may already be using the stream again.
+    flows[i].heard_end || flows[i].active
 }

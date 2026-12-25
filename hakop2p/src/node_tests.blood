@@ -440,6 +440,48 @@ priv fn hang_up_and_leave(a: Shared<Mutex<Node>>, home: str)
     hang_up(a, reach_served(a, b, side_of(b, home))?)
 }
 
+/// Finishes one conversation, starts another on the stream it freed, and only then closes the first.
+/// Answers whether the second one is still going, on that same stream.
+priv fn close_late(node: Shared<Mutex<Node>>, peer: hako.Peer) -> bool
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { hako.Lost } {
+    provide { Dialed(node) } {
+        hako.Transport.open(peer)?
+        hako.Transport.finish()
+        let next = reach(node, peer.address)?
+        // A finish that is still waiting does not wait for the second one either.
+        let over = node.with_mutex { mut n => is_over(n.flows, next) }
+        hako.Transport.close()
+        let going = over && node.with_mutex { mut n =>
+            n.flows.len() == 1 && n.flows[0].key == next && n.flows[0].active
+        }
+        hang_up(node, next)
+        going
+    }
+}
+
+test "closing a finished conversation leaves the next one on its stream alone" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = open_node()?
+            defer close_node(move a)
+            let b = open_node()?
+            defer close_node(move b)
+            let (desk, box) = (side_of(a, "$root/desk"), side_of(b, "$root/box"))
+            make_homes(desk, box)?
+            let peer = hako.find_peer(desk.home, "box")?
+            let stop = std.sync.Atomic.new(false)
+            let going = scope {
+                let serving = fork { serve_all(b, box.home, [desk.who.clone()], stop) }
+                let going = try close_late(a, peer)
+                stop.store(true, .Release)
+                let _ = std.tasks.Task.join_ok(move serving)
+                going
+            }
+            assert going is .Ok(true)
+        }?
+    }
+}
+
 /// Opens a conversation from `a` while `b` does no more than keep its connections going.
 priv fn reach_served(a: Shared<Mutex<Node>>, b: Shared<Mutex<Node>>, box: Side) -> minip2p.StreamKey
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
