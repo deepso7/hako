@@ -604,15 +604,19 @@ pub fn read_attempt(home: str, id: str) -> Option<Attempt> needs { std.sys.Fs } 
 /// failure may already hold the item, so only a receipt settles it. Answers whether it is set now.
 pub fn note_attempt(home: str, id: str, offered: bool, error: str) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
-        let before = read_attempt(home, id)? ?? Attempt { v: LAYOUT, offered: false, error: "" }
-        let next = Attempt { v: LAYOUT, offered: offered || before.offered, error: printable(error) }
-        // A long queue for an unreachable machine should not be flushed to disk again every time.
-        if next.offered != before.offered || next.error != before.error {
-            write_record("${item_dir(home, .Out, id)}/attempt.json", std.json.encode(next))?
-        }
-        next.offered
-    }?
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { => put_attempt(home, id, offered, error)? }?
+}
+
+/// The part of `note_attempt` that needs the lock, which the caller holds.
+priv fn put_attempt(home: str, id: str, offered: bool, error: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let before = read_attempt(home, id)? ?? Attempt { v: LAYOUT, offered: false, error: "" }
+    let next = Attempt { v: LAYOUT, offered: offered || before.offered, error: printable(error) }
+    // A long queue for an unreachable machine should not be flushed to disk again every time.
+    if next.offered != before.offered || next.error != before.error {
+        write_record("${item_dir(home, .Out, id)}/attempt.json", std.json.encode(next))?
+    }
+    next.offered
 }
 
 pub fn item_state(home: str, item: Item) -> State

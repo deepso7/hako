@@ -10,34 +10,76 @@ pub fn round_trip(root: str)
     std.sys.Fs.write("$root/question", b"question")?
     std.sys.Fs.write("$root/answer", b"answer")?
 
-    let _ = connect(desk, box, true)?
+    let _ = connect(desk, box, .Enrol)?
     let sent = hako.save(desk, "box", "$root/question")?.item
-    let first = connect(desk, box, false)?
+    let first = connect(desk, box, .Sync)?
     expect(first.sent.len() == 1 && first.sent[0].outcome is .Delivered, "the question did not arrive")?
     let reply = hako.save_reply(box, sent.id, "$root/answer")?.item
-    let second = connect(desk, box, false)?
+    let second = connect(desk, box, .Sync)?
     expect(second.replies.len() == 1 && second.replies[0].outcome is .Received { .. }, "no reply arrived")?
     expect(hako.item_state(box, reply)? is .Delivered, "the box does not know its reply arrived")?
-    let third = connect(desk, box, false)?
+    let third = connect(desk, box, .Sync)?
     expect(third.sent.is_empty() && third.replies.is_empty(), "something was sent twice")?
+}
+
+priv fn link_key(key: str) -> hako.Identity { hako.Identity { transport: "outside.memory", key: key.clone() } }
+
+/// As `round_trip` between two devices that are paired and not enrolled. A real transport takes both keys
+/// from its handshake. Here the names of the folders stand in for them.
+pub fn paired_round_trip(root: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, hako.Problem } {
+    let (desk, box) = ("$root/a", "$root/b")
+    for name in ["a", "b"] {
+        let _ = hako.init_home("$root/$name", name)?
+        hako.upgrade_for_pairing("$root/$name")?
+    }
+    for (here, there) in [("a", "b"), ("b", "a")] {
+        let card = hako.make_card("$root/$there", link_key(there))?
+        hako.pair("$root/$here", link_key(here), card, hako.Consent {
+            name: there.clone(), id: card.id.clone(), identity: link_key(there), accept: true, collect: true,
+        })?
+    }
+    std.sys.Fs.write("$root/question", b"question")?
+    std.sys.Fs.write("$root/answer", b"answer")?
+    let known = hako.list_paired(desk, link_key("a"))?
+    expect(known.len() == 1 && known[0].name == "b" && known[0].identity.key == "b", "the pairing is not listed")?
+
+    let sent = hako.save_paired(desk, link_key("a"), link_key("b"), "$root/question")?.item
+    let wrong = connect(desk, box, .Paired("c"))?
+    expect(wrong.sent.len() == 1 && wrong.sent[0].outcome is .Waiting { .. }, "it was sent without the right key")?
+    let first = connect(desk, box, .Paired("b"))?
+    expect(first.sent.len() == 1 && first.sent[0].outcome is .Delivered, "the paired question did not arrive")?
+    let reply = hako.save_reply(box, sent.id, "$root/answer")?.item
+    let second = connect(desk, box, .Paired("b"))?
+    expect(second.replies.len() == 1 && second.replies[0].outcome is .Received { .. }, "no reply to it arrived")?
+    expect(hako.item_state(box, reply)? is .Delivered, "the box does not know its paired reply arrived")?
+    expect(hako.list_peers(desk)?.is_empty(), "contacting a paired device enrolled it")?
 }
 
 priv fn expect(ok: bool, otherwise: str) fails { hako.Problem } {
     if !ok { fail hako.Problem { text: otherwise.clone() } }
 }
 
-/// One connection, on which the desk enrols the box or syncs with it.
-priv fn connect(desk: str, box: str, enrolling: bool) -> hako.SyncReport
+/// What the desk does with one connection.
+priv enum Step {
+    Enrol
+    Sync
+    /// Syncs with the paired device `b`, when the connection proved the key `proved`.
+    Paired { proved: str }
+}
+
+/// One connection between the two sides.
+priv fn connect(desk: str, box: str, step: Step) -> hako.SyncReport
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { hako.Problem } {
     let up: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(1)
     let down: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move up)
     defer std.sync.Channel.release(move down)
     let result: Result<hako.SyncReport, hako.Problem> = scope {
-        let answering = fork { answer(box, up, down) }
-        let got: Result<hako.SyncReport, hako.Problem> = provide { Desk(up, down), hako.Report.Silent } {
+        let answering = fork { answer(box, step is .Paired { .. }, up, down) }
+        let got: Result<hako.SyncReport, hako.Problem> = provide { Desk(up, down, proved_by(step)), hako.Report.Silent } {
             try {
-                .Ok(ask(desk, enrolling)?)
+                .Ok(ask(desk, step)?)
             } catch {
                 hako.Problem { code, text } => .Err(hako.Problem { code, text })
                 std.sys.IoError { kind, .. } => .Err(hako.Problem { text: kind.message() })
@@ -53,10 +95,15 @@ priv fn connect(desk: str, box: str, enrolling: bool) -> hako.SyncReport
     }
 }
 
-priv fn ask(home: str, enrolling: bool) -> hako.SyncReport
+priv fn proved_by(step: Step) -> Option<hako.Identity> {
+    if step is .Paired(proved) { .Some(link_key(proved)) } else { .None }
+}
+
+priv fn ask(home: str, step: Step) -> hako.SyncReport
     needs { std.sys.Fs, hako.Transport, std.sys.Clock, std.sys.Random, hako.Report }
     fails { std.sys.IoError, hako.Problem } {
-    if !enrolling { return hako.sync_all_over(home)? }
+    if step is .Paired { .. } { return hako.sync_paired_over(home, link_key("a"), link_key("b"), "b")? }
+    if step is .Sync { return hako.sync_all_over(home)? }
     let place = hako.Place.Other { transport: "outside.memory", address: "box" }
     let found = hako.probe_over(home, hako.Target { name: "box", place, send: true, back: true })?
     hako.enrol(home, found)?
@@ -64,11 +111,11 @@ priv fn ask(home: str, enrolling: bool) -> hako.SyncReport
 }
 
 /// The box's side. Answers whether the conversation ended as it should.
-priv fn answer(home: str, up: std.sync.Channel<Vec<u8>>, down: std.sync.Channel<Vec<u8>>) -> bool
+priv fn answer(home: str, paired: bool, up: std.sync.Channel<Vec<u8>>, down: std.sync.Channel<Vec<u8>>) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let whole = provide { Box(up, down) } {
         try {
-            hako.serve(home)?
+            if paired { hako.serve_peer(home, link_key("b"), link_key("a"))? } else { hako.serve(home)? }
             true
         } catch {
             hako.Problem { .. } => false
@@ -80,11 +127,14 @@ priv fn answer(home: str, up: std.sync.Channel<Vec<u8>>, down: std.sync.Channel<
     whole
 }
 
-priv layer Desk(up: view std.sync.Channel<Vec<u8>>, down: view std.sync.Channel<Vec<u8>>): hako.Transport {
+priv layer Desk(
+    up: view std.sync.Channel<Vec<u8>>, down: view std.sync.Channel<Vec<u8>>, proved: Option<hako.Identity>,
+): hako.Transport {
     fn check(peer: hako.Peer) fails { hako.Problem } {
         if peer.transport != "outside.memory" { fail hako.Problem { text: "${peer.name} is somewhere else" } }
     }
     fn open(peer: hako.Peer) fails { hako.Lost } {}
+    fn proved() -> Option<hako.Identity> { proved.clone() }
     fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
         match down.recv_timeout(timeout_ns) {
             .Ok(chunk) => {

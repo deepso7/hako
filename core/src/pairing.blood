@@ -244,6 +244,39 @@ priv fn readable_pairings(home: str) -> (Vec<Pairing>, Option<std.sys.IoError>) 
     (out, trouble)
 }
 
+/// How the paired device is also enrolled, if it is. That may forbid what a pairing would allow, so a
+/// record that cannot be read or names another device is trouble, not the same as none.
+priv fn enrolled_as(home: str, paired: Pairing) -> Option<Peer>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !has_record("$home/peers", paired.name)? { return .None }
+    let found = read_peer(home, paired.name)?
+    if found is .Some(peer) && peer.id != paired.id {
+        fail Problem { code: .Conflict, text: "${paired.name} is enrolled as a different device" }
+    }
+    found
+}
+
+priv fn paired_under(home: str, mine: Identity) -> Vec<Pairing>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if open_home(home)?.v != PAIRED_LAYOUT { return [] }
+    let (paired, trouble) = readable_pairings(home)
+    if trouble is .Some(e) { fail e.clone() }
+    paired.filter { p => is_same(p.mine, mine) }
+}
+
+priv fn save_for_guest(home: str, guest: Guest, path: str) -> Entry
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let device = open_home(home)?
+    let to = admit(home, guest)?
+    check_other(device, to.id)?
+    if !may_send(enrolled_as(home, to)?) {
+        fail Problem { code: .NotAllowed, text: "sending to ${to.name} is not allowed. Nothing was saved" }
+    }
+    save_outgoing(home, device, path, to.id, to.name, .None)?
+}
+
+priv fn may_send(route: Option<Peer>) -> bool { if route is .Some(r) { r.send } else { true } }
+
 /// What to call the device that sent `item`: the name this user gave it, if it is paired. The name in
 /// the item is only what the sender says, and could be that of another device.
 pub fn sender_name(home: str, item: Item) -> str needs { std.sys.Fs } { name_of(home, item.from, item.from_name) }
