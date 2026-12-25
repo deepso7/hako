@@ -1,0 +1,11 @@
+/// `hako-paired`: a small program that uses `hakop2p`, to try it out and to copy from.
+Package {
+    name: "hakop2p.example"
+    version: "0.1.0"
+    entry: "hakop2p.example.main"
+    src: "src"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    // It gets `hako` and `minip2p` through this, at the same versions.
+    deps: [Dep { name: "hakop2p", caps: [.Fs, .Net, .Process, .Clock, .Random], allow_ffi: true }]
+    ffi: Ffi {}
+}

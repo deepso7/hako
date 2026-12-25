@@ -4,6 +4,7 @@
 
 # Build output
 /build/
+/hakop2p/build/
 
 # Local settings and secrets
 .env

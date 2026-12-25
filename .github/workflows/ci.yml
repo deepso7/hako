@@ -79,6 +79,12 @@ jobs:
       # It names a published commit of the library. Here it gets the commit under test.
       - name: Copy the MiniP2P adapter out of the workspace
         run: cp -R hakop2p "$RUNNER_TEMP/hakop2p"
+      # What anyone else gets, so before the library is replaced.
+      - name: Fetch what its lock names
+        working-directory: ${{ runner.temp }}/hakop2p
+        run: blood pkg fetch
+      - name: Check that this left the lock as it is
+        run: cmp hakop2p/package.lock "$RUNNER_TEMP/hakop2p/package.lock"
       - name: Give it the library under test
         working-directory: ${{ runner.temp }}/hakop2p
         run: blood pkg add "file://$GITHUB_WORKSPACE" --tag outside-check --path core --name hako --caps Clock,Fs,Process,Random
@@ -86,5 +92,8 @@ jobs:
         working-directory: ${{ runner.temp }}/hakop2p
       - run: blood lint
         working-directory: ${{ runner.temp }}/hakop2p
-      - run: blood test
+      # Its tests run this program.
+      - run: blood build hakop2p.example.main -o build/hako-paired
+        working-directory: ${{ runner.temp }}/hakop2p
+      - run: blood test --timeout 240 --slowest 10
         working-directory: ${{ runner.temp }}/hakop2p

@@ -1,8 +1,6 @@
 namespace hakop2p
 
-priv const ASK_NS: u64 = 1_000_000_000
-
-/// One conversation with a paired device.
+/// One conversation with a paired device, or a device that was cut off.
 pub struct Served {
     /// Whom MiniP2P proved to be calling.
     pub who: hako.Identity
@@ -14,90 +12,155 @@ pub struct Served {
 /// `hako.serve_peer` until it hangs up. Answers `.None` when nobody did. Call it again and again: one
 /// caller is served at a time, and it ends a conversation in which nothing moves for 30 seconds.
 ///
-/// `callers` are the identities that this device has paired with. A caller that MiniP2P does not prove
-/// to be one of them is hung up on, and nothing it said is looked at. What each may do is up to its
-/// pairing, so naming one here allows it nothing.
-pub fn serve_next(node: Shared<Mutex<Node>>, home: str, callers: [hako.Identity], wait_ns: u64) -> Option<Served>
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    serve_within(node, home, callers, wait_ns, hako.PATIENCE_NS)?
+/// A device that is not paired is cut off as soon as this node looks: while it waits here, and also during a
+/// conversation or a `sync_with`. Nothing it said is looked at. What a paired one may do is up to its pairing.
+pub fn serve_next(node: Shared<Mutex<Node>>, home: str, wait_ns: u64) -> Option<Served>
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, hako.Problem } {
+    serve_within(node, home, wait_ns, hako.PATIENCE_NS)?
 }
 
-priv fn serve_within(
-    node: Shared<Mutex<Node>>, home: str, callers: [hako.Identity], wait_ns: u64, patience_ns: u64,
-) -> Option<Served>
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+priv fn serve_within(node: Shared<Mutex<Node>>, home: str, wait_ns: u64, patience_ns: u64) -> Option<Served>
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, hako.Problem } {
     let since = std.sys.Clock.now()
+    let mine = node_identity(node)
     while true {
-        let .Some(key) = node.with_mutex({ mut n => next_call(mut n.flows) }) else {
+        check_fresh(node, home)?
+        let .Some(key) = node.with_mutex({ mut n => next_call(mut n.talks) }) else {
+            // Only when no paired device waits, so that strangers do not keep it waiting.
+            if node.with_mutex({ mut n => n.refused.try_remove(0) }) is .Some(who) { return .Some(refused(who)) }
             if !pause(node, since, wait_ns)? { return .None }
             continue
         }
+        // Does nothing after a goodbye.
         defer hang_up(node, key)
-        let .Some(who) = caller_of(node, key.conn, callers)? else {
-            // Strangers that keep calling do not keep the program from its other work.
-            if std.sys.Clock.now() - since >= wait_ns { return .None }
+        let .Some(who) = node.with_mutex({ mut n => proved_by(n, key.conn) }) else { continue }
+        // Again for each conversation, because the pairing may have ended since the last one.
+        if !is_paired(home, mine, who)? {
+            refuse(node, key.conn, who)
             continue
         }
-        let problem: Option<hako.Problem> = provide { Answering(node, key, patience_ns) } {
+        let problem: Option<hako.Problem> = provide { Answering(node, home, key, patience_ns) } {
             try {
-                hako.serve_peer(home, node_identity(node), who)?
+                hako.serve_peer(home, mine, who)?
                 .None
             } catch {
                 hako.Problem { code, text } => .Some(hako.Problem { code, text })
                 std.sys.IoError { kind, .. } => .Some(hako.Problem { text: hako.storage_reason(kind) })
             }
         }
+        if problem.is_none() { say_goodbye(node, key) }
         return .Some(Served { who, problem })
     }
     .None
 }
 
-/// Takes the first stream on which a new conversation has started. It goes to the back, so that one
-/// busy caller does not keep the others waiting.
-priv fn next_call(mut flows: Vec<Flow>) -> Option<minip2p.StreamKey> {
-    for i in 0..flows.len() {
-        let waiting = !flows[i].ours && !flows[i].active && flows[i].heard_end && !flows[i].inbox.is_empty()
-        if !waiting || flows[i].gone { continue }
-        let .Some(flow) = flows.try_remove(i) else { return .None }
-        begin(mut flow)
-        let key = flow.key
-        flows.push(flow)
-        return .Some(key)
+/// The first call in which something was said. One that stays silent keeps nobody waiting.
+priv fn next_call(mut talks: Vec<Talk>) -> Option<minip2p.StreamKey> {
+    for t in mut talks {
+        if t.held || (t.inbox.is_empty() && !t.ended) { continue }
+        t.held = true
+        return .Some(t.key)
     }
     .None
 }
 
-/// Which of `callers` is at the other end of the connection `conn`.
-///
-/// The binding does not say whose key a caller proved, but it answers this. MiniP2P keeps connections by
-/// proved key, and connecting to a key that is already connected gives that very connection, without
-/// using the address. So a key whose connection is `conn` is the caller's. The address is for TCP, which
-/// the binding does not have, so asking for a key that is not connected fails at once and sends nothing.
-///
-/// **This was checked for binding 0.17.0 only.** Check it again before the pin moves.
-priv fn caller_of(node: Shared<Mutex<Node>>, conn: u64, callers: [hako.Identity]) -> Option<hako.Identity>
-    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    for who in callers {
-        if who.transport != TRANSPORT || !is_key(who.key) { continue }
-        let answer = try {
-            connect(node, "/ip4/127.0.0.1/tcp/9/p2p/${who.key}", ASK_NS)?
+priv fn refused(who: hako.Identity) -> Served {
+    Served { who: who.clone(), problem: .Some(hako.Problem { code: .NotEnrolled, text: "the caller is not paired" }) }
+}
+
+/// Checks the connections that are new since the last time, and cuts off those to a device that is not
+/// paired. When the pairings cannot be read, it cuts off the one it was at and fails.
+priv fn check_fresh(node: Shared<Mutex<Node>>, home: str)
+    needs { minip2p.Native, std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+    while node.with_mutex({ mut n => n.fresh.get_cloned(0) }) is .Some(conn) {
+        // It counts as unchecked until this is decided.
+        defer node.with_mutex { mut n => end_check(mut n, conn) }
+        let .Some(who) = node.with_mutex({ mut n => proved_by(n, conn) }) else { continue }
+        errdefer cut_off(node, conn)
+        if is_paired(home, node_identity(node), who)? { continue }
+        refuse(node, conn, who)
+    }
+}
+
+/// Cuts the connection off with every call that waits on it, and keeps `who` for `serve_next` to name.
+priv fn refuse(node: Shared<Mutex<Node>>, conn: u64, who: hako.Identity) needs { minip2p.Native } {
+    cut_off(node, conn)
+    node.with_mutex { mut n =>
+        n.talks.retain { t => t.held || t.key.conn != conn }
+        if n.refused.len() < MAX_REFUSED { n.refused.push(who.clone()) }
+    }
+}
+
+/// As `read_some`, and meanwhile no stranger stays connected.
+priv fn read_watching(
+    node: Shared<Mutex<Node>>, home: str, key: minip2p.StreamKey, max: u64, mut into: std.bytes.Bytes, timeout_ns: u64,
+) -> u64
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let since = std.sys.Clock.now()
+    while true {
+        let wait = next_wait(node, home, since, timeout_ns)
+        try {
+            return read_some(node, key, max, mut into, wait)?
         } catch {
-            // Not a key after all.
-            std.sys.IoError { kind, .. } if kind is .Invalid => continue
-            _ => ?
+            std.sys.IoError { kind, path } if kind is .TimedOut => {
+                if std.sys.Clock.now() - since >= timeout_ns { fail std.sys.IoError { kind, path } }
+            }
+            e => fail e
         }
-        if answer is .Some(dial) && dial.conn == .Some(conn) { return .Some(who.clone()) }
     }
-    .None
+    0
 }
 
-priv layer Answering(node: view Shared<Mutex<Node>>, key: minip2p.StreamKey, patience_ns: u64): hako.Connection
-    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } {
+/// As `write_some`, and meanwhile no stranger stays connected.
+priv fn write_watching(
+    node: Shared<Mutex<Node>>, home: str, key: minip2p.StreamKey, bytes: [u8], timeout_ns: u64,
+) -> u64
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let since = std.sys.Clock.now()
+    while true {
+        let wait = next_wait(node, home, since, timeout_ns)
+        try {
+            return write_some(node, key, bytes, wait)?
+        } catch {
+            std.sys.IoError { kind, path } if kind is .TimedOut => {
+                if std.sys.Clock.now() - since >= timeout_ns { fail std.sys.IoError { kind, path } }
+            }
+            e => fail e
+        }
+    }
+    0
+}
+
+/// Checks new connections, and answers how long to wait before doing it again.
+priv fn next_wait(node: Shared<Mutex<Node>>, home: str, since: u64, timeout_ns: u64) -> u64
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock } {
+    // A failure has cut that connection off. Whoever is being talked to is checked by Hako itself.
+    let _checked: Option<()> = try check_fresh(node, home)
+    let passed = std.sys.Clock.now() - since
+    if passed >= timeout_ns { 0 } else { std.num.min(WATCH_NS, timeout_ns - passed) }
+}
+
+priv fn is_paired(home: str, mine: hako.Identity, who: hako.Identity) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+    hako.list_paired(home, mine)?.any { p => p.identity.transport == who.transport && p.identity.key == who.key }
+}
+
+/// Does nothing to a connection that is gone already.
+priv fn cut_off(node: Shared<Mutex<Node>>, conn: u64) needs { minip2p.Native } {
+    let _gone: Result<(), minip2p.Error> = try { node.with_mutex { mut n => n.endpoint.disconnect(conn)? } }
+}
+
+priv layer Answering(
+    node: view Shared<Mutex<Node>>, home: str, key: minip2p.StreamKey, patience_ns: u64,
+): hako.Connection
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     fn read_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        read_some(node, key, max_bytes, mut into, patience_ns)?
+        read_watching(node, home, key, max_bytes, mut into, patience_ns)?
     }
     fn write(bytes: [u8]) fails { std.sys.IoError } {
         let at: u64 = 0
-        while at < bytes.len() { at += write_some(node, key, bytes[at..], patience_ns)? }
+        while at < bytes.len() { at += write_watching(node, home, key, bytes[at..], patience_ns)? }
     }
 }

@@ -1,58 +1,61 @@
 namespace hakop2p
 
-// One MiniP2P endpoint, and the streams that conversations run over.
-//
-// The binding cannot finish, reset or close a stream, and a connection has 128 of them. So a stream is
-// used again and again, and carries frames: a length in 4 bytes, then that many bytes. A length of 0
-// says that this side has nothing more to say in this conversation. Once both sides have said so, the
-// stream is free for the next one. A conversation that is ended before anything was said is answered at
-// once with the same, which shows that the other side is still there.
+// One MiniP2P endpoint, and the conversations on it. Each has a stream of its own, which carries only what
+// Hako says. Finishing the stream ends the conversation, and a stream that is cut off is lost contact.
 
-/// The name of this way of connecting, in identities and in peer records.
+/// The name of this way of connecting, in identities and pairings.
 pub const TRANSPORT: str = "minip2p"
+/// The one protocol a node speaks.
+pub const PROTOCOL: str = "/hako/1"
 
 priv const BATCH: u64 = 262_144
-priv const MAX_FRAME: u64 = 65_536
-/// A caller says little before it is answered. One that says more is hung up on.
-priv const MAX_EARLY: u64 = 32_768
+priv const MAX_CHUNK: u64 = 65_536
 /// How many times one turn may go round, so that a busy peer cannot keep it from ending.
 priv const MAX_ROUNDS: u64 = 64
 /// Another task on the same node may take in what this one waits for, so no wait is longer.
 priv const SLICE_NS: u64 = 10_000_000
+priv const GOODBYE_NS: u64 = 5_000_000_000
+/// How often a conversation that is under way looks for new connections to check.
+priv const WATCH_NS: u64 = 100_000_000
+/// A call waits with no more than its greeting, which is one line of at most `hako.MAX_LINE` bytes. This is
+/// how many may wait on one connection, and on one that nobody has checked yet.
+priv const MAX_CALLS: u64 = 16
+priv const MAX_FRESH_CALLS: u64 = 8
+/// How many may wait on all checked connections, and again on all others, so that neither takes the places of
+/// the other. Together that is 2 MiB.
+priv const MAX_ALL_CALLS: u64 = 64
+/// How many refused devices are kept for `serve_next` to name.
+priv const MAX_REFUSED: u64 = 16
 
-/// This device on MiniP2P: one key, for dialing and for being called. Tasks share it, so one can serve
-/// callers while another sends.
-///
-/// **The key lasts as long as the node.** The binding makes a new one each time and can neither save
-/// nor load one, so a pairing with this key means nothing once the node is closed.
+/// This device on MiniP2P, for dialing and for being called. Tasks share it, so one can serve callers
+/// while another sends. It holds a lock on its key file, so no other node has the same key meanwhile.
 pub linear struct Node {
     priv endpoint: minip2p.Endpoint
-    priv address: str
+    priv key_file: std.os.Fd
+    priv route: str
+    priv key: str
     priv batch: minip2p.Batch
-    priv flows: Vec<Flow>
+    priv talks: Vec<Talk>
     priv dials: Vec<Dial>
+    /// Connections that nobody has checked yet, whichever side dialed.
+    priv fresh: Vec<u64>
+    /// Devices that were cut off and not reported yet.
+    priv refused: Vec<hako.Identity>
 }
 
-/// One stream.
-priv struct Flow {
+/// One conversation.
+priv struct Talk {
     key: minip2p.StreamKey
-    /// Whether this side opened it. Only the side that did starts conversations on it.
-    ours: bool
+    /// Whether a task has it. Without one it is a call that nobody has answered.
+    held: bool
     ready: bool
-    gone: bool = false
-    /// Whether a conversation on this side is using it.
-    active: bool = false
-    /// Whether the peer still has to answer, so that a conversation can begin. Nothing was said since.
-    asked: bool = false
-    /// Whether the peer has ended the last conversation.
-    heard_end: bool = true
-    /// Frames from the peer. The peer gets the room back only as they are read.
-    inbox: std.bytes.Bytes
-    /// What is left of the frame being read.
-    left: u64 = 0
-    /// Whole frames that the stream has not taken yet.
-    outbox: std.bytes.Bytes
     writable: bool = true
+    /// Whether the peer has said all it had to say.
+    ended: bool = false
+    /// Whether the stream is over. Unless it `ended` before, something may be missing.
+    gone: bool = false
+    /// The peer gets room for more only as this is read.
+    inbox: std.bytes.Bytes
 }
 
 priv struct Dial {
@@ -62,44 +65,67 @@ priv struct Dial {
     why: str = ""
 }
 
-/// What reading a stream gave.
-@derive(Copy, Eq)
-priv enum Got {
-    Bytes { count: u64 }
-    Nothing
-    End
-}
-
-/// Opens a node on this machine's loopback address, with a new key. End it with `close_node`.
-pub fn open_node() -> Shared<Mutex<Node>> needs { minip2p.Native } fails { std.sys.IoError } {
-    let endpoint = try { minip2p.Endpoint.open()? } catch { e => fail native_error(e) }
+/// Opens this device's end, with the key that `make_key` made at `key_path`. `listen` is one of its own
+/// addresses, such as `/ip4/192.168.1.5/udp/4001/quic-v1`, and has to be loopback or private. Port 0 picks
+/// a free one. End it with `close_node`.
+///
+/// Fails and changes nothing if the key is missing, damaged, open to others or in use by another node.
+pub fn open_node(key_path: str, listen: str) -> Shared<Mutex<Node>>
+    needs { minip2p.Native, std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+    if !is_route(listen, true) { fail hako.Problem { text: "$listen is not a private address to listen on" } }
+    let (key_file, seed) = open_key(key_path)?
+    errdefer std.sys.Fs.close_quiet(move key_file)
+    try {
+        std.sys.Fs.lock(key_file, .ExclusiveNonBlocking)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => {
+            fail hako.Problem { code: .Conflict, text: "another program is using the key at $key_path" }
+        }
+        e => fail e
+    }
+    let endpoint = open_endpoint(seed, listen)?
     errdefer endpoint.close()
-    let address = try { endpoint.addr()? } catch { e => fail native_error(e) }
+    let (route, key) = address_of(endpoint)?
     let batch = minip2p.Batch.with_capacity(BATCH)
-    std.sync.Shared.new_mutex(Node { endpoint, address, batch, flows: [], dials: [] })
+    std.sync.Shared.new_mutex(Node { endpoint, key_file, route, key, batch, talks: [], dials: [], fresh: [], refused: [] })
 }
 
-/// Lets go of the node. The last task to do so ends every conversation at once and forgets the key.
-pub fn close_node(move node: Shared<Mutex<Node>>) needs { minip2p.Native } {
+/// Lets go of the node. The last task to do so cuts off what is under way.
+pub fn close_node(move node: Shared<Mutex<Node>>) needs { minip2p.Native, std.sys.Fs } {
     std.sync.Shared.release_mutex_with(move node) { move n =>
-        let Node { endpoint, .. } = move n
+        let Node { endpoint, key_file, .. } = move n
         endpoint.close()
+        std.sys.Fs.close_quiet(move key_file)
     }
 }
 
-/// Where another program on this machine reaches this node. It ends in the node's key, and whoever
-/// dials it reaches the holder of that key or nobody.
-pub fn node_address(node: Shared<Mutex<Node>>) -> str { node.with_mutex { mut n => n.address.clone() } }
+/// Where other devices reach this node, for `sync_with` on their side.
+pub fn node_route(node: Shared<Mutex<Node>>) -> str { node.with_mutex { mut n => n.route.clone() } }
 
-/// What this node proves about itself, for `hako.make_card` and `hako.pair`.
+/// What this node proves about itself.
 pub fn node_identity(node: Shared<Mutex<Node>>) -> hako.Identity {
-    hako.Identity { transport: TRANSPORT, key: key_of(node_address(node)) }
+    hako.Identity { transport: TRANSPORT, key: node.with_mutex { mut n => n.key.clone() } }
 }
 
-priv fn key_of(address: str) -> str {
-    let parts = address.split("/")
-    parts[parts.len() - 1].clone()
+priv fn open_endpoint(seed: [u8], listen: str) -> minip2p.Endpoint
+    needs { minip2p.Native } fails { hako.Problem } {
+    try {
+        minip2p.Endpoint.open_with(seed, listen, PROTOCOL)?
+    } catch {
+        minip2p.Error.Native { reason, .. } if reason == .Refused => fail hako.Problem { text: "cannot listen on $listen now" }
+        e => fail hako.Problem { text: "MiniP2P could not start: $e" }
+    }
 }
+
+/// The endpoint's route and key.
+priv fn address_of(e: minip2p.Endpoint) -> (str, str) needs { minip2p.Native } fails { hako.Problem } {
+    let address = try { e.addr()? } catch { why => fail hako.Problem { text: "MiniP2P has no address: $why" } }
+    let parts = address.split("/p2p/")
+    if !is_address(address) { fail hako.Problem { text: "MiniP2P listens somewhere else than it was told" } }
+    (parts[0].clone(), parts[1].clone())
+}
+
+// Addresses
 
 /// Letters and digits, so that a key cannot add to an address it is put in.
 priv fn is_key(s: str) -> bool {
@@ -111,17 +137,35 @@ priv fn is_key(s: str) -> bool {
     true
 }
 
-/// Exactly the form that `node_address` has. No other machine can be dialed.
+/// A route and the key of the one device that may answer there.
 priv fn is_address(s: str) -> bool {
+    let parts = s.split("/p2p/")
+    parts.len() == 2 && is_route(parts[0], false) && is_key(parts[1])
+}
+
+/// Only one spelling, and only loopback and private addresses, so no public host or relay is ever used.
+priv fn is_route(s: str, any_port: bool) -> bool {
     let parts = s.split("/")
-    if parts.len() != 8 || !parts[0].is_empty() || !is_key(parts[7]) { return false }
-    let port = try {
-        std.num.parse_u64(parts[4])?
+    if parts.len() != 6 || !is_private(parts[2]) { return false }
+    let .Some(port) = number(parts[4], 65_535) else { return false }
+    (any_port || port > 0) && s == "/ip4/${parts[2]}/udp/$port/quic-v1"
+}
+
+priv fn is_private(ip: str) -> bool {
+    let n: Vec<u64> = []
+    for part in ip.split(".") { if number(part, 255) is .Some(v) { n.push(v) } else { return false } }
+    if n.len() != 4 || ip != "${n[0]}.${n[1]}.${n[2]}.${n[3]}" { return false }
+    n[0] == 127 || n[0] == 10 || (n[0] == 172 && n[1] >= 16 && n[1] < 32) || (n[0] == 192 && n[1] == 168)
+}
+
+priv fn number(s: str, max: u64) -> Option<u64> {
+    let n = try {
+        std.num.parse_u64(s)?
     } catch {
-        std.Malformed { .. } => return false
-        std.Overflow { .. } => return false
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
     }
-    port > 0 && s == "/ip4/127.0.0.1/udp/$port/quic-v1/p2p/${parts[7]}"
+    if n <= max { .Some(n) } else { .None }
 }
 
 priv fn native_error(e: minip2p.Error) -> std.sys.IoError {
@@ -134,23 +178,27 @@ priv fn native_error(e: minip2p.Error) -> std.sys.IoError {
 
 // Driving
 
-/// Does the work that is due and hands out what arrived. Answers whether there was any.
+/// Does the work that is due and takes in what arrived. Answers whether there was any.
 priv fn Node.turn(mut n: Node) -> bool needs { minip2p.Native } fails { minip2p.Error } {
     let worked = false
     for _ in 0..MAX_ROUNDS {
-        let more = n.take_events()?
-        let moved = n.tidy()?
-        if !more && !moved { break }
+        if !n.endpoint.poll(mut n.batch)? { break }
         worked = true
+        n.take_events()?
+    }
+    // Calls that ended before anyone answered them.
+    let i: u64 = 0
+    while i < n.talks.len() {
+        if n.talks[i].gone && !n.talks[i].held { forget(mut n.endpoint, mut n.talks, i) } else { i += 1 }
     }
     worked
 }
 
-priv fn Node.take_events(mut n: Node) -> bool needs { minip2p.Native } fails { minip2p.Error } {
-    if !n.endpoint.poll(mut n.batch)? { return false }
+priv fn Node.take_events(mut n: Node) needs { minip2p.Native } fails { minip2p.Error } {
     let events = n.batch.events()
     while events.next()? is .Some(event) {
         match event {
+            .Connected { conn } => n.fresh.push(conn)
             .ConnectSettled { id, conn, message } => {
                 for d in mut n.dials {
                     if d.id == id {
@@ -161,185 +209,102 @@ priv fn Node.take_events(mut n: Node) -> bool needs { minip2p.Native } fails { m
                 }
             }
             .StreamOpened { key, initiated_locally } => {
-                if find(n.flows, key) is .Some(i) {
-                    n.flows[i].ready = true
+                if find(n.talks, key) is .Some(i) {
+                    n.talks[i].ready = true
                 } else if !initiated_locally {
-                    n.flows.push(new_flow(key, false))
+                    if may_wait(n.talks, n.fresh, key.conn) {
+                        n.talks.push(Talk { key, held: false, ready: true, inbox: std.bytes.Bytes.new() })
+                        if find_excess(n.talks, n.fresh, key.conn) is .Some(i) { forget(mut n.endpoint, mut n.talks, i) }
+                    } else {
+                        cut_stream(mut n.endpoint, key)
+                    }
                 }
             }
             .Data { key, payload } => {
-                if find(n.flows, key) is .Some(i) {
-                    n.flows[i].inbox.push_bytes(payload)
-                } else {
-                    n.endpoint.consumed(key, payload.len())?
+                // One that was cut off may still have bytes in this batch. That settled them too.
+                if find(n.talks, key) is .Some(i) {
+                    if !n.talks[i].held && n.talks[i].inbox.len() + payload.len() > hako.MAX_LINE {
+                        // More than a greeting before anyone answered.
+                        forget(mut n.endpoint, mut n.talks, i)
+                    } else {
+                        n.talks[i].inbox.push_bytes(payload)
+                    }
                 }
             }
-            .Writable { key } => if find(n.flows, key) is .Some(i) { n.flows[i].writable = true }
-            .RemoteFinished { key } => mark_gone(mut n.flows, key)
-            .StreamClosed { key } => mark_gone(mut n.flows, key)
+            .Writable { key } => if find(n.talks, key) is .Some(i) { n.talks[i].writable = true }
+            .RemoteFinished { key } => if find(n.talks, key) is .Some(i) { n.talks[i].ended = true }
+            .StreamClosed { key } => if find(n.talks, key) is .Some(i) { n.talks[i].gone = true }
             .ConnClosed { conn } => {
-                for f in mut n.flows { if f.key.conn == conn { f.gone = true } }
+                n.fresh.retain { c => c != conn }
+                for t in mut n.talks { if t.key.conn == conn { t.gone = true } }
             }
             // Without a stream it is not about a conversation, and a stranger's failed handshake is one
             // too. A connection that cannot go on is also closed.
             .Failed { conn, stream, .. } => {
                 if conn is .Some(c) && stream is .Some(s) {
-                    mark_gone(mut n.flows, minip2p.StreamKey { conn: c, stream: s })
+                    if find(n.talks, minip2p.StreamKey { conn: c, stream: s }) is .Some(i) { n.talks[i].gone = true }
                 }
             }
-            .Connected { .. } => {}
         }
     }
-    true
 }
 
-priv fn find(flows: [Flow], key: minip2p.StreamKey) -> Option<u64> {
-    for i in 0..flows.len() { if flows[i].key == key { return .Some(i) } }
+priv fn find(talks: [Talk], key: minip2p.StreamKey) -> Option<u64> {
+    for i in 0..talks.len() { if talks[i].key == key { return .Some(i) } }
     .None
 }
 
-priv fn mark_gone(mut flows: Vec<Flow>, key: minip2p.StreamKey) {
-    if find(flows, key) is .Some(i) { flows[i].gone = true }
-}
-
-/// Sends what is waiting, reads past what nobody wants, and forgets streams that are gone.
-priv fn Node.tidy(mut n: Node) -> bool needs { minip2p.Native } fails { minip2p.Error } {
-    let moved = false
-    let skipped = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < n.flows.len() {
-        if n.flush(i)? { moved = true }
-        if !n.flows[i].active {
-            while n.flows[i].heard_end && starts_with_end(n.flows[i].inbox) {
-                n.flows[i].inbox.consume(4)
-                n.endpoint.consumed(n.flows[i].key, 4)?
-                // On a stream of this side it is a late answer.
-                if !n.flows[i].ours { n.flows[i].outbox.push_u32_be(0) }
-                moved = true
-            }
-            if n.flows[i].heard_end && n.flows[i].inbox.len() > MAX_EARLY {
-                n.flows[i].heard_end = false
-                n.flows[i].outbox.push_u32_be(0)
-                moved = true
-            }
-            while !n.flows[i].heard_end {
-                skipped.clear()
-                if n.read(i, MAX_FRAME, mut skipped)? == .Nothing { break }
-                moved = true
-            }
-        }
-        if n.flows[i].gone && !n.flows[i].active {
-            // The connection keeps its place until every byte is accounted for.
-            let (key, unread) = (n.flows[i].key, n.flows[i].inbox.len())
-            if unread > 0 { n.endpoint.consumed(key, unread)? }
-            let _ = n.flows.try_remove(i)
-            continue
-        }
-        i += 1
+/// Whether another call may wait on the connection `conn`. For a checked one, `find_excess` then says which
+/// call has to go.
+priv fn may_wait(talks: [Talk], fresh: Vec<u64>, conn: u64) -> bool {
+    let unchecked = fresh.contains(conn)
+    let (same, alike): (u64, u64) = (0, 0)
+    for t in talks {
+        if t.held { continue }
+        if t.key.conn == conn { same += 1 }
+        if fresh.contains(t.key.conn) == unchecked { alike += 1 }
     }
-    moved
+    if unchecked { same < MAX_FRESH_CALLS && alike < MAX_ALL_CALLS } else { same < MAX_CALLS }
 }
 
-priv fn starts_with_end(inbox: std.bytes.Bytes) -> bool {
-    if inbox.len() < 4 { return false }
-    for at in 0..4 { if inbox.byte(at) != 0 { return false } }
-    true
-}
-
-priv fn new_flow(key: minip2p.StreamKey, ours: bool) -> Flow {
-    Flow { key, ours, ready: !ours, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }
-}
-
-// Frames
-
-/// Adds up to `max` bytes of the conversation to `into`.
-priv fn Node.read(mut n: Node, i: u64, max: u64, mut into: std.bytes.Bytes) -> Got
-    needs { minip2p.Native } fails { minip2p.Error } {
-    let need: u64 = if n.flows[i].left == 0 { 4 } else { 1 }
-    // Nothing more comes from a stream that is gone.
-    if n.flows[i].gone && n.flows[i].inbox.len() < need { n.flows[i].heard_end = true }
-    if n.flows[i].heard_end { return .End }
-    if n.flows[i].inbox.len() < need { return .Nothing }
-    let key = n.flows[i].key
-    if n.flows[i].left == 0 {
-        let size: u64 = 0
-        for at in 0..4 { size = size * 256 + n.flows[i].inbox.byte(at).to_u64() }
-        n.flows[i].inbox.consume(4)
-        n.endpoint.consumed(key, 4)?
-        if size == 0 {
-            n.flows[i].heard_end = true
-            return .End
-        }
-        n.flows[i].left = size
+/// The call to cut off when too many wait on checked connections: the oldest in which nothing was said, or
+/// else the last one on the connection `conn`, which brought the newest.
+priv fn find_excess(talks: [Talk], fresh: Vec<u64>, conn: u64) -> Option<u64> {
+    let checked: u64 = 0
+    let (silent, last): (Option<u64>, Option<u64>) = (.None, .None)
+    for i in 0..talks.len() {
+        if talks[i].held || fresh.contains(talks[i].key.conn) { continue }
+        checked += 1
+        if silent.is_none() && talks[i].inbox.is_empty() && !talks[i].ended { silent = .Some(i) }
+        if talks[i].key.conn == conn { last = .Some(i) }
     }
-    let left = n.flows[i].left
-    let count = hako.take_some(mut n.flows[i].inbox, if max < left { max } else { left }, mut into)
-    if count == 0 { return .Nothing }
-    n.flows[i].left = left - count
-    n.endpoint.consumed(key, count)?
-    .Bytes { count }
+    if checked <= MAX_ALL_CALLS { return .None }
+    if silent.is_some() { silent } else { last }
 }
 
-/// Takes the start of `bytes` as one frame, unless an earlier one still waits. Answers how many.
-priv fn Node.offer(mut n: Node, i: u64, bytes: [u8]) -> u64 needs { minip2p.Native } fails { minip2p.Error } {
-    let _ = n.flush(i)?
-    if !n.flows[i].outbox.is_empty() || bytes.is_empty() { return 0 }
-    let count = if bytes.len() < MAX_FRAME { bytes.len() } else { MAX_FRAME }
-    n.flows[i].outbox.push_u32_be(count.to_u32())
-    n.flows[i].outbox.push_bytes(bytes[0..count])
-    let _ = n.flush(i)?
-    count
+/// The connection `conn` was checked. Its calls count as those of a paired device from now on.
+priv fn end_check(mut n: Node, conn: u64) needs { minip2p.Native } {
+    n.fresh.retain { c => c != conn }
+    while find_excess(n.talks, n.fresh, conn) is .Some(i) { forget(mut n.endpoint, mut n.talks, i) }
 }
 
-priv fn Node.flush(mut n: Node, i: u64) -> bool needs { minip2p.Native } fails { minip2p.Error } {
-    let moved = false
-    while n.flows[i].ready && n.flows[i].writable && !n.flows[i].gone && !n.flows[i].outbox.is_empty() {
-        let count = try {
-            n.endpoint.send(n.flows[i].key, n.flows[i].outbox)?
-        } catch {
-            minip2p.Error.Native { reason, .. } if reason == .Gone => {
-                n.flows[i].gone = true
-                return true
-            }
-            e => fail e
-        }
-        if count == 0 { n.flows[i].writable = false }
-        n.flows[i].outbox.consume(count)
-        moved = moved || count > 0
-    }
-    moved
+/// Drops a conversation, and cuts its stream off if it is not over.
+priv fn forget(mut endpoint: minip2p.Endpoint, mut talks: Vec<Talk>, i: u64) needs { minip2p.Native } {
+    if talks.try_remove(i) is .Some(talk) { cut_stream(mut endpoint, talk.key) }
 }
 
-/// Whether the other side answered on the stream, so that a conversation can begin, or `.None` so far.
-priv fn take_answer(mut n: Node, key: minip2p.StreamKey) -> Option<bool>
-    needs { minip2p.Native } fails { minip2p.Error } {
-    let .Some(i) = find(n.flows, key) else { return .Some(false) }
-    if n.flows[i].gone { return .Some(false) }
-    if !n.flows[i].ready { return .None }
-    let nothing = std.bytes.Bytes.new()
-    match n.read(i, 1, mut nothing)? {
-        .End => {
-            n.flows[i].asked = false
-            begin(mut n.flows[i])
-            .Some(true)
-        }
-        .Nothing => .None
-        .Bytes { .. } => .Some(false)
-    }
+/// Also gives back the room for all that was not read, without which even a stream that is over keeps its
+/// place. Trouble with one stream is not trouble for the others, and a node that cannot go on says so when
+/// it is driven next.
+priv fn cut_stream(mut endpoint: minip2p.Endpoint, key: minip2p.StreamKey) needs { minip2p.Native } {
+    let _cut: Result<(), minip2p.Error> = try endpoint.reset(key)
 }
 
-/// Ends this side of the conversation. Whatever the peer still says in it is read past.
-priv fn Node.hang_up(mut n: Node, key: minip2p.StreamKey) needs { minip2p.Native } fails { minip2p.Error } {
-    let .Some(i) = find(n.flows, key) else { return }
-    if !n.flows[i].active { return }
-    n.flows[i].active = false
-    // Before the peer has answered there is nothing to end. Saying so would get a second answer, which
-    // would end the next conversation.
-    if !n.flows[i].asked { n.flows[i].outbox.push_u32_be(0) }
-    let _ = n.turn()?
+/// Whom the handshake of the connection `conn` proved to be at the other end, or `.None` once it is gone.
+priv fn proved_by(n: Node, conn: u64) -> Option<hako.Identity> needs { minip2p.Native } {
+    let key = try n.endpoint.peer_id(conn)
+    if key is .Ok(k) { .Some(hako.Identity { transport: TRANSPORT, key: k.clone() }) } else { .None }
 }
-
-// Waiting
 
 /// Lets the node work, and waits a little if it had nothing to do. Look again after it, because it can
 /// return early. Answers false, without waiting, once `timeout_ns` have passed since `since`.
@@ -387,17 +352,12 @@ priv fn connect(node: Shared<Mutex<Node>>, address: str, timeout_ns: u64) -> Opt
     } catch {
         e => fail native_error(e)
     }
-    errdefer forget_dial(node, id)
+    defer node.with_mutex { mut n => n.dials.retain { d => d.id != id } }
     while pause(node, since, timeout_ns)? {
         let settled = node.with_mutex { mut n => take_settled(mut n.dials, id) }
         if settled.is_some() { return settled }
     }
-    forget_dial(node, id)
     .None
-}
-
-priv fn forget_dial(node: Shared<Mutex<Node>>, id: minip2p.ConnectId) {
-    node.with_mutex { mut n => n.dials.retain { d => d.id != id } }
 }
 
 priv fn take_settled(mut dials: Vec<Dial>, id: minip2p.ConnectId) -> Option<Dial> {
@@ -405,7 +365,7 @@ priv fn take_settled(mut dials: Vec<Dial>, id: minip2p.ConnectId) -> Option<Dial
     .None
 }
 
-/// Up to `max` bytes of what the peer says, or 0 once it has ended the conversation.
+/// Up to `max` bytes of what the peer says, or 0 once it has said everything.
 priv fn read_some(
     node: Shared<Mutex<Node>>, key: minip2p.StreamKey, max: u64, mut into: std.bytes.Bytes, timeout_ns: u64,
 ) -> u64
@@ -413,50 +373,86 @@ priv fn read_some(
     let since = std.sys.Clock.now()
     while true {
         let got = try {
-            node.with_mutex { mut n =>
-                if find(n.flows, key) is .Some(i) { n.read(i, max, mut into)? } else { Got.End }
-            }
+            node.with_mutex { mut n => n.read(key, max, mut into)? }
         } catch {
             e => fail native_error(e)
         }
-        match got {
-            .Bytes(count) => return count
-            .End => return 0
-            .Nothing => {}
-        }
+        if got is .Some(count) { return count }
         if !pause(node, since, timeout_ns)? { break }
     }
     fail std.sys.io(.TimedOut, "")
 }
+
+/// `.None` when nothing has come yet. Fails with `Gone` when the stream was cut off.
+priv fn Node.read(mut n: Node, key: minip2p.StreamKey, max: u64, mut into: std.bytes.Bytes) -> Option<u64>
+    needs { minip2p.Native } fails { minip2p.Error } {
+    let .Some(i) = find(n.talks, key) else { fail gone() }
+    let count = hako.take_some(mut n.talks[i].inbox, max, mut into)
+    if count > 0 {
+        n.endpoint.consumed(key, count)?
+        return .Some(count)
+    }
+    if n.talks[i].ended { return .Some(0) }
+    if n.talks[i].gone { fail gone() }
+    .None
+}
+
+priv fn gone() -> minip2p.Error { .Native { op: "stream", reason: .Gone } }
 
 /// Takes the start of `bytes`, at least 1, and answers how many.
 priv fn write_some(node: Shared<Mutex<Node>>, key: minip2p.StreamKey, bytes: [u8], timeout_ns: u64) -> u64
     needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let since = std.sys.Clock.now()
     while true {
-        let taken = try {
+        let count = try {
             node.with_mutex { mut n => n.say(key, bytes)? }
         } catch {
             e => fail native_error(e)
         }
-        let .Some(count) = taken else { fail std.sys.io(.BrokenPipe, "") }
         if count > 0 { return count }
         if !pause(node, since, timeout_ns)? { break }
     }
     fail std.sys.io(.TimedOut, "")
 }
 
-/// `.None` when the stream is gone.
-priv fn Node.say(mut n: Node, key: minip2p.StreamKey, bytes: [u8]) -> Option<u64>
+/// Answers 0 while there is no room.
+priv fn Node.say(mut n: Node, key: minip2p.StreamKey, bytes: [u8]) -> u64
     needs { minip2p.Native } fails { minip2p.Error } {
-    let .Some(i) = find(n.flows, key) else { return .None }
-    let count = n.offer(i, bytes)?
-    if n.flows[i].gone { return .None }
-    if count > 0 { let _ = n.turn()? }
-    .Some(count)
+    let .Some(i) = find(n.talks, key) else { fail gone() }
+    if n.talks[i].gone { fail gone() }
+    if !n.talks[i].writable { return 0 }
+    let count = n.endpoint.send(key, bytes[0..std.num.min(bytes.len(), MAX_CHUNK)])?
+    if count == 0 { n.talks[i].writable = false } else { let _ = n.turn()? }
+    count
 }
 
-/// A node that cannot be driven any more says so in the next call that has an answer to give.
+/// Ends a conversation in which everything was said, and waits a moment for the peer to end it too, so
+/// that the node can be closed next. Bytes that were only sent may still be lost then, but the desk ends a
+/// conversation only after it has read every answer. What was delivered is up to Hako's receipts anyway.
+/// Comes once for each conversation, because a stream can be finished only once.
+priv fn say_goodbye(node: Shared<Mutex<Node>>, key: minip2p.StreamKey)
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } {
+    let since = std.sys.Clock.now()
+    let finished = try { node.with_mutex { mut n => n.endpoint.finish(key)? } }
+    if finished.is_ok() {
+        while try { pause(node, since, GOODBYE_NS)? } catch { std.sys.IoError { .. } => false } {
+            if node.with_mutex({ mut n => is_over(n.talks, key) }) { break }
+        }
+    }
+    hang_up(node, key)
+}
+
+priv fn is_over(talks: [Talk], key: minip2p.StreamKey) -> bool {
+    if find(talks, key) is .Some(i) { talks[i].gone } else { true }
+}
+
+/// Cuts the conversation off at once, unless it is over. The peer sees lost contact. A node that cannot be
+/// driven any more says so in the next call that has an answer to give.
 priv fn hang_up(node: Shared<Mutex<Node>>, key: minip2p.StreamKey) needs { minip2p.Native } {
-    let _ended: Result<(), minip2p.Error> = try { node.with_mutex { mut n => n.hang_up(key)? } }
+    let _ended: Result<(), minip2p.Error> = try {
+        node.with_mutex { mut n =>
+            if find(n.talks, key) is .Some(i) { forget(mut n.endpoint, mut n.talks, i) }
+            let _ = n.turn()?
+        }
+    }
 }

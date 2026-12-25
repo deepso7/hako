@@ -1,0 +1,334 @@
+namespace hakop2p.example
+
+/// Sends files between two paired devices on a private network, without SSH.
+@derive(cli.Command)
+@cli.Command(
+    name: "hako-paired", version: "0.1.0", about: "Sends files between paired devices on a private network",
+    after_help: "Experimental. The folder is $$HAKO_HOME, or ~/.local/share/hako, and \"hako\" makes it, lists it, saves replies and removes devices. ADDRESS is like /ip4/192.168.1.5/udp/4001/quic-v1.",
+)
+pub enum Paired {
+    /// Makes this device's key. Older hako programs refuse the folder from then on
+    Setup {
+        /// Yes, change the folder so that older programs refuse it. There is no way back
+        upgrade_folder: bool
+    }
+    /// Prints this device's card, for the owner of the other one
+    Card
+    /// Pairs with the device on a card. Its owner has to do the same with this one's
+    Pair {
+        @cli.Command(positional: true, complete: "files")
+        card: str
+        /// What to call it here
+        name: str
+        /// Its ID, as its owner told you. Do not copy it from the card
+        id: str
+        /// Its key, as its owner told you. Do not copy it from the card
+        key: str
+        /// What it may do here: "send" files to this device, "collect" the replies you save for it, or both. Nothing by default
+        @cli.Command(value_name: "send,collect", delimiter: ",")
+        allow: Vec<str>
+        /// How many unsettled items here are for its ID already, if there are any. Without this it only says so
+        @cli.Command(value_name: "COUNT")
+        held: Option<u64>
+    }
+    /// Answers paired devices until you stop it
+    Serve {
+        /// This device's own private address
+        @cli.Command(value_name: "ADDRESS")
+        listen: str
+    }
+    /// Saves a copy of a file and delivers it
+    Send {
+        @cli.Command(positional: true, complete: "files")
+        file: str
+        /// The paired device
+        to: str
+        /// Where it serves
+        @cli.Command(value_name: "ADDRESS")
+        at: str
+        /// This device's own private address. Port 0 picks a free one
+        @cli.Command(value_name: "ADDRESS")
+        listen: str
+    }
+    /// Retries unsettled files and collects replies
+    Sync {
+        /// The paired device
+        @cli.Command(positional: true)
+        with: str
+        /// Where it serves
+        @cli.Command(value_name: "ADDRESS")
+        at: str
+        /// This device's own private address. Port 0 picks a free one
+        @cli.Command(value_name: "ADDRESS")
+        listen: str
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, minip2p.Native } {
+        std.sys.Process.ignore_sigpipe()
+        cli.run<Paired> { command =>
+            try {
+                run(command)?
+            } catch {
+                hako.Problem { text, .. } => {
+                    complain(text)
+                    1
+                }
+                std.sys.IoError { kind, path } => {
+                    complain("${hako.printable(path)}: ${hako.storage_reason(kind)}")
+                    1
+                }
+                std.Malformed { .. } => {
+                    complain("the card is not text")
+                    1
+                }
+            }
+        }
+    }
+}
+
+priv fn home_path() -> str needs { std.sys.Env } fails { hako.Problem } {
+    if std.sys.Env.var("HAKO_HOME") is .Some(path) && !path.is_empty() { return path.clone() }
+    let .Some(user) = std.sys.home_dir() else { fail hako.Problem { text: "HOME is not set" } }
+    "$user/.local/share/hako"
+}
+
+/// In the Hako folder, which only its owner can open.
+priv fn key_path(home: str) -> str { "$home/minip2p.key" }
+
+priv fn run(command: Paired) -> u8
+    needs {
+        minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random,
+        std.sys.Signals, std.tasks.Tasks,
+    }
+    fails { std.sys.IoError, hako.Problem, std.Malformed } {
+    let home = home_path()?
+    let device = hako.open_home(home)?
+    match command {
+        .Setup(upgrade_folder) => {
+            if !upgrade_folder && device.v != hako.PAIRED_LAYOUT {
+                fail hako.Problem { text: "older hako programs will refuse $home for good. If that is all right, add --upgrade-folder" }
+            }
+            tell_who(device, prepare(home)?)
+            0
+        }
+        .Card => {
+            let mine = hakop2p.identity_at(key_path(home))?
+            say(std.json.encode(hako.make_card(home, mine)?))
+            0
+        }
+        .Pair { card, name, id, key, allow, held } => pair(home, device, card, allow, held ?? 0, hako.Consent {
+            name: name.clone(), id: id.clone(), identity: hako.Identity { transport: hakop2p.TRANSPORT, key: key.clone() },
+        })?
+        .Serve(listen) => {
+            let node = hakop2p.open_node(key_path(home), listen)?
+            defer hakop2p.close_node(move node)
+            say("serving ${device.name} at ${hakop2p.node_route(node)}")
+            let asked = serve_until_stopped(node, home)?
+            say("stopped")
+            if asked { 0 } else { 1 }
+        }
+        .Send { file, to, at, listen } => {
+            hakop2p.check_route(at)?
+            // First, so that nothing is saved when another program is using the key.
+            let node = hakop2p.open_node(key_path(home), listen)?
+            defer hakop2p.close_node(move node)
+            let mine = hakop2p.node_identity(node)
+            let remote = find_paired(home, mine, to)?
+            let item = hako.save_paired(home, mine, remote, file)?.item
+            say("Saved ${item.id}  ${item.name}")
+            contact(node, home, remote, at)?
+        }
+        .Sync { with, at, listen } => {
+            let node = hakop2p.open_node(key_path(home), listen)?
+            defer hakop2p.close_node(move node)
+            contact(node, home, find_paired(home, hakop2p.node_identity(node), with)?, at)?
+        }
+    }
+}
+
+/// Makes the key, or uses the one from an earlier try, and then upgrades the folder. There is no way back from
+/// that, so the key has to be on the disk first.
+priv fn prepare(home: str) -> hako.Identity
+    needs { minip2p.Native, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    let path = key_path(home)
+    try {
+        hakop2p.flush_key(path)?
+    } catch {
+        hako.Problem { code, .. } if code == .NotFound => try {
+            hakop2p.make_key(path)?
+        } catch {
+            // Another setup was faster, and its key is the one to use.
+            hako.Problem { code: found, .. } if found == .Conflict => hakop2p.flush_key(path)?
+            _ => ?
+        }
+        _ => ?
+    }
+    let mine = hakop2p.identity_at(path)?
+    hako.upgrade_for_pairing(home)?
+    mine
+}
+
+priv fn tell_who(device: hako.Device, mine: hako.Identity) needs { std.sys.Stdio } {
+    say("Tell these to the owner of the other device, some way that shows it is you:")
+    say("ID ${device.id}")
+    say("Key ${mine.key}")
+}
+
+priv fn pair(home: str, device: hako.Device, path: str, allow: [str], agreed: u64, consent: hako.Consent) -> u8
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, hako.Problem, std.Malformed } {
+    let (accept, collect) = (false, false)
+    for word in allow {
+        match word {
+            "send" => accept = true
+            "collect" => collect = true
+            _ => fail hako.Problem { text: "--allow takes send, collect or both, not $word" }
+        }
+    }
+    let mine = hakop2p.identity_at(key_path(home))?
+    // An ID is only a claim until its owner confirms it, and pairing can hand these over.
+    let held = hako.count_held(home, consent.id)?
+    if held > 0 && held != agreed {
+        fail hako.Problem { code: .NotAllowed, text: "$held unsettled items here are for the ID ${hako.printable(consent.id)}, and it could get them once it is paired. Nothing was paired. Look at them with hako, and if that is all right, add --held $held" }
+    }
+    hako.pair(home, mine, hako.read_card(std.sys.Fs.read_text(path)?)?, hako.Consent { accept, collect, ..consent.clone() })?
+    say("Paired ${consent.name}. It may ${if accept { "" } else { "not " }}send files here and may ${if collect { "" } else { "not " }}collect replies")
+    tell_who(device, mine)
+    0
+}
+
+priv fn find_paired(home: str, mine: hako.Identity, name: str) -> hako.Identity
+    needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+    for p in hako.list_paired(home, mine)? { if p.name == name { return p.identity.clone() } }
+    fail hako.Problem { code: .NotEnrolled, text: "$name is not paired with this device's key. Nothing was saved" }
+}
+
+/// One contact. Answers 0 when everything is settled, 3 when a later sync has to go on, and 1 for trouble.
+priv fn contact(node: Shared<Mutex<hakop2p.Node>>, home: str, remote: hako.Identity, at: str) -> u8
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, hako.Problem } {
+    let report = provide { hako.Report.Silent } { hakop2p.sync_with(node, home, remote, at)? }
+    let (failed, waiting) = (!report.damaged.is_empty(), false)
+    for p in report.peers {
+        if p.outcome is .NoContact(trouble) {
+            complain(trouble.text(p.name))
+            // Another device has that key now, or the device has another ID. Trying again does not help.
+            if trouble is .WrongDevice { failed = true } else { waiting = true }
+        }
+        if p.collect_refused is .Some(why) {
+            complain("${p.name} does not let its replies be collected: ${hako.printable(why)}")
+            failed = true
+        }
+    }
+    for s in report.sent {
+        let name = s.item.name.clone()
+        match s.outcome {
+            .Delivered => say("Delivered $name")
+            .Refused(why) | .LocalFailure(why) => {
+                complain("$name: $why")
+                failed = true
+            }
+            .Expired { .. } => {
+                complain("$name expired. Your copy is kept")
+                failed = true
+            }
+            .Waiting { .. } => {
+                say("$name is waiting. Sync to try again")
+                waiting = true
+            }
+            .Unknown { .. } => {
+                say("$name may have arrived. Sync to check")
+                waiting = true
+            }
+        }
+    }
+    for r in report.replies {
+        match r.outcome {
+            .Received { item, original, path } => say("Received ${item.name}, reply to ${original.name}: $path")
+            .AlreadyHere { .. } => {}
+            .Expired { item, .. } => {
+                complain("the reply ${item.name} expired")
+                failed = true
+            }
+            .Failed { reason, .. } => {
+                complain("a reply was not saved: $reason")
+                failed = true
+            }
+        }
+    }
+    if failed { 1 } else if waiting { 3 } else { 0 }
+}
+
+/// A conversation that is under way when it stops is cut off, and the next sync settles it. Answers whether
+/// it was stopped, and did not end by itself.
+priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str) -> bool
+    needs {
+        minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals,
+        std.tasks.Tasks,
+    }
+    fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.SignalWatcher.close(move signals)?
+    let ended = std.sync.Atomic.new(false)
+    let trouble: Option<std.sys.IoError> = scope {
+        let work = fork {
+            serve_for_ever(node, home)
+            ended.store(true, .Release)
+        }
+        let trouble: Option<std.sys.IoError> = try {
+            while std.sys.Signals.wait(signals, .Some(500_000_000))?.is_none() && !ended.load(.Acquire) {}
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        let asked = !ended.load(.Acquire)
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move work)
+        ended.store(!asked, .Release)
+        trouble
+    }
+    if trouble is .Some(e) { fail e.clone() }
+    !ended.load(.Acquire)
+}
+
+priv fn serve_for_ever(node: Shared<Mutex<hakop2p.Node>>, home: str)
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    while !std.tasks.scope_cancelled() {
+        let served = try {
+            hakop2p.serve_next(node, home, 1_000_000_000)?
+        } catch {
+            hako.Problem { text, .. } => {
+                complain(text)
+                return
+            }
+            std.sys.IoError { kind, .. } => {
+                if !std.tasks.scope_cancelled() { complain(kind.message()) }
+                return
+            }
+        }
+        let .Some(s) = served else { continue }
+        let who = name_of(home, s.who)
+        if s.problem is .Some(p) { complain("$who: ${p.text}") } else { say("$who called") }
+    }
+}
+
+priv fn name_of(home: str, who: hako.Identity) -> str needs { minip2p.Native, std.sys.Fs } {
+    try {
+        for p in hako.list_paired(home, hakop2p.identity_at(key_path(home))?)? {
+            if p.identity.key == who.key { return p.name.clone() }
+        }
+        who.key.clone()
+    } catch {
+        hako.Problem { .. } => who.key.clone()
+        std.sys.IoError { .. } => who.key.clone()
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    // A closed output does not undo what was done, so the exit code still tells.
+    let _shown: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out("$line\n")
+}
+
+priv fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("hako-paired: $line") }
