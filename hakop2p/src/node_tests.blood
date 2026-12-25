@@ -700,21 +700,36 @@ test "a paired device that waits is answered before refusals are reported" {
     }
 }
 
+/// A call as `Node.take_events` keeps it.
+priv fn waiting_call(conn: u64, stream: u64, said: str) -> Talk {
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_str(said)
+    Talk { key: minip2p.StreamKey { conn, stream }, held: false, ready: true, inbox }
+}
+
 test "only so many calls of paired devices may wait, and a new device always finds a place" {
-    let talks: Vec<Talk> = []
-    let fresh: Vec<u64> = []
-    // Paired devices come one by one. Their calls wait, and then their connections are checked.
-    for conn in 0u64..40 {
-        fresh.push(conn)
-        for stream in 0..MAX_CALLS {
-            if may_wait(talks, fresh, conn) {
-                talks.push(Talk { key: minip2p.StreamKey { conn, stream }, held: false, ready: true, inbox: std.bytes.Bytes.new() })
+    // Whether or not the first devices say anything in their calls.
+    for said in ["{", ""] {
+        let talks: Vec<Talk> = []
+        let fresh: Vec<u64> = []
+        // Paired devices come one by one. Their calls wait, and then their connections are checked.
+        for conn in 0u64..40 {
+            fresh.push(conn)
+            for stream in 0..MAX_CALLS {
+                if may_wait(talks, fresh, conn) { talks.push(waiting_call(conn, stream, said)) }
             }
+            assert talks.filter({ t => t.key.conn == conn }).len() == MAX_FRESH_CALLS
+            fresh.clear()
+            while find_excess(talks, fresh, conn) is .Some(i) { let _ = talks.try_remove(i) }
+            assert talks.len() == std.num.min((conn + 1) * MAX_FRESH_CALLS, MAX_ALL_CALLS)
         }
-        assert talks.filter({ t => t.key.conn == conn }).len() == MAX_FRESH_CALLS
+        // One more device, which says something. It is heard if any other call is silent.
+        fresh.push(99)
+        assert may_wait(talks, fresh, 99)
+        talks.push(waiting_call(99, 0, "{"))
         fresh.clear()
-        while find_excess(talks, fresh, conn) is .Some(i) { let _ = talks.try_remove(i) }
-        assert talks.len() == std.num.min((conn + 1) * MAX_FRESH_CALLS, MAX_ALL_CALLS)
+        while find_excess(talks, fresh, 99) is .Some(i) { let _ = talks.try_remove(i) }
+        assert talks.len() == MAX_ALL_CALLS && talks.any({ t => t.key.conn == 99 }) == said.is_empty()
     }
 }
 

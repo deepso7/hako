@@ -214,6 +214,7 @@ priv fn Node.take_events(mut n: Node) needs { minip2p.Native } fails { minip2p.E
                 } else if !initiated_locally {
                     if may_wait(n.talks, n.fresh, key.conn) {
                         n.talks.push(Talk { key, held: false, ready: true, inbox: std.bytes.Bytes.new() })
+                        if find_excess(n.talks, n.fresh, key.conn) is .Some(i) { forget(mut n.endpoint, mut n.talks, i) }
                     } else {
                         cut_stream(mut n.endpoint, key)
                     }
@@ -253,7 +254,8 @@ priv fn find(talks: [Talk], key: minip2p.StreamKey) -> Option<u64> {
     .None
 }
 
-/// Whether another call may wait on the connection `conn`.
+/// Whether another call may wait on the connection `conn`. For a checked one, `find_excess` then says which
+/// call has to go.
 priv fn may_wait(talks: [Talk], fresh: Vec<u64>, conn: u64) -> bool {
     let unchecked = fresh.contains(conn)
     let (same, alike): (u64, u64) = (0, 0)
@@ -262,19 +264,22 @@ priv fn may_wait(talks: [Talk], fresh: Vec<u64>, conn: u64) -> bool {
         if t.key.conn == conn { same += 1 }
         if fresh.contains(t.key.conn) == unchecked { alike += 1 }
     }
-    same < (if unchecked { MAX_FRESH_CALLS } else { MAX_CALLS }) && alike < MAX_ALL_CALLS
+    if unchecked { same < MAX_FRESH_CALLS && alike < MAX_ALL_CALLS } else { same < MAX_CALLS }
 }
 
-/// The last call on the connection `conn`, which was just checked, if too many wait on checked ones now.
+/// The call to cut off when too many wait on checked connections: the oldest in which nothing was said, or
+/// else the last one on the connection `conn`, which brought the newest.
 priv fn find_excess(talks: [Talk], fresh: Vec<u64>, conn: u64) -> Option<u64> {
     let checked: u64 = 0
-    let last: Option<u64> = .None
+    let (silent, last): (Option<u64>, Option<u64>) = (.None, .None)
     for i in 0..talks.len() {
         if talks[i].held || fresh.contains(talks[i].key.conn) { continue }
         checked += 1
+        if silent.is_none() && talks[i].inbox.is_empty() && !talks[i].ended { silent = .Some(i) }
         if talks[i].key.conn == conn { last = .Some(i) }
     }
-    if checked > MAX_ALL_CALLS { last } else { .None }
+    if checked <= MAX_ALL_CALLS { return .None }
+    if silent.is_some() { silent } else { last }
 }
 
 /// The connection `conn` was checked. Its calls count as those of a paired device from now on.
