@@ -106,7 +106,7 @@ priv fn keep_contact(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route,
 }
 
 /// Waits for `wait_ns`, or until something was saved in the folder or the device called after `news_from`.
-priv fn rest(home: str, key: str, heard: Mutex<Vec<Heard>>, saved: i64, news_from: Option<u64>, wait_ns: u64)
+priv fn rest(home: str, key: str, heard: Mutex<Vec<Heard>>, saved: (i64, i64), news_from: Option<u64>, wait_ns: u64)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     let left = wait_ns
     while left > 0 {
@@ -118,13 +118,12 @@ priv fn rest(home: str, key: str, heard: Mutex<Vec<Heard>>, saved: i64, news_fro
     }
 }
 
-/// Changes when an item or reply is saved in the folder, by any program, and not when one is delivered.
-priv fn outbox_mark(home: str) -> i64 needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.stat(hako.side_dir(home, .Out))?.modified.ns
-    } catch {
-        std.sys.IoError { .. } => 0
-    }
+/// Changes when an item or reply is saved in the folder, by any program, and not when one is delivered. What is
+/// for one paired key may be kept in `pinned`, which is made with the first such item.
+priv fn outbox_mark(home: str) -> (i64, i64) needs { std.sys.Fs } { (changed_at("$home/out"), changed_at("$home/pinned")) }
+
+priv fn changed_at(dir: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(dir)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
 }
 
 priv fn note_call(heard: Mutex<Vec<Heard>>, key: str) needs { std.sys.Clock } {
