@@ -1,9 +1,11 @@
 namespace hakop2p
 
 priv const KEY_MODE: u32 = 384
+/// The seed, and then its SHA-256. A changed seed would work, but as another device.
+priv const KEY_BYTES: u64 = minip2p.SEED_BYTES + 32
 
-/// Makes this device's key: `minip2p.SEED_BYTES` random bytes in a new file at `path` that only its
-/// owner may read. Fails if anything is there, because a new key would end every pairing.
+/// Makes this device's key: random bytes and their checksum, in a new file at `path` that only its owner may
+/// read. Fails if anything is there, because a new key would end every pairing.
 pub fn make_key(path: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
     let seed = try {
         std.sys.Random.bytes(minip2p.SEED_BYTES)?
@@ -21,6 +23,7 @@ pub fn make_key(path: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.
     defer std.sys.Fs.close_quiet(move fd)
     // A crash before the end leaves a file that is too short. That is refused as damaged, never used.
     std.sys.Fs.write_all(fd, seed)?
+    std.sys.Fs.write_all(fd, std.crypto.sha256(seed))?
     std.sys.Fs.sync(fd, .Stable)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
 }
@@ -38,14 +41,18 @@ priv fn open_key(path: str) -> (std.os.Fd, Vec<u8>) needs { std.sys.Fs } fails {
     }
     errdefer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd)?
-    if st.kind != .File || st.len != minip2p.SEED_BYTES {
-        fail hako.Problem { code: .Damaged, text: "the key at $path is damaged. Put back a copy of it, or pair again with a new one" }
-    }
+    if st.kind != .File || st.len != KEY_BYTES { fail damaged(path) }
     if st.mode % 64 != 0 {
         fail hako.Problem { code: .NotAllowed, text: "others may read or change the key at $path, so it is not used" }
     }
     let seed = std.sys.Fs.read_exact_at(fd, 0, minip2p.SEED_BYTES)?
+    let sum = std.sys.Fs.read_exact_at(fd, minip2p.SEED_BYTES, 32)?
+    if !std.bytes.eq(sum, std.crypto.sha256(seed)) { fail damaged(path) }
     (move fd, move seed)
+}
+
+priv fn damaged(path: str) -> hako.Problem {
+    hako.Problem { code: .Damaged, text: "the key at $path is damaged. Put back a copy of it, or pair again with a new one" }
 }
 
 /// What a device with the key at `path` proves about itself, for `hako.make_card` and `hako.pair`. Works

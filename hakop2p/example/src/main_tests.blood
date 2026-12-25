@@ -174,6 +174,42 @@ test "pairing first says what is held for that ID, and releases it only when tol
     }
 }
 
+test "a failed setup leaves the folder as it was, and a second try uses the same key" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (home, key) = ("$root/desk", "$root/desk/minip2p.key")
+            let before = hako.init_home(home, "desk")?.v
+            std.sys.Fs.write(key, b"short")?
+            assert run_paired(home, ["setup", "--upgrade-folder"])?.err.contains("is damaged") && hako.open_home(home)?.v == before
+            std.sys.Fs.remove(key)?
+            let first = run_paired(home, ["setup", "--upgrade-folder"])?
+            assert first.code == 0 && hako.open_home(home)?.v == hako.PAIRED_LAYOUT
+            assert run_paired(home, ["setup", "--upgrade-folder"])?.out == first.out
+        }?
+    }
+}
+
+test "a device with the paired key and another ID is trouble, not something to wait for" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+            // The box starts over with a new folder and keeps its key.
+            std.sys.Fs.rename("${box.home}/minip2p.key", "$root/key")?
+            std.sys.Fs.remove_tree(box.home)?
+            let _ = hako.init_home(box.home, "box")?
+            std.sys.Fs.rename("$root/key", "${box.home}/minip2p.key")?
+            assert run_paired(box.home, ["setup", "--upgrade-folder"])?.out.contains("Key ${box.key}\n")
+            assert run_paired(box.home, pair_args("${desk.home}.card", "desk", desk.id, desk.key))?.code == 0
+            std.sys.Fs.write("$root/file", b"file")?
+            while_serving(box.home) { at =>
+                let r = run_paired(desk.home, send_args("send", "$root/file", at))?
+                assert r.code == 1 && r.err.contains("this is not the box") && count(box.home, .In)? == 0
+            }?
+        }?
+    }
+}
+
 test "a sender that was killed in the middle of a file gets through again at once" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakop2p") { root =>

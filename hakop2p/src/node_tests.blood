@@ -284,8 +284,9 @@ test "a key lasts, belongs to one node at a time, and is refused when missing, d
                 std.sys.Fs.write_all(fd, seed)?
                 assert trouble_with("$root/$name") == .Some(hako.Code.NotAllowed)
             }
-            for size in [0u64, 5, 33] {
-                let damaged = std.rand.stream_bytes(1, size)
+            let changed = seed.clone()
+            changed[7] = changed[7] ^ 1
+            for damaged in [std.rand.stream_bytes(1, 0), std.rand.stream_bytes(1, 32), std.rand.stream_bytes(1, 65), changed.clone()] {
                 std.sys.Fs.write(path, damaged)?
                 assert trouble_with(path) == .Some(hako.Code.Damaged) && std.sys.Fs.read(path)? == damaged
             }
@@ -673,6 +674,47 @@ priv fn stall(node: Shared<Mutex<Node>>, address: str, time_ns: u64) -> bool
     let _ = say_little(node, key)
     while try { pause(node, since, time_ns)? } catch { std.sys.IoError { .. } => false } {}
     !node.with_mutex { mut n => is_over(n.talks, key) }
+}
+
+test "a paired device that waits is answered before refusals are reported" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = node_of(root, "desk")?
+            defer close_node(move a)
+            let b = node_of(root, "box")?
+            defer close_node(move b)
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_pair(desk, box)?
+            let stranger = hako.Identity { transport: TRANSPORT, key: "stranger" }
+            let key = reach_served(a, b, box)?
+            assert say_little(a, key)
+            let since = std.sys.Clock.now()
+            while waiting_at(b).1 == 0 && pause(a, since, 5_000_000_000)? && pause(b, since, 5_000_000_000)? {}
+            b.with_mutex { mut n => for _ in 0..3 { n.refused.push(stranger.clone()) } }
+            let first = serve_within(b, box.home, 100_000_000, 100_000_000)?
+            assert first is .Some(s) && s.who.key == desk.who.key
+            let next = serve_within(b, box.home, 100_000_000, 100_000_000)?
+            assert next is .Some(r) && r.who.key == stranger.key
+            hang_up(a, key)
+        }?
+    }
+}
+
+test "only so many calls may wait, whichever connections were checked meanwhile" {
+    let talks: Vec<Talk> = []
+    let fresh: Vec<u64> = []
+    // Paired devices come one by one. Their calls wait, and then their connections are checked.
+    for conn in 0u64..40 {
+        fresh.push(conn)
+        for stream in 0..MAX_CALLS {
+            if may_wait(talks, fresh, conn) {
+                talks.push(Talk { key: minip2p.StreamKey { conn, stream }, held: false, ready: true, inbox: std.bytes.Bytes.new() })
+            }
+        }
+        assert talks.filter({ t => t.key.conn == conn }).len() <= MAX_FRESH_CALLS
+        fresh.clear()
+    }
+    assert talks.len() == MAX_WAITING
 }
 
 test "calls that wait while the box is busy are all answered" {

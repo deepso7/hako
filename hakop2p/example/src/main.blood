@@ -110,9 +110,10 @@ priv fn run(command: Paired) -> u8
             if !upgrade_folder && device.v != hako.PAIRED_LAYOUT {
                 fail hako.Problem { text: "older hako programs will refuse $home for good. If that is all right, add --upgrade-folder" }
             }
+            // First, because there is no way back from the upgrade. A key from an earlier try is used again.
+            let mine = make_or_check_key(key_path(home))?
             hako.upgrade_for_pairing(home)?
-            hakop2p.make_key(key_path(home))?
-            tell_who(device, hakop2p.identity_at(key_path(home))?)
+            tell_who(device, mine)
             0
         }
         .Card => {
@@ -147,6 +148,19 @@ priv fn run(command: Paired) -> u8
             defer hakop2p.close_node(move node)
             contact(node, home, find_paired(home, hakop2p.node_identity(node), with)?, at)?
         }
+    }
+}
+
+priv fn make_or_check_key(path: str) -> hako.Identity
+    needs { minip2p.Native, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    try {
+        hakop2p.identity_at(path)?
+    } catch {
+        hako.Problem { code, .. } if code == .NotFound => {
+            hakop2p.make_key(path)?
+            hakop2p.identity_at(path)?
+        }
+        _ => ?
     }
 }
 
@@ -194,7 +208,8 @@ priv fn contact(node: Shared<Mutex<hakop2p.Node>>, home: str, remote: hako.Ident
     for p in report.peers {
         if p.outcome is .NoContact(trouble) {
             complain(trouble.text(p.name))
-            waiting = true
+            // Another device has that key now, or the device has another ID. Trying again does not help.
+            if trouble is .WrongDevice { failed = true } else { waiting = true }
         }
         if p.collect_refused is .Some(why) {
             complain("${p.name} does not let its replies be collected: ${hako.printable(why)}")

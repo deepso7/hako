@@ -22,8 +22,10 @@ priv const WATCH_NS: u64 = 100_000_000
 priv const MAX_CALLS: u64 = 16
 priv const MAX_FRESH_CALLS: u64 = 8
 /// How many may wait on all checked connections, and again on all others, so that strangers do not take the
-/// places of paired devices. Together that is 2 MiB.
+/// places of paired devices.
 priv const MAX_ALL_CALLS: u64 = 64
+/// How many may wait in all, also when connections are checked while their calls wait. That is 2 MiB.
+priv const MAX_WAITING: u64 = 128
 /// How many refused devices are kept for `serve_next` to name.
 priv const MAX_REFUSED: u64 = 16
 
@@ -256,13 +258,14 @@ priv fn find(talks: [Talk], key: minip2p.StreamKey) -> Option<u64> {
 /// Whether another call may wait on the connection `conn`.
 priv fn may_wait(talks: [Talk], fresh: Vec<u64>, conn: u64) -> bool {
     let unchecked = fresh.contains(conn)
-    let (same, alike): (u64, u64) = (0, 0)
+    let (same, alike, all): (u64, u64, u64) = (0, 0, 0)
     for t in talks {
         if t.held { continue }
+        all += 1
         if t.key.conn == conn { same += 1 }
         if fresh.contains(t.key.conn) == unchecked { alike += 1 }
     }
-    same < (if unchecked { MAX_FRESH_CALLS } else { MAX_CALLS }) && alike < MAX_ALL_CALLS
+    same < (if unchecked { MAX_FRESH_CALLS } else { MAX_CALLS }) && alike < MAX_ALL_CALLS && all < MAX_WAITING
 }
 
 /// Drops a conversation, and cuts its stream off if it is not over.

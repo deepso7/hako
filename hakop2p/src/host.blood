@@ -27,8 +27,9 @@ priv fn serve_within(node: Shared<Mutex<Node>>, home: str, wait_ns: u64, patienc
     let mine = node_identity(node)
     while true {
         check_fresh(node, home)?
-        if node.with_mutex({ mut n => n.refused.try_remove(0) }) is .Some(who) { return .Some(refused(who)) }
         let .Some(key) = node.with_mutex({ mut n => next_call(mut n.talks) }) else {
+            // Only when no paired device waits, so that strangers do not keep it waiting.
+            if node.with_mutex({ mut n => n.refused.try_remove(0) }) is .Some(who) { return .Some(refused(who)) }
             if !pause(node, since, wait_ns)? { return .None }
             continue
         }
@@ -37,8 +38,8 @@ priv fn serve_within(node: Shared<Mutex<Node>>, home: str, wait_ns: u64, patienc
         let .Some(who) = node.with_mutex({ mut n => proved_by(n, key.conn) }) else { continue }
         // Again for each conversation, because the pairing may have ended since the last one.
         if !is_paired(home, mine, who)? {
-            cut_off(node, key.conn)
-            return .Some(refused(who))
+            refuse(node, key.conn, who)
+            continue
         }
         let problem: Option<hako.Problem> = provide { Answering(node, home, key, patience_ns) } {
             try {
@@ -79,8 +80,16 @@ priv fn check_fresh(node: Shared<Mutex<Node>>, home: str)
         let .Some(who) = node.with_mutex({ mut n => proved_by(n, conn) }) else { continue }
         errdefer cut_off(node, conn)
         if is_paired(home, node_identity(node), who)? { continue }
-        cut_off(node, conn)
-        node.with_mutex { mut n => if n.refused.len() < MAX_REFUSED { n.refused.push(who.clone()) } }
+        refuse(node, conn, who)
+    }
+}
+
+/// Cuts the connection off with every call that waits on it, and keeps `who` for `serve_next` to name.
+priv fn refuse(node: Shared<Mutex<Node>>, conn: u64, who: hako.Identity) needs { minip2p.Native } {
+    cut_off(node, conn)
+    node.with_mutex { mut n =>
+        n.talks.retain { t => t.held || t.key.conn != conn }
+        if n.refused.len() < MAX_REFUSED { n.refused.push(who.clone()) }
     }
 }
 
