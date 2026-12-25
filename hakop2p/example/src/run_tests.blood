@@ -96,6 +96,39 @@ test "two running devices deliver what is queued and bring back replies, also af
     }
 }
 
+test "a stranger that keeps calling gets nothing, does not hold up two running devices and does not fill the log" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box, thief) = (set_up(root, "desk")?, set_up(root, "box")?, set_up(root, "thief")?)
+            assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+            assert run_paired(box.home, pair_args("${desk.home}.card", "desk", desk.id, desk.key))?.code == 0
+            // The box never agreed to this one.
+            assert run_paired(thief.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+            let file = "$root/file"
+            std.sys.Fs.write(file, std.rand.stream_bytes(3, 20_000_000))?
+            queue(thief.home, file, "box")?
+            let (at, box_at) = (free_address()?, free_address()?)
+            let b = start(box, box_at, "desk", at)?
+            defer std.sys.IoChild.abort(move b)
+            let a = start(desk, at, "box", box_at)?
+            defer std.sys.IoChild.abort(move a)
+            // Each try is several connections, one after the other.
+            assert run_paired(thief.home, send_args("sync", "box", box_at))?.code == 3
+            let c = std.sys.spawn_io(paired_command(thief.home, send_args("sync", "box", box_at)), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            for _ in 0..3 { queue(desk.home, file, "box")?; queue(box.home, file, "desk")? }
+            assert holds(box.home, 3)? && holds(desk.home, 3)?
+            assert is_settled(desk.home, 3)? && is_settled(box.home, 3)?
+            let theirs = sent_ids(thief.home)?
+            assert theirs.len() == 1 && hako.read_receipt(thief.home, theirs[0])?.is_none()
+            let said = std.bytes.Bytes.new()
+            while c.wait_within(1_000_000)?.is_none() { std.sys.Clock.sleep(std.time.millis(50)) }
+            let _ = b.read_stderr_within(mut said, 5_000_000_000)?
+            assert std.text.from_utf8_lossy(said).lines().filter({ l => l.contains("is not paired") }).len() == 1
+        }?
+    }
+}
+
 test "running starts only with paired devices at private addresses" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakop2p") { root =>

@@ -337,10 +337,12 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, routes
     !ended.load(.Acquire)
 }
 
-/// `brief` tells nothing about calls that went well, and other trouble only once in a row.
+/// `brief` tells nothing about calls that went well, other trouble only once in a row, and at most one stranger
+/// a minute. A new key costs a stranger nothing, so telling each one would let them fill the log.
 priv fn serve_for_ever(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<Vec<Heard>>, brief: bool)
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let last = ""
+    let stranger_told: Option<u64> = .None
     while !std.tasks.scope_cancelled() {
         let served = try {
             hakop2p.serve_next(node, home, 1_000_000_000)?
@@ -355,6 +357,11 @@ priv fn serve_for_ever(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mute
             }
         }
         let .Some(s) = served else { continue }
+        if brief && s.problem is .Some(p) && p.code == .NotEnrolled {
+            let now = std.sys.Clock.now()
+            if stranger_told is .Some(at) && now - at < 60 * SECOND { continue }
+            stranger_told = .Some(now)
+        }
         let who = name_of(home, s.who)
         if s.problem is .Some(p) {
             let line = "$who: ${p.text}"

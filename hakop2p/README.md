@@ -74,6 +74,7 @@ hako-paired queue report.pdf --to box
 
 - **What is saved goes out at once.** `run` looks at the folder once a second. A reply saved with `hako back` makes it call the desk, which then collects the reply. A reply saved within 5 seconds of the last contact may wait for the next one.
 - **Otherwise it makes contact every 30 seconds** (`--every`). While that fails it waits twice as long each time, up to 10 minutes (`--longest`). A device that could not be reached is tried again as soon as it calls, and any device when something is saved.
+- **Strangers get nothing.** A device that is not paired is cut off, and `run` tells of at most one a minute.
 - **It stays in the foreground** and installs nothing. Ctrl-C or SIGTERM ends it at once, and the next contact settles what was cut off. If it cannot go on by itself it exits `1`, and does not start again.
 - **`hakod` is separate.** It serves enrolled devices, and `run` only the ones you name.
 
