@@ -10,9 +10,9 @@ priv fn free_address() -> str needs { std.sys.Random } fails { std.os.Errno } {
 
 /// Starts to run `side`. The usual pace is far longer than the test, so what arrives was not found by it.
 priv fn start(side: Side, at: str, other: str, other_at: str) -> std.sys.IoChild
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let args = ["run", "--listen", at.clone(), "--peer", "$other=$other_at", "--every", "300"]
-    std.sys.spawn_io(paired_command(side.home, args), std.sys.SpawnOptions.piped())?
+    spawn_paired(side.home, args)?
 }
 
 /// Waits for this folder to have received `total` items.
@@ -48,7 +48,7 @@ priv fn is_settled(home: str, total: u64) -> bool
 }
 
 priv fn queue(home: str, file: str, to: str)
-    needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let r = run_paired(home, ["queue", file.clone(), "--to", to.clone()])?
     assert r.code == 0 && r.out.starts_with("Saved ")
 }
@@ -64,11 +64,11 @@ test "two running devices deliver what is queued and bring back replies, also af
             let (at, box_at) = (free_address()?, free_address()?)
 
             let b = start(box, box_at, "desk", at)?
-            defer std.sys.IoChild.abort(move b)
+            defer finish(move b)
             {
                 // The box was first, and tries again because the desk calls.
                 let a = start(desk, at, "box", box_at)?
-                defer std.sys.IoChild.abort(move a)
+                defer finish(move a)
                 queue(desk.home, file, "box")?
                 assert holds(box.home, 1)? && is_settled(desk.home, 1)?
                 // Queueing needs no key, and everything else still does.
@@ -89,7 +89,7 @@ test "two running devices deliver what is queued and bring back replies, also af
             queue(desk.home, file, "box")?
             queue(box.home, file, "desk")?
             let again = start(desk, at, "box", box_at)?
-            defer std.sys.IoChild.abort(move again)
+            defer finish(move again)
             assert holds(box.home, 5)? && holds(desk.home, 5)?
             assert is_settled(desk.home, 5)? && is_settled(box.home, 5)?
         }?
@@ -109,13 +109,13 @@ test "a stranger that keeps calling gets nothing, does not hold up two running d
             queue(thief.home, file, "box")?
             let (at, box_at) = (free_address()?, free_address()?)
             let b = start(box, box_at, "desk", at)?
-            defer std.sys.IoChild.abort(move b)
+            defer finish(move b)
             let a = start(desk, at, "box", box_at)?
-            defer std.sys.IoChild.abort(move a)
+            defer finish(move a)
             // Each try is several connections, one after the other.
             assert run_paired(thief.home, send_args("sync", "box", box_at))?.code == 3
-            let c = std.sys.spawn_io(paired_command(thief.home, send_args("sync", "box", box_at)), std.sys.SpawnOptions.piped())?
-            defer std.sys.IoChild.abort(move c)
+            let c = spawn_paired(thief.home, send_args("sync", "box", box_at))?
+            defer finish(move c)
             for _ in 0..3 { queue(desk.home, file, "box")?; queue(box.home, file, "desk")? }
             assert holds(box.home, 3)? && holds(desk.home, 3)?
             assert is_settled(desk.home, 3)? && is_settled(box.home, 3)?
@@ -140,16 +140,16 @@ priv fn has_stage(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails {
 
 /// Asks the program to stop, and answers its exit code and how long that took.
 priv fn stop(mut c: std.sys.IoChild) -> (u64, u64)
-    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    needs { std.sys.Clock } fails { std.sys.IoError } {
     let since = std.sys.Clock.now()
-    std.sys.Process.kill(c.pid().to_u64(), 15)?
+    c.write_all("15\n")?
     let exit = c.wait_within(20 * SECOND)?
     (if exit is .Some(.Code(n)) { n.to_u64() } else { 999 }, std.sys.Clock.now() - since)
 }
 
 /// Both devices, set up and paired with each other.
 priv fn two_paired(root: str) -> (Side, Side)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, hako.Problem } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, hako.Problem } {
     let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
     assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
     assert run_paired(box.home, pair_args("${desk.home}.card", "desk", desk.id, desk.key))?.code == 0
@@ -174,31 +174,34 @@ test "a program that waits for the folder's lock still stops, whether it sends o
             queue(desk.home, file, "box")?
             while_locked(desk.home) {
                 let b = start(box, box_at, "desk", at)?
-                defer std.sys.IoChild.abort(move b)
+                defer finish(move b)
                 let a = start(desk, at, "box", box_at)?
-                defer std.sys.IoChild.abort(move a)
+                defer finish(move a)
                 // The box has said that it is ready, and the desk may not note that it offers the file.
                 assert has_stage(box.home)?
+                std.sys.Clock.sleep(std.time.millis(500))
                 let (code, took) = stop(mut a)?
                 assert code == 0 && took > 5 * SECOND && took < 15 * SECOND
             }?
             for stage in std.sys.Fs.list("${box.home}/tmp")? { std.sys.Fs.remove_tree("${box.home}/tmp/${stage.name}")? }
             // What is cut off here goes out again after this long.
             let args = ["run", "--listen", at.clone(), "--peer", "box=$box_at", "--every", "5"]
-            let a = std.sys.spawn_io(paired_command(desk.home, args), std.sys.SpawnOptions.piped())?
-            defer std.sys.IoChild.abort(move a)
+            let a = spawn_paired(desk.home, args)?
+            defer finish(move a)
             while_locked(box.home) {
-                let b = std.sys.spawn_io(paired_command(box.home, ["serve", "--listen", box_at.clone()]), std.sys.SpawnOptions.piped())?
-                defer std.sys.IoChild.abort(move b)
+                let b = spawn_paired(box.home, ["serve", "--listen", box_at.clone()])?
+                defer finish(move b)
                 queue(desk.home, file, "box")?
+                // The box needs its lock only once it has the whole file, a moment after this.
                 assert has_stage(box.home)?
+                std.sys.Clock.sleep(std.time.millis(500))
                 let (code, took) = stop(mut b)?
                 assert code == 0 && took > 5 * SECOND && took < 15 * SECOND
             }?
             assert count(box.home, .In)? == 0
             // Nothing is lost, and without anything in the way it stops at once.
             let b = start(box, box_at, "desk", at)?
-            defer std.sys.IoChild.abort(move b)
+            defer finish(move b)
             queue(desk.home, file, "box")?
             assert holds(box.home, 3)? && is_settled(desk.home, 3)?
             let (code, took) = stop(mut a)?
@@ -209,7 +212,7 @@ test "a program that waits for the folder's lock still stops, whether it sends o
 
 /// Delivers one file from the desk to the box, and waits until a call is news again. Answers its ID.
 priv fn deliver_one(desk: Side, box: Side, file: str) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     queue(desk.home, file, "box")?
     assert holds(box.home, 1)?
     std.sys.Clock.sleep(std.time.nanos(ECHO_NS + 2 * SECOND))
@@ -224,9 +227,9 @@ test "pairing again and new settings count at once, however long the wait was" {
             let file = "$root/file"
             std.sys.Fs.write(file, b"file")?
             let b = start(box, box_at, "desk", at)?
-            defer std.sys.IoChild.abort(move b)
+            defer finish(move b)
             let a = start(desk, at, "box", box_at)?
-            defer std.sys.IoChild.abort(move a)
+            defer finish(move a)
             let id = deliver_one(desk, box, file)?
 
             hako.remove_peer(desk.home, "box")?
@@ -263,9 +266,9 @@ test "a damaged file that was never offered does not hold up replies" {
             let bad = hako.find_sent(desk.home, sent_ids(desk.home)?[0])?.item
             std.sys.Fs.write(hako.item_file(desk.home, .Pinned, bad), b"cut")?
             let b = start(box, box_at, "desk", at)?
-            defer std.sys.IoChild.abort(move b)
+            defer finish(move b)
             let a = start(desk, at, "box", box_at)?
-            defer std.sys.IoChild.abort(move a)
+            defer finish(move a)
             let id = deliver_one(desk, box, file)?
             let _ = hako.save_reply(box.home, id, file)?
             assert holds(desk.home, 1)? && is_settled(box.home, 1)?
@@ -401,7 +404,7 @@ test "a program whose output nobody reads any more still stops" {
             for stuck in [false, true] {
                 let (at, box_at, log) = (free_address()?, free_address()?, "$root/log$stuck")
                 let b = start(box, box_at, "desk", at)?
-                defer std.sys.IoChild.abort(move b)
+                defer finish(move b)
                 // It holds both ends of its own log, so the log stays open and is never read.
                 let cmd = paired_command(desk.home, ["run", "--listen", at.clone(), "--peer", "box=$box_at", "--every", "300"])
                 let args: Vec<str> = ["-c", "mkfifo \"$$0\" && exec 3<>\"$$0\" && exec \"$$@\" >\"$$0\"", log.clone(), cmd.program.clone()]
@@ -410,7 +413,7 @@ test "a program whose output nobody reads any more still stops" {
                 cmd.args = args
                 cmd.env = .Some(["HAKO_HOME=${desk.home}", "PATH=/usr/bin:/bin"])
                 let a = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-                defer std.sys.IoChild.abort(move a)
+                defer finish(move a)
                 queue(desk.home, file, "box")?
                 assert holds(box.home, if stuck { 2 } else { 1 })?
                 std.sys.Clock.sleep(std.time.nanos(2 * SECOND))
@@ -484,13 +487,13 @@ test "saving files does not send cut-off content again early, and another device
             let _ = hako.note_attempt(desk.home, cut.id, true, "")?
             std.sys.Fs.write(hako.item_file(desk.home, .Pinned, cut), b"cut")?
 
-            let b = std.sys.spawn_io(paired_command(box.home, ["serve", "--listen", box_at.clone()]), std.sys.SpawnOptions.piped())?
-            defer std.sys.IoChild.abort(move b)
+            let b = spawn_paired(box.home, ["serve", "--listen", box_at.clone()])?
+            defer finish(move b)
             let o = start(other, other_at, "desk", at)?
-            defer std.sys.IoChild.abort(move o)
+            defer finish(move o)
             let args = ["run", "--listen", at.clone(), "--peer", "box=$box_at", "--peer", "other=$other_at", "--every", "12"]
-            let a = std.sys.spawn_io(paired_command(desk.home, args), std.sys.SpawnOptions.piped())?
-            defer std.sys.IoChild.abort(move a)
+            let a = spawn_paired(desk.home, args)?
+            defer finish(move a)
             let since = std.sys.Clock.now()
             for i in 1..=4 {
                 queue(desk.home, file, "other")?
@@ -515,17 +518,17 @@ test "a damaged reply that is not handed over does not hold up a good one" {
             let (at, box_at, file) = (free_address()?, free_address()?, "$root/file")
             std.sys.Fs.write(file, b"file")?
             let b = start(box, box_at, "desk", at)?
-            defer std.sys.IoChild.abort(move b)
+            defer finish(move b)
             {
                 let a = start(desk, at, "box", box_at)?
-                defer std.sys.IoChild.abort(move a)
+                defer finish(move a)
                 let _ = deliver_one(desk, box, file)?
             }
             let id = hako.list_entries(box.home, .In)?.entries[0].item.id.clone()
             let bad = hako.save_reply(box.home, id, file)?.item
             std.sys.Fs.write(hako.item_file(box.home, .Pinned, bad), b"cut")?
             let a = start(desk, at, "box", box_at)?
-            defer std.sys.IoChild.abort(move a)
+            defer finish(move a)
             let said = std.bytes.Bytes.new()
             while !std.text.from_utf8_lossy(said).contains("did not get reply") {
                 assert a.read_stdout_within(mut said, 40 * SECOND)? > 0
@@ -577,9 +580,9 @@ test "a reply that is saved while another one is collected is not left waiting" 
             let (at, box_at, file) = (free_address()?, free_address()?, "$root/file")
             std.sys.Fs.write(file, b"file")?
             let b = start(box, box_at, "desk", at)?
-            defer std.sys.IoChild.abort(move b)
+            defer finish(move b)
             let a = start(desk, at, "box", box_at)?
-            defer std.sys.IoChild.abort(move a)
+            defer finish(move a)
             let id = deliver_one(desk, box, file)?
             while_locked(desk.home) {
                 let _ = hako.save_reply(box.home, id, file)?

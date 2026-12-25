@@ -193,7 +193,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `presence.blood` | When each device last answered, and when to log that |
 | `main.blood` | The options, the lock, the loop and stopping |
 
-`hakod/testkit/` is a program for those tests only. It ends a daemon whose test died, and stands in for a `hako` that hangs.
+`hakod/testkit/` is a program for those tests and the ones of `hakop2p/example` only. It ends a program whose test died, and stands in for a `hako` that hangs.
 
 `hakop2p/` is a project of its own, because it links a native library. Its [README](hakop2p/README.md) says how to use and test it.
 
