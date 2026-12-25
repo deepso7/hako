@@ -267,15 +267,23 @@ priv fn paired_under(home: str, mine: Identity) -> Vec<Pairing>
 priv fn save_for_guest(home: str, guest: Guest, path: str) -> Entry
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
-    let to = admit(home, guest)?
+    let to = may_save(home, guest)?
     check_other(device, to.id)?
+    save_copy(home, device, path, to.id, to.name, .None, .Some(guest.clone()))?
+}
+
+/// The paired device `guest.who`, if files may be saved for it now.
+priv fn may_save(home: str, guest: Guest) -> Pairing needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let to = admit(home, guest)?
     if !may_send(enrolled_as(home, to)?) {
         fail Problem { code: .NotAllowed, text: "sending to ${to.name} is not allowed. Nothing was saved" }
     }
-    save_outgoing(home, device, path, to.id, to.name, .None)?
+    to
 }
 
 priv fn may_send(route: Option<Peer>) -> bool { if route is .Some(r) { r.send } else { true } }
+
+priv fn may_collect(route: Option<Peer>) -> bool { if route is .Some(r) { r.back } else { true } }
 
 /// What to call the device that sent `item`: the name this user gave it, if it is paired. The name in
 /// the item is only what the sender says, and could be that of another device.

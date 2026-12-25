@@ -23,18 +23,32 @@ priv struct Errand {
 }
 
 priv const UNPAIRED: str = "it is not paired any more"
+priv const UNWANTED: str = "that is not allowed any more"
 
-/// Fails once a paired device was removed, or paired again with another key. `remove_peer` takes the
-/// lock, so while the caller holds it the answer stays true.
-priv fn check_paired(e: Errand) needs { std.sys.Fs } fails { Lost } {
+/// What a contact with a paired device is about to do.
+@derive(Copy, Eq)
+priv enum Deed {
+    /// Keep what the device already answered, or greet it.
+    Talk
+    Send
+    Collect
+}
+
+/// Fails once a paired device was removed, or paired again with another key, or when the way it is also
+/// enrolled does not allow `deed` now. Changing either takes the lock, so while the caller holds it the
+/// answer stays true. Pairing again with the same key is the user's word that this very device is trusted.
+priv fn check_paired(e: Errand, deed: Deed) needs { std.sys.Fs } fails { Lost } {
     let .Some(guest) = e.guest else { return }
-    let same = try {
-        admit(e.home, guest)?.id == e.peer.id
+    let (same, allowed) = try {
+        let paired = admit(e.home, guest)?
+        let route = if deed == .Talk { Option<Peer>.None } else { enrolled_as(e.home, paired)? }
+        (paired.id == e.peer.id, if deed == .Collect { may_collect(route) } else { may_send(route) })
     } catch {
-        Problem { .. } => false
+        Problem { .. } => (false, false)
         std.sys.IoError { kind, .. } => fail Lost { reason: local_reason("could not check the pairing", kind) }
     }
     if !same { fail Lost { reason: UNPAIRED } }
+    if !allowed { fail Lost { reason: UNWANTED } }
 }
 
 /// Fails unless the transport proved exactly the key that is paired. Comes before the greeting, which
@@ -161,7 +175,7 @@ priv fn converse(peer: Peer, device: Device, errand: Option<Errand>, mut link: L
         if errand is .Some(e) {
             check_proved(e, mut link)?
             // It may have been removed while connecting.
-            check_paired(e)?
+            check_paired(e, .Talk)?
         }
         let hello = greet(mut link, device, peer.id)?
         if errand is .Some(e) {
@@ -204,7 +218,9 @@ priv fn push_item(mut link: Link, e: Errand, entry: Entry) -> SentOutcome
             fail Problem { code: .Damaged, text: "the saved copy is damaged" }
         }
 
-        check_paired(e)?
+        check_paired(e, .Send)?
+        // The peer stores an empty file at once, whether or not its answer gets here.
+        if item.size == 0 { mark_offered(e, item.id)? }
         tell(link, Ask { op: "put", item: entry.text.clone() })?
         let last = hear(mut link)?
         let verdict = judge(last, item.id, false)
@@ -229,7 +245,7 @@ priv fn push_item(mut link: Link, e: Errand, entry: Entry) -> SentOutcome
                 return .Refused(reason)
             }
             .Failed => {
-                let offered = save_attempt(e, item.id, false, last.reason)?
+                let offered = save_attempt(e, .Talk, item.id, false, last.reason)?
                 Report.tell(.NotConfirmed { item: item.clone(), peer: to.clone(), reason: reason.clone() })
                 return held(offered, move .NotConfirmed(reason))
             }
@@ -253,25 +269,26 @@ priv fn save_answer(e: Errand, id: str, stored: bool, reason: str)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem, Lost } {
     if e.guest.is_none() { return save_receipt(e.home, id, stored, reason)? }
     std.sys.Fs.with_lock(lock_file(e.home), .Exclusive) { =>
-        check_paired(e)?
+        check_paired(e, .Talk)?
         settle(e.home, id, stored, reason)?
     }?
 }
 
-/// As `note_attempt`, unless the device is not paired any more.
-priv fn save_attempt(e: Errand, id: str, offered: bool, error: str) -> bool
+/// As `note_attempt`, unless a paired device may not do `deed` any more.
+priv fn save_attempt(e: Errand, deed: Deed, id: str, offered: bool, error: str) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, Problem, Lost } {
     std.sys.Fs.with_lock(lock_file(e.home), .Exclusive) { =>
-        check_paired(e)?
+        check_paired(e, deed)?
         put_attempt(e.home, id, offered, error)?
     }?
 }
 
-/// Saved before the first byte leaves: after a crash this is what separates "waiting" from "may have
-/// arrived". The peer is already waiting for bytes, so failing here ends the conversation too.
+/// Saved before the first byte leaves, or before an empty item is offered: after a crash this is what
+/// separates "waiting" from "may have arrived". The peer may already be waiting for bytes, so failing here
+/// ends the conversation too.
 priv fn mark_offered(e: Errand, id: str) needs { std.sys.Fs } fails { Lost } {
     try {
-        let _ = save_attempt(e, id, true, "")?
+        let _ = save_attempt(e, .Send, id, true, "")?
     } catch {
         Lost { reason } => fail Lost { reason }
         Problem { text, .. } => fail Lost { reason: text }
@@ -293,7 +310,7 @@ priv fn stream_file(link: Link, e: Errand, fd: std.os.Fd, size: u64)
         }
         if n == 0 { fail Lost { reason: "the saved copy ended early" } }
         // A large file takes a while, so a removal stops it on the way.
-        check_paired(e)?
+        check_paired(e, .Send)?
         tell_bytes(link, chunk)?
         left -= n
     }
@@ -303,7 +320,7 @@ priv fn stream_file(link: Link, e: Errand, fd: std.os.Fd, size: u64)
 
 priv fn collect(mut link: Link, device: Device, e: Errand, mut report: SyncReport)
     needs { std.sys.Fs, Transport, std.sys.Random, Report } fails { Lost } {
-    check_paired(e)?
+    check_paired(e, .Collect)?
     tell(link, Ask { op: "list" })?
     let offers: Vec<Answer> = []
     while true {
@@ -378,7 +395,7 @@ priv fn collect_one(mut link: Link, device: Device, e: Errand, offer: Answer, mu
         add_reply(mut report, e.peer, move .Expired { item, original, path: offer.path.clone() })
         return
     }
-    check_paired(e)?
+    check_paired(e, .Collect)?
     tell(link, Ask { op: "get", id: item.id.clone() })?
     let a = hear(mut link)?
     if a.op == "refused" { fail Problem { text: "$from could not hand over ${item.name}: ${printable(a.reason)}" } }
@@ -424,7 +441,7 @@ priv fn receive_reply(mut link: Link, e: Errand, item: Item, text: str, mut left
     }
     finish_stage(dir, text)?
     let result = std.sys.Fs.with_lock(lock_file(e.home), .Exclusive) { =>
-        check_paired(e)?
+        check_paired(e, .Collect)?
         place(e.home, .In, dir, item, text)?
     }?
     if result == .Already { let _ = drop_stage(dir) }
@@ -438,7 +455,7 @@ priv fn hear_bytes(mut link: Link, left: u64, mut out: std.bytes.Bytes) -> u64 n
 }
 
 priv fn acknowledge(mut link: Link, e: Errand, id: str) needs { std.sys.Fs, Transport } fails { Lost } {
-    check_paired(e)?
+    check_paired(e, .Collect)?
     tell(link, Ask { op: "ack", id: id.clone() })?
     let a = hear(mut link)?
     if a.op == "refused" && a.id == id {
@@ -659,7 +676,7 @@ priv fn contact_paired(home: str, guest: Guest, address: str) -> SyncReport
     let route = enrolled_as(home, paired)?
     let peer = Peer {
         v: LAYOUT, name: paired.name.clone(), id: paired.id.clone(), transport, address: address.clone(),
-        send: may_send(route), back: if route is .Some(r) { r.back } else { true },
+        send: may_send(route), back: may_collect(route),
     }
     Transport.check(peer)?
     clear_stale_stages(home)?
@@ -694,7 +711,7 @@ priv fn run_errand(e: Errand, device: Device, patience_ns: u64, mut report: Sync
         Lost { reason } => .Some(try {
             // After a removal that is the reason, not what the device said. A removal between this and the
             // notes below can still leave its words there. They only explain, and settle nothing.
-            check_paired(e)?
+            check_paired(e, .Talk)?
             reason
         } catch {
             Lost { reason: ended } => ended

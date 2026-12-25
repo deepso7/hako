@@ -444,6 +444,14 @@ pub fn confirm_stored(home: str, side: Side, id: str, text: str) -> bool
 pub fn save_outgoing(
     home: str, device: Device, path: str, to: str, to_name: str, reply_to: Option<str>,
 ) -> Entry needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    save_copy(home, device, path, to, to_name, reply_to, .None)?
+}
+
+/// As `save_outgoing`. A copy for a paired device is dropped if files may not be saved for it any more by
+/// the time it is complete.
+priv fn save_copy(
+    home: str, device: Device, path: str, to: str, to_name: str, reply_to: Option<str>, guest: Option<Guest>,
+) -> Entry needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let name = std.path.file_name(path) ?? ""
     if !is_file_name(name) { fail Problem { text: "${printable(path)} does not have a usable file name" } }
     // Non-blocking, so that naming a pipe is refused below instead of hanging here.
@@ -483,7 +491,17 @@ pub fn save_outgoing(
         reply_to: reply_to.clone(),
     }
     let text = std.json.encode(item)
-    let _ = publish(home, .Out, dir, item, text)?
+    let .Some(g) = guest else {
+        let _ = publish(home, .Out, dir, item, text)?
+        return Entry { item, text }
+    }
+    finish_stage(dir, text)?
+    let _ = std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
+        if may_save(home, g)?.id != to {
+            fail Problem { code: .NotEnrolled, text: "$to_name is not the device it was. Nothing was saved" }
+        }
+        place(home, .Out, dir, item, text)?
+    }?
     Entry { item, text }
 }
 
