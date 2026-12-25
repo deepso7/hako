@@ -1,89 +1,155 @@
 namespace hakop2p
 
-// Real MiniP2P endpoints on loopback, each with its own Hako folder. The desk and the box are two nodes
-// in one program, so every byte still goes through QUIC and both keys are proved by its handshake.
+// Real MiniP2P endpoints on loopback, each with its own key and Hako folder. All are in one program, but
+// every byte still goes through QUIC and both keys are proved by its handshake.
+
+priv const LOOPBACK: str = "/ip4/127.0.0.1/udp/0/quic-v1"
 
 priv struct Side {
     home: str
     who: hako.Identity
-    address: str
+    at: str
 }
 
-priv fn side_of(node: Shared<Mutex<Node>>, home: str) -> Side { Side { home: home.clone(), who: node_identity(node), address: node_address(node) } }
+/// Opens the node of the device `name` in `root`. Its key is made the first time.
+priv fn node_of(root: str, name: str) -> Shared<Mutex<Node>>
+    needs { minip2p.Native, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    let path = "$root/$name.key"
+    if !std.sys.Fs.exists(path)? { make_key(path)? }
+    open_node(path, LOOPBACK)?
+}
 
-/// Hands the card of `from` to the owner of `to`, who confirms it and pairs.
-priv fn hand_card(from: Side, to: Side, name: str, allow: bool)
-    needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+/// Sets up the folder of the device `name`, the first time.
+priv fn side_of(node: Shared<Mutex<Node>>, root: str, name: str) -> Side
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    let home = "$root/$name"
+    if !std.sys.Fs.exists(home)? {
+        let _ = hako.init_home(home, name)?
+        hako.upgrade_for_pairing(home)?
+    }
+    Side { home, who: node_identity(node), at: node_route(node) }
+}
+
+/// Hands the card of `from` to the owner of `to`, who confirms it and allows everything.
+priv fn hand_card(from: Side, to: Side, name: str) needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
     let card = hako.read_card(std.json.encode(hako.make_card(from.home, from.who)?))?
     hako.pair(to.home, to.who, card, hako.Consent {
-        name: name.clone(), id: card.id.clone(), identity: from.who.clone(), accept: allow, collect: allow,
+        name: name.clone(), id: card.id.clone(), identity: from.who.clone(), accept: true, collect: true,
     })?
 }
 
-priv fn make_homes(desk: Side, box: Side)
-    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
-    let _ = hako.init_home(desk.home, "desk")?
-    let _ = hako.init_home(box.home, "box")?
-    hako.upgrade_for_pairing(desk.home)?
-    hako.upgrade_for_pairing(box.home)?
-    hand_card(box, desk, "box", true)?
-    hand_card(desk, box, "desk", true)?
-    hako.enrol(desk.home, found(box, "box")?)?
-}
-
-/// What `probe_over` would answer, for the tests that are not about it.
-priv fn found(at: Side, name: str) -> hako.Probed needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
-    let device = hako.open_home(at.home)?
-    hako.Probed {
-        target: hako.Target { name: name.clone(), place: place_of(at.address, at.who)?, send: true, back: true },
-        id: device.id.clone(), device_name: device.name.clone(), unsettled: .Ok(0),
-    }
+priv fn make_pair(desk: Side, box: Side) needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+    hand_card(box, desk, "box")?
+    hand_card(desk, box, "desk")?
 }
 
 /// Serves until `stop`, and answers why each conversation ended.
-priv fn serve_all(node: Shared<Mutex<Node>>, home: str, callers: [hako.Identity], stop: std.sync.Atomic<bool>) -> Vec<Option<hako.Code>>
+priv fn serve_all(node: Shared<Mutex<Node>>, home: str, stop: std.sync.Atomic<bool>) -> Vec<Option<hako.Code>>
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let out: Vec<Option<hako.Code>> = []
     while !stop.load(.Acquire) {
         let served = try {
-            serve_next(node, home, callers, 20_000_000)?
+            serve_next(node, home, 20_000_000)?
         } catch {
             std.sys.IoError { .. } => return out
+            hako.Problem { .. } => return out
         }
         if served is .Some(s) { out.push(if s.problem is .Some(p) { .Some(p.code) } else { .None }) }
     }
     out
 }
 
-priv fn sync(node: Shared<Mutex<Node>>, home: str) -> hako.SyncReport
+priv fn sync(node: Shared<Mutex<Node>>, home: str, to: Side) -> hako.SyncReport
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, hako.Problem } {
-    provide { Dialed(node), hako.Report.Silent } { hako.sync_all_over(home)? }
+    provide { hako.Report.Silent } { sync_with(node, home, to.who, to.at)? }
 }
 
-priv fn pattern(len: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(len)
-    let x: u32 = 0x9E37_79B9
-    for _ in 0..len {
-        x ^= x << 13
-        x ^= x >> 17
-        x ^= x << 5
-        out.push((x >> 24).to_u8())
-    }
-    out
+priv fn save(from: Side, to: Side, path: str) -> hako.Item
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    hako.save_paired(from.home, from.who, to.who, path)?.item
 }
 
-test "only the exact loopback address of a node can be dialed" {
-    let key = "12D3KooWJatRgqPZcndEGCQzzrpCDqGmXytCG8F235RZAgMJ9uzb"
-    assert is_address("/ip4/127.0.0.1/udp/4001/quic-v1/p2p/$key")
-    for bad in [
-        "", key, "/ip4/10.0.0.1/udp/4001/quic-v1/p2p/$key", "/ip4/127.0.0.1/tcp/4001/quic-v1/p2p/$key",
-        "/ip4/127.0.0.1/udp/0/quic-v1/p2p/$key", "/ip4/127.0.0.1/udp/04001/quic-v1/p2p/$key",
-        "/ip4/127.0.0.1/udp/4001/quic-v1/p2p/", "/ip4/127.0.0.1/udp/4001/quic-v1/p2p/$key/p2p-circuit",
-        "/dns/example.org/udp/4001/quic-v1/p2p/$key",
-    ] {
-        assert !is_address(bad)
+/// What the one who calls does while the other side serves.
+@derive(Copy)
+priv enum Work {
+    /// Sends a file and collects the reply to it.
+    Exchange
+    /// Loses contact in the middle of a file and when it is confirmed, and tries again each time.
+    Retry
+    /// Syncs this often, with nothing to send.
+    Often { times: u64 }
+    /// Syncs once. Whether contact was made is the answer that matters.
+    Once
+}
+
+/// Runs `work` for `from` while `to` serves. Answers what went wrong, or nothing, and how each
+/// conversation ended for `to`.
+priv fn run(
+    from_node: Shared<Mutex<Node>>, from: Side, to_node: Shared<Mutex<Node>>, to: Side, work: Work,
+) -> (str, Vec<Option<hako.Code>>)
+    needs {
+        minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts,
+    } {
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let serving = fork { serve_all(to_node, to.home, stop) }
+        let trouble = try {
+            do_work(from_node, from, to, work)?
+        } catch {
+            std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+            std.Malformed { .. } => "malformed"
+            hako.Problem { text, .. } => text
+        }
+        stop.store(true, .Release)
+        (trouble, std.tasks.Task.join_ok(move serving))
     }
+}
+
+priv fn do_work(node: Shared<Mutex<Node>>, from: Side, to: Side, work: Work) -> str
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, hako.Problem } {
+    match work {
+        .Exchange => exchange(node, from, to)?
+        .Retry => retry(node, from, to)?
+        .Often(times) => {
+            for _ in 0..times {
+                let r = sync(node, from.home, to)?
+                if r.peers[0].outcome is .NoContact(trouble) { return trouble.text(r.peers[0].name) }
+                assert r.peers[0].outcome is .Finished
+            }
+        }
+        .Once => {
+            let r = sync(node, from.home, to)?
+            if r.peers[0].outcome is .NoContact(trouble) { return trouble.text(r.peers[0].name) }
+        }
+    }
+    ""
+}
+
+priv fn exchange(node: Shared<Mutex<Node>>, from: Side, to: Side)
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, hako.Problem } {
+    let (question, answer) = ("${from.home}-question", "${from.home}-answer")
+    let content = std.rand.stream_bytes(1, 3_000_001)
+    std.sys.Fs.write(question, content)?
+    std.sys.Fs.write(answer, b"answer")?
+
+    let sent = save(from, to, question)?
+    let first = sync(node, from.home, to)?
+    if first.peers[0].outcome is .NoContact(trouble) { fail hako.Problem { text: trouble.text(first.peers[0].name) } }
+    assert first.sent.len() == 1 && first.sent[0].outcome is .Delivered
+    let arrived = hako.find_received(to.home, sent.id)?.item
+    assert std.sys.Fs.read(hako.item_file(to.home, .In, arrived))? == content
+
+    let reply = hako.save_reply(to.home, sent.id, answer)?.item
+    let second = sync(node, from.home, to)?
+    assert second.replies.len() == 1 && second.replies[0].outcome is .Received { .. }
+    let collected = hako.find_received(from.home, reply.id)?.item
+    assert collected.reply_to is .Some(id) && id == sent.id
+    assert std.sys.Fs.read_text(hako.item_file(from.home, .In, collected))? == "answer"
+    assert hako.item_state(to.home, reply)? is .Delivered
+    assert hako.list_peers(from.home)?.is_empty() && hako.list_peers(to.home)?.is_empty()
 }
 
 /// How much the desk still says and hears before it loses contact.
@@ -116,99 +182,21 @@ priv layer CutOff(cut: view Mutex<Cut>): hako.Transport needs { hako.Transport }
     ..
 }
 
-/// What the desk does while the box answers. Answers what went wrong, or nothing.
-priv enum Work {
-    /// Enrols the box over MiniP2P, sends it a file, and collects the reply.
-    Exchange { name: str }
-    /// Loses contact in the middle of a file and when it is confirmed, and tries again each time.
-    Retry
-    /// Syncs this often, with nothing to send.
-    Often { times: u64 }
-}
-
-/// Runs `work` for `from` while `to` serves only `from`. Answers how each conversation ended for `to`.
-priv fn run(
-    from_node: Shared<Mutex<Node>>, from: Side, to_node: Shared<Mutex<Node>>, to: Side, work: Work,
-) -> Vec<Option<hako.Code>>
-    needs {
-        minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts,
-    } {
-    let stop = std.sync.Atomic.new(false)
-    scope {
-        let serving = fork { serve_all(to_node, to.home, [from.who.clone()], stop) }
-        let trouble = try {
-            do_work(from_node, from, to, work)?
-            ""
-        } catch {
-            std.sys.IoError { kind, path } => "$path: ${kind.message()}"
-            std.Malformed { .. } => "malformed"
-            hako.Problem { text, .. } => text
-        }
-        stop.store(true, .Release)
-        let ends = std.tasks.Task.join_ok(move serving)
-        std.test.assert_eq("trouble", trouble, "")
-        ends
-    }
-}
-
-priv fn do_work(node: Shared<Mutex<Node>>, from: Side, to: Side, work: Work)
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
-    fails { std.sys.IoError, std.Malformed, hako.Problem } {
-    match work {
-        .Exchange(name) => exchange(node, from, to, name)?
-        .Retry => retry(node, from, to)?
-        .Often(times) => {
-            for _ in 0..times {
-                let r = sync(node, from.home)?
-                assert r.peers.len() == 1 && r.peers[0].outcome is .Finished
-            }
-        }
-    }
-}
-
-priv fn exchange(node: Shared<Mutex<Node>>, from: Side, to: Side, name: str)
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
-    fails { std.sys.IoError, std.Malformed, hako.Problem } {
-    let (question, answer) = ("${from.home}-question", "${from.home}-answer")
-    let content = pattern(3_000_001)
-    std.sys.Fs.write(question, content)?
-    std.sys.Fs.write(answer, b"answer")?
-    let probed = provide { Dialed(node), hako.Report.Silent } {
-        hako.probe_over(from.home, found(to, name)?.target)?
-    }
-    assert probed.id == hako.open_home(to.home)?.id
-    hako.enrol(from.home, probed)?
-
-    let sent = hako.save(from.home, name, question)?.item
-    let first = sync(node, from.home)?
-    assert first.sent.len() == 1 && first.sent[0].outcome is .Delivered
-    let arrived = hako.find_received(to.home, sent.id)?.item
-    assert std.sys.Fs.read(hako.item_file(to.home, .In, arrived))? == content
-
-    let reply = hako.save_reply(to.home, sent.id, answer)?.item
-    let second = sync(node, from.home)?
-    assert second.replies.len() == 1 && second.replies[0].outcome is .Received { .. }
-    let collected = hako.find_received(from.home, reply.id)?.item
-    assert collected.reply_to is .Some(id) && id == sent.id
-    assert std.sys.Fs.read_text(hako.item_file(from.home, .In, collected))? == "answer"
-    assert hako.item_state(to.home, reply)? is .Delivered
-}
-
 priv fn retry(node: Shared<Mutex<Node>>, from: Side, to: Side)
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
     fails { std.sys.IoError, hako.Problem } {
     let path = "${from.home}-file"
-    let content = pattern(2_000_000)
+    let content = std.rand.stream_bytes(2, 2_000_000)
     std.sys.Fs.write(path, content)?
     // In the middle of the file, and then when the box confirms it, after its greeting and "ready".
     for early in [true, false] {
-        let item = hako.save(from.home, "box", path)?.item
-        let first = deliver_cut(node, from.home, item.id, if early { Cut { bytes: 1_000_000 } } else { Cut { answers: 3 } })?
+        let item = save(from, to, path)?
+        let first = sync_cut(node, from, to, if early { Cut { bytes: 1_000_000 } } else { Cut { answers: 3 } })?
         assert first.sent.len() == 1 && first.sent[0].outcome is .Unknown(.NoContact)
         let before = hako.list_entries(to.home, .In)?.entries.filter { e => e.item.id == item.id }
         assert before.is_empty() == early
 
-        let again = provide { Dialed(node), hako.Report.Silent } { hako.deliver_over(from.home, item.id)? }
+        let again = sync(node, from.home, to)?
         assert again.sent.len() == 1 && again.sent[0].outcome is .Delivered
         let copies = hako.list_entries(to.home, .In)?.entries.filter { e => e.item.id == item.id }
         assert copies.len() == 1
@@ -216,72 +204,142 @@ priv fn retry(node: Shared<Mutex<Node>>, from: Side, to: Side)
     }
 }
 
-priv fn deliver_cut(node: Shared<Mutex<Node>>, home: str, id: str, cut: Cut) -> hako.SyncReport
+priv fn sync_cut(node: Shared<Mutex<Node>>, from: Side, to: Side, cut: Cut) -> hako.SyncReport
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, hako.Problem } {
     let left = std.sync.Mutex.new(cut)
     defer { let _ = std.sync.Mutex.into_inner(move left) }
-    provide { Dialed(node), CutOff(left), hako.Report.Silent } { hako.deliver_over(home, id)? }
-}
-
-/// Opens two nodes with paired folders in `root` and runs `work` over at most `streams` streams.
-/// Answers how each conversation ended for the box.
-priv fn run_pair(root: str, work: Work, streams: u64) -> Vec<Option<hako.Code>>
-    needs {
-        minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts,
-    } fails { std.sys.IoError, hako.Problem } {
-    let a = open_node()?
-    defer close_node(move a)
-    let b = open_node()?
-    defer close_node(move b)
-    let (desk, box) = (side_of(a, "$root/desk"), side_of(b, "$root/box"))
-    make_homes(desk, box)?
-    let ends = run(a, desk, b, box, work)
-    // A new stream is needed only while an earlier conversation has not ended on both sides.
-    for held in [a.with_mutex({ mut n => n.flows.len() }), b.with_mutex({ mut n => n.flows.len() })] {
-        assert held <= streams
+    provide { Dialed(node), CutOff(left), hako.Report.Silent } {
+        hako.sync_paired_over(from.home, from.who, to.who, "${to.at}/p2p/${to.who.key}")?
     }
-    ends
 }
 
-test "paired devices send a file and collect its reply over MiniP2P, in both directions" {
-    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+priv fn talks_of(node: Shared<Mutex<Node>>) -> u64 { node.with_mutex { mut n => n.talks.len() } }
+
+test "only the exact private address of a device is used" {
+    let key = "12D3KooWJatRgqPZcndEGCQzzrpCDqGmXytCG8F235RZAgMJ9uzb"
+    for ip in ["127.0.0.1", "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.5"] {
+        assert is_address("/ip4/$ip/udp/4001/quic-v1/p2p/$key")
+        assert is_route("/ip4/$ip/udp/0/quic-v1", true) && !is_route("/ip4/$ip/udp/0/quic-v1", false)
+    }
+    for ip in [
+        "8.8.8.8", "0.0.0.0", "172.15.0.1", "172.32.0.1", "192.169.0.1", "10.0.0", "10.0.0.0.1", "10.0.0.256",
+        "010.0.0.1", "",
+    ] {
+        assert !is_address("/ip4/$ip/udp/4001/quic-v1/p2p/$key") && !is_route("/ip4/$ip/udp/4001/quic-v1", true)
+    }
+    for bad in [
+        "", key, "/ip4/127.0.0.1/udp/4001/quic-v1", "/ip4/127.0.0.1/tcp/4001/quic-v1/p2p/$key",
+        "/ip4/127.0.0.1/udp/04001/quic-v1/p2p/$key", "/ip4/127.0.0.1/udp/65536/quic-v1/p2p/$key",
+        "/ip4/127.0.0.1/udp/4001/quic-v1/p2p/", "/ip4/127.0.0.1/udp/4001/quic-v1/p2p/$key/p2p-circuit",
+        "/ip4/127.0.0.1/udp/4001/quic-v1/p2p/$key/p2p/$key", "/dns/example.org/udp/4001/quic-v1/p2p/$key",
+    ] {
+        assert !is_address(bad)
+    }
+}
+
+/// Why the key at `path` cannot be used, or `.None` if it can.
+priv fn trouble_with(path: str) -> Option<hako.Code> needs { minip2p.Native, std.sys.Fs } {
+    try {
+        close_node(open_node(path, LOOPBACK)?)
+        .None
+    } catch {
+        hako.Problem { code, .. } => .Some(code)
+        std.sys.IoError { .. } => .Some(hako.Code.Other)
+    }
+}
+
+priv fn check_in_use(path: str, who: hako.Identity)
+    needs { minip2p.Native, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, hako.Problem } {
+    let node = open_node(path, LOOPBACK)?
+    defer close_node(move node)
+    assert node_identity(node).key == who.key
+    assert trouble_with(path) == .Some(hako.Code.Conflict)
+    // Making a card or pairing does not have to wait for the node.
+    assert identity_at(path)?.key == who.key
+}
+
+test "a key lasts, belongs to one node at a time, and is refused when missing, damaged or open to others" {
+    provide { std.sys.Host, minip2p.Native } {
         std.test.with_temp_dir("hakop2p") { root =>
-            let a = open_node()?
-            defer close_node(move a)
-            let b = open_node()?
-            defer close_node(move b)
-            let (desk, box) = (side_of(a, "$root/desk"), side_of(b, "$root/box"))
-            make_homes(desk, box)?
-            for ends in [
-                run(a, desk, b, box, .Exchange { name: "box" }), run(b, box, a, desk, .Exchange { name: "desk" }),
-            ] {
-                assert ends.len() == 3 && ends.all({ e => e.is_none() })
+            let path = "$root/key"
+            assert trouble_with(path) == .Some(hako.Code.NotFound) && !std.sys.Fs.exists(path)?
+            make_key(path)?
+            let seed = std.sys.Fs.read(path)?
+            assert std.sys.Fs.stat(path)?.mode % 512 == 384
+            let again: Option<()> = try make_key(path)
+            assert again.is_none() && std.sys.Fs.read(path)? == seed
+
+            let who = identity_at(path)?
+            check_in_use(path, who)?
+            assert trouble_with(path).is_none() && identity_at(path)?.key == who.key
+
+            make_key("$root/other")?
+            assert identity_at("$root/other")?.key != who.key
+            std.sys.Fs.symlink("$root/other", "$root/link")?
+            assert trouble_with("$root/link").is_some()
+            for (name, mode) in [("group", 416u32), ("everyone", 388u32)] {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/$name"), .CreateNew, mode)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, seed)?
+                assert trouble_with("$root/$name") == .Some(hako.Code.NotAllowed)
+            }
+            for size in [0u64, 5, 33] {
+                let damaged = std.rand.stream_bytes(1, size)
+                std.sys.Fs.write(path, damaged)?
+                assert trouble_with(path) == .Some(hako.Code.Damaged) && std.sys.Fs.read(path)? == damaged
             }
         }?
     }
 }
 
-test "a file whose transfer or receipt was lost is stored once after a retry with the same keys" {
+test "paired devices send a file and collect its reply in both directions, also after a restart" {
     provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
         std.test.with_temp_dir("hakop2p") { root =>
-            let ends = run_pair(root, .Retry, 2)?
-            // Only the one that was cut in the middle of the file is trouble for the box.
-            assert ends.len() == 4 && ends[0].is_some() && ends[1..].all({ e => e.is_none() })
+            for restarted in [false, true] {
+                let a = node_of(root, "desk")?
+                defer close_node(move a)
+                let b = node_of(root, "box")?
+                defer close_node(move b)
+                let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+                if !restarted { make_pair(desk, box)? }
+                for (trouble, ends) in [run(a, desk, b, box, .Exchange), run(b, box, a, desk, .Exchange)] {
+                    assert trouble == "" && ends.len() == 2 && ends.all({ e => e.is_none() })
+                }
+                assert talks_of(a) == 0 && talks_of(b) == 0
+            }
+        }?
+    }
+}
+
+test "a file whose transfer or receipt was lost is stored once after a retry" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = node_of(root, "desk")?
+            defer close_node(move a)
+            let b = node_of(root, "box")?
+            defer close_node(move b)
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_pair(desk, box)?
+            let (trouble, ends) = run(a, desk, b, box, .Retry)
+            // The box also sees that contact was lost, and not an ordinary end.
+            assert trouble == "" && ends.len() == 4
+            assert ends[0].is_some() && ends[1].is_none() && ends[2].is_some() && ends[3].is_none()
+            assert talks_of(a) == 0 && talks_of(b) == 0
         }?
     }
 }
 
 /// Sends `count` files, one after the other, and tries again while any is unsettled. Answers how many
 /// the other side confirmed.
-priv fn send_files(node: Shared<Mutex<Node>>, home: str, name: str, count: u64) -> u64
+priv fn send_files(node: Shared<Mutex<Node>>, from: Side, to: Side, count: u64) -> u64
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let done: u64 = 0
     for i in 0..count + 5 {
         if done >= count { break }
         let report = try {
-            if i < count { let _ = hako.save(home, name, "$home-file")? }
-            sync(node, home)?
+            if i < count { let _ = save(from, to, "${from.home}-file")? }
+            sync(node, from.home, to)?
         } catch {
             hako.Problem { .. } => return done
             std.sys.IoError { .. } => return done
@@ -294,20 +352,19 @@ priv fn send_files(node: Shared<Mutex<Node>>, home: str, name: str, count: u64) 
 test "both devices send while they serve each other, each with its one key" {
     provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
         std.test.with_temp_dir("hakop2p") { root =>
-            let a = open_node()?
+            let a = node_of(root, "desk")?
             defer close_node(move a)
-            let b = open_node()?
+            let b = node_of(root, "box")?
             defer close_node(move b)
-            let (desk, box) = (side_of(a, "$root/desk"), side_of(b, "$root/box"))
-            make_homes(desk, box)?
-            hako.enrol(box.home, found(desk, "desk")?)?
-            for side in ["desk", "box"] { std.sys.Fs.write("$root/$side-file", pattern(1_000_000))? }
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_pair(desk, box)?
+            for side in [desk.home.clone(), box.home.clone()] { std.sys.Fs.write("$side-file", std.rand.stream_bytes(3, 1_000_000))? }
             let stop = std.sync.Atomic.new(false)
             let (sent, sent_back) = scope {
-                let box_serves = fork { serve_all(b, box.home, [desk.who.clone()], stop) }
-                let desk_serves = fork { serve_all(a, desk.home, [box.who.clone()], stop) }
-                let box_sends = fork { send_files(b, box.home, "desk", 10) }
-                let sent = send_files(a, desk.home, "box", 10)
+                let box_serves = fork { serve_all(b, box.home, stop) }
+                let desk_serves = fork { serve_all(a, desk.home, stop) }
+                let box_sends = fork { send_files(b, box, desk, 10) }
+                let sent = send_files(a, desk, box, 10)
                 let sent_back = std.tasks.Task.join_ok(move box_sends)
                 stop.store(true, .Release)
                 let _ = std.tasks.Task.join_ok(move box_serves)
@@ -322,221 +379,164 @@ test "both devices send while they serve each other, each with its one key" {
     }
 }
 
-test "one connection carries more conversations than it has streams" {
+test "one connection carries more conversations than it may have streams at once" {
     provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
         std.test.with_temp_dir("hakop2p") { root =>
-            let ends = run_pair(root, .Often { times: 140 }, 1)?
-            assert ends.len() == 140 && ends.all({ e => e.is_none() })
+            let a = node_of(root, "desk")?
+            defer close_node(move a)
+            let b = node_of(root, "box")?
+            defer close_node(move b)
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_pair(desk, box)?
+            let (trouble, ends) = run(a, desk, b, box, .Often { times: 300 })
+            assert trouble == "" && ends.len() == 300 && ends.all({ e => e.is_none() })
+            assert talks_of(a) == 0 && talks_of(b) == 0
         }?
     }
 }
 
-test "only the holder of a paired key is answered, and only until it is removed" {
+test "only the holder of a paired key is served, and only until it is removed" {
     provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
         std.test.with_temp_dir("hakop2p") { root =>
-            let a = open_node()?
+            let a = node_of(root, "desk")?
             defer close_node(move a)
-            let b = open_node()?
+            let b = node_of(root, "box")?
             defer close_node(move b)
-            let c = open_node()?
+            let c = node_of(root, "thief")?
             defer close_node(move c)
-            let (desk, box) = (side_of(a, "$root/desk"), side_of(b, "$root/box"))
-            make_homes(desk, box)?
-            // The same folder and so the same ID and name, with another key.
-            let thief = side_of(c, desk.home)
-            let callers = [desk.who.clone()]
-            assert greet(c, thief, b, box, callers) == (false, 0, .None)
-            // Naming it does not pair it.
-            assert greet(c, thief, b, box, [thief.who.clone()]) == (false, 1, .Some(hako.Code.NotEnrolled))
-            assert greet(a, desk, b, box, callers) == (true, 1, .None)
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            // The desk's ID and name, with another key.
+            let thief = side_of(c, root, "thief")?
+            let _ = std.sys.Fs.copy_file("${desk.home}/device.json", "${thief.home}/device.json")?
+            assert hako.open_home(thief.home)?.id == hako.open_home(desk.home)?.id
+            make_pair(desk, box)?
+            hand_card(box, thief, "box")?
+
+            let (stolen, seen) = run(c, thief, b, box, .Once)
+            assert stolen != "" && !seen.is_empty() && seen.all({ e => e == .Some(hako.Code.NotEnrolled) })
+            let (trouble, ends) = run(a, desk, b, box, .Once)
+            assert trouble == "" && ends.len() == 1 && ends[0].is_none()
             hako.remove_peer(box.home, "desk")?
-            assert greet(a, desk, b, box, callers) == (false, 1, .Some(hako.Code.NotEnrolled))
+            let (removed, after) = run(a, desk, b, box, .Once)
+            assert removed != "" && !after.is_empty() && after.all({ e => e == .Some(hako.Code.NotEnrolled) })
 
-            // At the box's port, only the box's key answers.
-            let false_box = Side { address: "${box.address.split("/p2p/")[0]}/p2p/${thief.who.key}", ..thief.clone() }
-            assert greet(a, desk, b, Side { home: box.home.clone(), ..false_box.clone() }, callers) == (false, 0, .None)
-            assert (try place_of(false_box.address, box.who)).is_err()
+            // At the thief's address nobody has the box's key, so there is no connection at all.
+            let (nobody, unseen) = run(a, desk, c, Side { home: thief.home.clone(), who: box.who.clone(), at: thief.at.clone() }, .Once)
+            assert nobody != "" && unseen.is_empty()
         }?
     }
 }
 
-/// `from` says hello to `to`. Answers whether `to` greeted it too, how many conversations `to`
-/// had, and the trouble in the last one.
-priv fn greet(
-    from_node: Shared<Mutex<Node>>, from: Side, to_node: Shared<Mutex<Node>>, to: Side, callers: [hako.Identity],
-) -> (bool, u64, Option<hako.Code>)
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let stop = std.sync.Atomic.new(false)
-    scope {
-        let serving = fork { serve_all(to_node, to.home, callers, stop) }
-        let heard: Result<str, hako.Problem> = try {
-            let probed = provide { Dialed(from_node), hako.Report.Silent } {
-                hako.probe_over(from.home, found(to, "box")?.target)?
-            }
-            .Ok(probed.device_name.clone())
-        } catch {
-            hako.Problem { code, text } => .Err(hako.Problem { code, text })
-            std.sys.IoError { kind, .. } => .Err(hako.Problem { text: kind.message() })
-        }
-        stop.store(true, .Release)
-        let ends = std.tasks.Task.join_ok(move serving)
-        (heard.is_ok(), ends.len(), if ends.is_empty() { .None } else { ends[ends.len() - 1] })
-    }
-}
-
-test "a caller that goes quiet or says too much does not keep the box" {
+test "nothing is said to a device whose proved key is not the paired one" {
     provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
         std.test.with_temp_dir("hakop2p") { root =>
-            let a = open_node()?
+            let a = node_of(root, "desk")?
             defer close_node(move a)
-            let b = open_node()?
+            let b = node_of(root, "box")?
             defer close_node(move b)
-            let (desk, box) = (side_of(a, "$root/desk"), side_of(b, "$root/box"))
-            make_homes(desk, box)?
-            let callers = [desk.who.clone()]
-            let key = reach_served(a, b, box)?
-
-            // Half a greeting, and then nothing.
-            assert write_some(a, key, b"{", 1_000_000_000)? == 1
-            let quiet = serve_within(b, box.home, callers, 2_000_000_000, 100_000_000)?
-            assert quiet is .Some(s) && s.problem.is_some()
-            let heard = std.bytes.Bytes.new()
-            assert read_some(a, key, 100, mut heard, 1_000_000_000)? == 0
-
-            // Far more than a greeting, before anyone answered.
-            hang_up(a, key)
-            let second = reach_served(a, b, box)?
-            let flood = pattern(50_000)
-            for _ in 0..4 { assert write_some(a, second, flood, 1_000_000_000)? == flood.len() }
-            let since = std.sys.Clock.now()
-            while pause(a, since, 500_000_000)? && pause(b, since, 500_000_000)? {}
-            assert b.with_mutex { mut n => n.flows.all({ f => f.inbox.is_empty() && !f.active }) }
-            assert read_some(a, second, 100, mut heard, 1_000_000_000)? == 0 && heard.is_empty()
-        }?
-    }
-}
-
-test "a connection that drops after a hang-up frees the node" {
-    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
-        std.test.with_temp_dir("hakop2p") { root =>
-            let a = open_node()?
-            defer close_node(move a)
-            // This side ends the conversation, the other never does, and then it is gone.
-            hang_up_and_leave(a, "$root/box")?
-            let since = std.sys.Clock.now()
-            while pause(a, since, 3_000_000_000)? {
-                if a.with_mutex({ mut n => n.flows.is_empty() }) { break }
-            }
-            assert a.with_mutex { mut n => n.flows.is_empty() }
-        }?
-    }
-}
-
-priv fn hang_up_and_leave(a: Shared<Mutex<Node>>, home: str)
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { std.sys.IoError, hako.Lost } {
-    let b = open_node()?
-    defer close_node(move b)
-    hang_up(a, reach_served(a, b, side_of(b, home))?)
-}
-
-/// Calls a device that nobody drives, and is cancelled while it waits.
-priv fn give_up(node: Shared<Mutex<Node>>, address: str)
-    needs { minip2p.Native, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    scope {
-        let calling = fork { (try reach(node, address)).is_ok() }
-        std.sys.Clock.sleep(std.time.millis(50))
-        std.tasks.Task.cancel(move calling)
-    }
-}
-
-/// Syncs, and answers whether the only device was reached and heard to the end.
-priv fn finishes(node: Shared<Mutex<Node>>, home: str) -> bool
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let report: Option<hako.SyncReport> = try sync(node, home)
-    report is .Some(r) && r.peers.len() == 1 && r.peers[0].outcome is .Finished
-}
-
-test "calls that are cancelled leave nothing behind, and the next one works" {
-    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
-        std.test.with_temp_dir("hakop2p") { root =>
-            let a = open_node()?
-            defer close_node(move a)
-            let b = open_node()?
-            defer close_node(move b)
-            let (desk, box) = (side_of(a, "$root/desk"), side_of(b, "$root/box"))
-            make_homes(desk, box)?
-            // Before there is a connection, and then on one that has a free stream.
-            for _ in 0..3 { give_up(a, box.address) }
-            assert a.with_mutex { mut n => n.dials.is_empty() && n.flows.is_empty() }
-            let ends = run(a, desk, b, box, .Often { times: 1 })
-            assert ends.len() == 1 && ends[0].is_none()
-            for _ in 0..5 { give_up(a, box.address) }
-            assert a.with_mutex { mut n => n.dials.is_empty() && n.flows.len() == 1 && !n.flows[0].active }
-            // The next call is waiting on that stream before the box gets to answer any of them.
-            let (called, served) = scope {
-                let calling = fork { finishes(a, desk.home) }
-                std.sys.Clock.sleep(std.time.millis(50))
-                let served = try serve_next(b, box.home, [desk.who.clone()], 2_000_000_000)
-                (std.tasks.Task.join_ok(move calling), served)
-            }
-            assert served is .Ok(.Some(s)) && s.problem.is_none()
-            assert called
-            assert a.with_mutex { mut n => n.flows.len() == 1 }
-        }?
-    }
-}
-
-/// Finishes one conversation, starts another on the stream it freed, and only then closes the first.
-/// Answers whether the second one is still going, on that same stream.
-priv fn close_late(node: Shared<Mutex<Node>>, peer: hako.Peer) -> bool
-    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { hako.Lost } {
-    provide { Dialed(node) } {
-        hako.Transport.open(peer)?
-        hako.Transport.finish()
-        let next = reach(node, peer.address)?
-        // A finish that is still waiting does not wait for the second one either.
-        let over = node.with_mutex { mut n => is_over(n.flows, next) }
-        hako.Transport.close()
-        let going = over && node.with_mutex { mut n =>
-            n.flows.len() == 1 && n.flows[0].key == next && n.flows[0].active
-        }
-        hang_up(node, next)
-        going
-    }
-}
-
-test "closing a finished conversation leaves the next one on its stream alone" {
-    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
-        std.test.with_temp_dir("hakop2p") { root =>
-            let a = open_node()?
-            defer close_node(move a)
-            let b = open_node()?
-            defer close_node(move b)
-            let (desk, box) = (side_of(a, "$root/desk"), side_of(b, "$root/box"))
-            make_homes(desk, box)?
-            let peer = hako.find_peer(desk.home, "box")?
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_key("$root/lost.key")?
+            let lost = identity_at("$root/lost.key")?
+            // The desk paired with the box when it had another key. The box has paired with the desk.
+            hand_card(Side { who: lost.clone(), ..box.clone() }, desk, "box")?
+            hand_card(desk, box, "desk")?
+            std.sys.Fs.write("$root/file", b"secret")?
+            let _ = hako.save_paired(desk.home, desk.who, lost, "$root/file")?
             let stop = std.sync.Atomic.new(false)
-            let going = scope {
-                let serving = fork { serve_all(b, box.home, [desk.who.clone()], stop) }
-                let going = try close_late(a, peer)
+            let (report, ends) = scope {
+                let serving = fork { serve_all(b, box.home, stop) }
+                // `sync_with` cannot ask for this, because it puts the paired key in the address.
+                let report: Option<hako.SyncReport> = try {
+                    provide { Dialed(a), hako.Report.Silent } {
+                        hako.sync_paired_over(desk.home, desk.who, lost, "${box.at}/p2p/${box.who.key}")?
+                    }
+                }
                 stop.store(true, .Release)
-                let _ = std.tasks.Task.join_ok(move serving)
-                going
+                (report, std.tasks.Task.join_ok(move serving))
             }
-            assert going is .Ok(true)
+            assert report is .Some(r) && r.peers[0].outcome is .NoContact(.WrongDevice) && r.sent[0].outcome is .Waiting { .. }
+            assert ends.all({ e => e.is_some() }) && hako.list_entries(box.home, .In)?.entries.is_empty()
         }?
     }
 }
 
-/// Opens a conversation from `a` while `b` does no more than keep its connections going.
+/// Reads a little at a time and rests in between, so that the box has to wait with most of a reply.
+priv layer Slowly: hako.Transport needs { hako.Transport, std.sys.Clock } {
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.millis(5))
+        hako.Transport.read_within(mut into, timeout_ns)?
+    }
+    ..
+}
+
+/// Opens the box at `at`, answers one caller and closes the box at once.
+priv fn serve_once(root: str, at: str) -> bool
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let node = open_node("$root/box.key", at)?
+        defer close_node(move node)
+        let served = serve_next(node, "$root/box", 20_000_000_000)?
+        served is .Some(s) && s.problem.is_none()
+    } catch {
+        std.sys.IoError { .. } => false
+        hako.Problem { .. } => false
+    }
+}
+
+/// Opens the desk, collects slowly from the box and closes the desk at once.
+priv fn collect_once(root: str, box: Side) -> hako.SyncReport
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, hako.Problem } {
+    let node = open_node("$root/desk.key", LOOPBACK)?
+    defer close_node(move node)
+    provide { Dialed(node), Slowly, hako.Report.Silent } {
+        hako.sync_paired_over("$root/desk", node_identity(node), box.who, "${box.at}/p2p/${box.who.key}")?
+    }
+}
+
+/// Sets up both devices, with a file at the box and a large reply to it. Answers the box and the reply.
+priv fn leave_reply(root: str) -> (Side, hako.Item)
+    needs {
+        minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts,
+    } fails { std.sys.IoError, hako.Problem } {
+    let a = node_of(root, "desk")?
+    defer close_node(move a)
+    let b = node_of(root, "box")?
+    defer close_node(move b)
+    let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+    make_pair(desk, box)?
+    std.sys.Fs.write("$root/file", b"file")?
+    std.sys.Fs.write("$root/large", std.rand.stream_bytes(5, 20_000_003))?
+    let sent = save(desk, box, "$root/file")?
+    assert run(a, desk, b, box, .Once).0 == ""
+    (box, hako.save_reply("$root/box", sent.id, "$root/large")?.item)
+}
+
+test "a large reply reaches a slow reader whole, though both sides close as soon as they are done" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (box, reply) = leave_reply(root)?
+            let (served, report) = scope {
+                let serving = fork { serve_once(root, box.at) }
+                let report: Option<hako.SyncReport> = try collect_once(root, box)
+                (std.tasks.Task.join_ok(move serving), report)
+            }
+            assert report is .Some(r) && r.replies.len() == 1 && r.replies[0].outcome is .Received { .. }
+            assert served && hako.item_state(box.home, reply)? is .Delivered
+            let arrived = hako.find_received("$root/desk", reply.id)?.item
+            assert std.sys.Fs.read(hako.item_file("$root/desk", .In, arrived))? == std.sys.Fs.read("$root/large")?
+        }?
+    }
+}
+
+/// Opens a conversation from `a` while `b` serves.
 priv fn reach_served(a: Shared<Mutex<Node>>, b: Shared<Mutex<Node>>, box: Side) -> minip2p.StreamKey
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { hako.Lost } {
     let stop = std.sync.Atomic.new(false)
     let got: Result<minip2p.StreamKey, hako.Lost> = scope {
-        let serving = fork { serve_all(b, box.home, [], stop) }
-        let key = try reach(a, box.address)
+        let serving = fork { serve_all(b, box.home, stop) }
+        let key = try reach(a, "${box.at}/p2p/${box.who.key}", DIAL_NS)
         stop.store(true, .Release)
         let _ = std.tasks.Task.join_ok(move serving)
         key
@@ -544,5 +544,134 @@ priv fn reach_served(a: Shared<Mutex<Node>>, b: Shared<Mutex<Node>>, box: Side) 
     match move got {
         .Ok(key) => key
         .Err(lost) => fail lost
+    }
+}
+
+test "a caller that goes quiet or says too much does not keep the box" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = node_of(root, "desk")?
+            defer close_node(move a)
+            let b = node_of(root, "box")?
+            defer close_node(move b)
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_pair(desk, box)?
+
+            // Nothing at all, which is not a call yet, and then half a greeting.
+            let key = reach_served(a, b, box)?
+            assert serve_within(b, box.home, 100_000_000, 100_000_000)?.is_none()
+            assert write_some(a, key, b"{", 1_000_000_000)? == 1
+            let quiet = serve_within(b, box.home, 2_000_000_000, 100_000_000)?
+            assert quiet is .Some(s) && s.problem.is_some()
+            let heard = std.bytes.Bytes.new()
+            // Cut off, which is not the same as the end of what the box had to say.
+            assert (try read_some(a, key, 100, mut heard, 1_000_000_000)) is .Err(e) && e.kind is .BrokenPipe
+            hang_up(a, key)
+
+            // Far more than a greeting, before anyone answered. The box holds only so much of it.
+            let flood = std.rand.stream_bytes(4, MAX_CHUNK)
+            let second = reach_served(a, b, box)?
+            let said: u64 = 0
+            let since = std.sys.Clock.now()
+            while pause(a, since, 1_000_000_000)? && pause(b, since, 1_000_000_000)? {
+                said += a.with_mutex { mut n => n.endpoint.send(second, flood)? }
+            }
+            assert said < 20_000_000
+            hang_up(a, second)
+            let served = serve_within(b, box.home, 1_000_000_000, 100_000_000)?
+            assert served.is_none() || (served is .Some(s) && s.problem.is_some())
+            assert talks_of(a) == 0 && talks_of(b) == 0
+        }?
+    }
+}
+
+/// Calls a device and is cancelled while it waits.
+priv fn give_up(node: Shared<Mutex<Node>>, address: str)
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let calling = fork { (try reach(node, address, DIAL_NS)).is_ok() }
+        std.sys.Clock.sleep(std.time.millis(50))
+        std.tasks.Task.cancel(move calling)
+    }
+}
+
+/// The box may first hear of the dials that were given up. It keeps one connection for each device, so one of
+/// those can still end a new one. Syncing again is all it takes.
+priv fn works_again(a: Shared<Mutex<Node>>, desk: Side, b: Shared<Mutex<Node>>, box: Side) -> bool
+    needs {
+        minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts,
+    } {
+    for _ in 0..5 { if run(a, desk, b, box, .Once).0 == "" { return run(a, desk, b, box, .Often { times: 3 }).0 == "" } }
+    false
+}
+
+/// Syncs, and answers whether the device was reached and heard to the end.
+priv fn finishes(node: Shared<Mutex<Node>>, home: str, to: Side) -> bool
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let report: Option<hako.SyncReport> = try sync(node, home, to)
+    report is .Some(r) && r.peers.len() == 1 && r.peers[0].outcome is .Finished
+}
+
+priv fn holds_nothing(node: Shared<Mutex<Node>>) -> bool { node.with_mutex { mut n => n.dials.is_empty() && n.talks.is_empty() } }
+
+test "calls that are cancelled leave nothing behind, and the next one works" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = node_of(root, "desk")?
+            defer close_node(move a)
+            let b = node_of(root, "box")?
+            defer close_node(move b)
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_pair(desk, box)?
+            let address = "${box.at}/p2p/${box.who.key}"
+            // Before there is a connection, and then on one that is there.
+            for _ in 0..3 { give_up(a, address) }
+            assert holds_nothing(a) && works_again(a, desk, b, box)
+            for _ in 0..5 { give_up(a, address) }
+            assert holds_nothing(a)
+            // The next call is waiting before the box hears of any of them, and the box answers only once.
+            let (called, served) = scope {
+                let calling = fork { finishes(a, desk.home, box) }
+                std.sys.Clock.sleep(std.time.millis(50))
+                let served: Option<Option<Served>> = try serve_next(b, box.home, 2_000_000_000)
+                (std.tasks.Task.join_ok(move calling), served)
+            }
+            assert served is .Some(.Some(s)) && s.problem.is_none()
+            assert called && holds_nothing(a) && talks_of(b) == 0
+        }?
+    }
+}
+
+test "a conversation starts only with a device that answers now" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = node_of(root, "desk")?
+            defer close_node(move a)
+            let b = node_of(root, "box")?
+            defer close_node(move b)
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_pair(desk, box)?
+            assert run(a, desk, b, box, .Once).0 == ""
+            // The connection is still there, but nobody drives its other end.
+            assert (try reach(a, "${box.at}/p2p/${box.who.key}", 200_000_000)).is_err()
+            assert holds_nothing(a) && works_again(a, desk, b, box)
+        }?
+    }
+}
+
+test "a device that comes back with the same key is found again" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = node_of(root, "desk")?
+            defer close_node(move a)
+            for first in [true, false] {
+                let b = node_of(root, "box")?
+                defer close_node(move b)
+                let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+                if first { make_pair(desk, box)? }
+                let (trouble, _) = run(a, desk, b, box, .Exchange)
+                assert trouble == ""
+            }
+        }?
     }
 }

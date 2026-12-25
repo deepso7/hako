@@ -1,19 +1,76 @@
 # Hako over MiniP2P
 
-`hakop2p` lets a program send Hako files over [MiniP2P](https://github.com/deepso7/minip2p), where each device proves its key to the other. It is optional: the `hako` library, `hako` and `hakod` do not use it.
+`hakop2p` lets paired devices on a private network send each other Hako files without SSH, over [MiniP2P](https://github.com/deepso7/minip2p), where each device proves its key to the other. It is optional: the `hako` library, `hako` and `hakod` do not use it.
 
-**Experimental: for trying out on one machine, not for real use.** The pinned [binding](https://github.com/deepso7/minip2p-blood) 0.17.0 sets these limits:
+**Experimental, and there is no release yet.**
 
-- **Loopback only.** A node listens on `127.0.0.1`, and this package refuses to dial anything else.
-- **Keys do not last.** Every node gets a new key, which cannot be saved. Once a node is closed, its pairings and address are of no use, and both sides have to pair and enrol again.
-- **Linux on x86-64 only,** with glibc. There is no Mac version. The binding includes a prebuilt native library, which runs with your program's privileges.
-- **The protocol is called `/echo/1`** on the wire, because the binding cannot choose another name.
+- **Linux on x86-64 only,** with glibc.
+- **Private IPv4 addresses only:** `10.x`, `172.16.x` to `172.31.x`, `192.168.x` and loopback. It listens on one address that you name, never on all of them, and nothing else can be dialed. There is no relay and no discovery, so you also tell each device where the other is.
+- **A native library runs with your program's privileges.** It is built from the commit of MiniP2P that `package.blood` names.
 
-The binding is tested with Blood 0.0.22. This package builds and passes its tests with 0.0.20, like the rest of Hako.
+## Build it
 
-## Use it
+`package.blood` and `package.lock` name the exact commits of Hako and MiniP2P that this was tested with. Blood fetches and checks both, but not the native library, because no release of MiniP2P has it yet. Build that from the same commit with Rust 1.91, in this folder:
 
-There is no release yet, so name a commit. Blood also wants your approval for the two packages behind this one, and for the native code, so first add this to your `package.blood`:
+```sh
+rev=$(sed -n 's/.*minip2p.git", rev: "\([0-9a-f]*\)".*/\1/p' package.blood)
+git init build/minip2p
+git -C build/minip2p fetch --depth 1 https://github.com/deepso7/minip2p.git "$rev"
+git -C build/minip2p checkout FETCH_HEAD
+(cd build/minip2p && cargo +1.91.1 build --release --locked -p minip2p-blood-cabi)
+export LIBRARY_PATH="$PWD/build/minip2p/target/release"
+```
+
+`LIBRARY_PATH` tells the linker where it is, so set it in every shell that builds. Then, still here:
+
+```sh
+blood pkg fetch
+blood check
+blood lint
+blood build hakop2p.example.main -o build/hako-paired
+blood test
+```
+
+To test a change to `core/` too, work in a copy of this folder, so that no path of your machine gets into the two files. From the main folder, with the change committed:
+
+```sh
+hako=$PWD work=$(mktemp -d)
+cp -R hakop2p "$work" && cd "$work/hakop2p"
+blood pkg add "file://$hako" --rev "$(git -C "$hako" rev-parse HEAD)" --path core --name hako --caps Clock,Fs,Process,Random
+```
+
+## Try it
+
+`example/` is `hako-paired`, a small program that uses the package. It works on the same folder as `hako`, which still makes the folder, lists items, saves replies and removes devices. Nothing starts it for you.
+
+On both devices, with `hako` from the same commit:
+
+```sh
+hako init --name desk                   # "box" on the other one
+hako-paired setup --upgrade-folder      # older hako programs refuse the folder from then on
+hako-paired card > desk.card
+```
+
+`setup` prints the device's ID and key. Exchange the cards any way you like, and the ID and key in a way that shows who is speaking, such as in person. Then each side pairs with what the other owner said:
+
+```sh
+hako-paired pair box.card --name box --id ID --key KEY --allow send,collect
+```
+
+On the box, and then on the desk:
+
+```sh
+hako-paired serve --listen /ip4/192.168.1.20/udp/4001/quic-v1
+hako-paired send report.pdf --to box --at /ip4/192.168.1.20/udp/4001/quic-v1 --listen /ip4/192.168.1.10/udp/0/quic-v1
+```
+
+`hako back ID FILE` on the box saves a reply, and `hako-paired sync box --at … --listen …` on the desk collects it. `hako peer remove desk` ends a pairing.
+
+It exits `0` when everything is settled, `3` when a later sync has to go on, and `1` for trouble.
+
+## Use it in a program
+
+Blood wants your approval for the two packages behind this one, and for the native code, so first add this to your `package.blood`:
 
 ```blood
     ffi: Ffi {}
@@ -25,37 +82,26 @@ There is no release yet, so name a commit. Blood also wants your approval for th
 
 ```sh
 blood pkg add https://github.com/deepso7/hako.git --rev COMMIT --path hakop2p --name hakop2p --allow-ffi --caps Clock,Fs,Net,Process,Random
+blood pkg fetch
 ```
 
-That also gives you `hako` and `minip2p`, at the versions this package was tested with. Provide `minip2p.Native` beside `std.sys.Host` in `main`. `.Process` is there only because `hako` asks for it. Nothing here starts a program.
+That also gives you `hako` and `minip2p`, at the versions above, and the linker needs `LIBRARY_PATH` as above. `.Process` is there only because `hako` asks for it. Nothing here starts a program.
 
 | Call | What it does |
 |---|---|
-| `open_node`, `close_node` | Opens this device's end, with a new key, and lets go of it. Tasks can share a node |
-| `node_identity` | What the node proves about itself, for `hako.make_card` and `hako.pair` |
-| `node_address` | Where another program on this machine reaches the node. A card does not hold it, so hand it over as well |
-| `place_of` | Where to enrol a device. Refuses an address whose key is not the one its owner confirmed |
-| `Dialed` | The `hako.Transport` to provide for `probe_over`, `deliver_over` and `sync_all_over` |
+| `make_key` | Makes this device's key in a new file that only its owner can read. Never replaces one |
+| `identity_at` | What a device with that key proves about itself, for `hako.make_card` and `hako.pair` |
+| `open_node`, `close_node` | Opens this device's end on one private address, and lets go of it. Tasks can share a node |
+| `node_identity`, `node_route` | Who the node is, for `hako.save_paired`, and where others reach it |
+| `sync_with` | Contacts one paired device: delivers what is unsettled and collects replies |
 | `serve_next` | Waits for one paired device to call and answers it with `hako.serve_peer` |
 
-Both folders have to be upgraded and paired first, as the main [README](../README.md#letting-paired-devices-in) describes. Then one side calls `serve_next` in a loop, and the other enrols it and syncs. A node can do both at once, from two tasks. `src/node_tests.blood` shows all of it.
+Provide `minip2p.Native` beside `std.sys.Host` in `main`. `example/src/main.blood` shows all of it.
 
-## What it does
-
-- **A caller is who its key says, with the pinned 0.17.0.** The handshake proves both keys. `serve_next` asks MiniP2P which of the keys you name is at the other end, and gives that one to `serve_peer`. Nothing a caller says about itself counts, and `hako.serve` is never used. This rests on how that version finds a connection by its key, so check `caller_of` again before moving to another.
-- **A stranger gets no answer,** and what it says is not looked at.
+- **Only paired devices, by key.** `sync_with` connects to the holder of the paired key or to nobody. `serve_next` cuts off a caller whose proved key is not paired, and does not look at what it said. There is no way to enrol a device here, and `hako.serve` is never used.
+- **The key is the device.** Whoever can read the file can pose as it. A key that is missing, damaged or open to others stops the node, and is never replaced. If it is lost, make a new one and pair again on both sides. Files and replies saved for the old key are not sent to the new one, so save them again.
+- **One program for each key.** A node holds a lock on the key file, so a second one on this machine is refused. Do not copy the key to another machine: the lock cannot see that. A device that serves and sends has to do both in one program, from two tasks.
 - **Lost contact is safe.** Sync again: a file is stored once, however often it was sent.
-- **Removing a device does not stop a sync that this side already started.** `hako.remove_peer` cuts off a device that is calling here, even in the middle of a file. A `deliver_over` or `sync_all_over` that is running can still send to it, and only the next one leaves it out.
-- **A quiet caller is dropped** after 30 seconds. Callers are answered one at a time, so it keeps the others waiting that long.
+- **Each conversation has a stream of its own.** It starts only when the other side answers on it. One that is finished ended well, and one that is cut off is lost contact.
+- **Callers are answered one at a time,** and a quiet one is dropped after 30 seconds. Until then it keeps the others waiting.
 - **Keep calling.** A node does its network work only inside these calls. One that is left alone for 30 seconds loses its connections, and the next call connects again.
-
-## Develop it
-
-It is a project of its own, outside the main workspace, so that building `hako` never fetches the native library.
-
-```sh
-cd hakop2p
-blood check
-blood lint
-blood test
-```

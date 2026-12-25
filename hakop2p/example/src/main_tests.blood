@@ -1,0 +1,196 @@
+namespace hakop2p.example
+
+// These run the built program, so build it first: blood build hakop2p.example.main -o build/hako-paired
+
+priv const LOOPBACK: str = "/ip4/127.0.0.1/udp/0/quic-v1"
+
+priv struct Ran {
+    code: u64
+    out: str
+    err: str
+}
+
+priv fn paired_command(home: str, args: [str]) -> std.sys.Command needs { std.sys.Fs } {
+    let program = try { std.sys.Fs.resolve("build/hako-paired")? } catch { std.sys.IoError { .. } => "missing: build hako-paired first" }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["HAKO_HOME=$home"])
+    // Also ends one that a failed test leaves behind.
+    std.sys.timeout(mut cmd, 90_000_000_000)
+    cmd
+}
+
+priv fn run_paired(home: str, args: [str]) -> Ran needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.spawn_io(paired_command(home, args), std.sys.SpawnOptions.piped())?
+    let out = std.sys.IoChild.close(move c)?
+    let code: u64 = if out.status is .Code(n) { n.to_u64() } else { 999 }
+    Ran { code, out: out.stdout.clone(), err: out.stderr.clone() }
+}
+
+/// Runs `then` with the route of `home` while it serves, and then kills it, which tells nobody.
+priv fn while_serving(home: str, then: (str) -> () fails E)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, E } {
+    let c = std.sys.spawn_io(paired_command(home, ["serve", "--listen", LOOPBACK]), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move c)
+    let said = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(said).contains("\n") {
+        if c.read_stdout_within(mut said, 20_000_000_000)? == 0 { break }
+    }
+    let line = std.text.from_utf8_lossy(said).lines()[0].clone()
+    then(line.split(" at ")[line.split(" at ").len() - 1].clone())?
+}
+
+priv struct Side {
+    home: str
+    id: str
+    key: str
+}
+
+/// Makes the folder and key of the device `name`, and writes its card beside them.
+priv fn set_up(root: str, name: str) -> Side
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, hako.Problem } {
+    let home = "$root/$name"
+    let id = hako.init_home(home, name)?.id.clone()
+    assert run_paired(home, ["setup"])?.code == 1 && hako.open_home(home)?.v != hako.PAIRED_LAYOUT
+    let done = run_paired(home, ["setup", "--upgrade-folder"])?
+    assert done.code == 0 && done.out.contains("ID $id\n")
+    let shown = run_paired(home, ["card"])?.out
+    std.sys.Fs.write("$home.card", std.bytes.of_str(shown))?
+    let key = hako.read_card(shown)?.identity.key.clone()
+    assert done.out.contains("Key $key\n")
+    Side { home, id, key }
+}
+
+priv fn pair_args(card: str, name: str, id: str, key: str) -> Vec<str> {
+    ["pair", card.clone(), "--name", name.clone(), "--id", id.clone(), "--key", key.clone(), "--allow", "send,collect"]
+}
+
+priv fn send_args(verb: str, what: str, at: str) -> Vec<str> {
+    let out = [verb.clone(), what.clone(), "--at", at.clone(), "--listen", LOOPBACK]
+    if verb == "send" { out.push("--to"); out.push("box") }
+    out
+}
+
+priv fn count(home: str, side: hako.Side) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    hako.list_entries(home, side)?.entries.len()
+}
+
+/// Whether anything was saved here to send. What is for one paired key is kept apart.
+priv fn has_saved(home: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    count(home, .Out)? + count(home, .Pinned)? > 0
+}
+
+test "two programs with keys of their own send a file, a reply, and the rest after one was killed" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            // The card alone does not pair: its ID and key have to be the confirmed ones.
+            assert run_paired(desk.home, pair_args("${box.home}.card", "box", desk.id, box.key))?.code == 1
+            assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, desk.key))?.code == 1
+            assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+            assert run_paired(box.home, pair_args("${desk.home}.card", "desk", desk.id, desk.key))?.code == 0
+            let file = "$root/file"
+            std.sys.Fs.write(file, std.rand.stream_bytes(1, 2_000_001))?
+
+            let old = ""
+            while_serving(box.home) { at =>
+                let sent = run_paired(desk.home, send_args("send", file, at))?
+                assert sent.code == 0 && sent.out.contains("Delivered file")
+                // One program for each key. The second one says so and saves nothing.
+                let second = run_paired(box.home, send_args("send", file, at))?
+                assert second.code == 1 && second.err.contains("another program is using the key")
+                assert !has_saved(box.home)? && has_saved(desk.home)?
+
+                let arrived = hako.list_entries(box.home, .In)?.entries[0].item.clone()
+                let _ = hako.save_reply(box.home, arrived.id, file)?
+                let synced = run_paired(desk.home, send_args("sync", "box", at))?
+                assert synced.code == 0 && synced.out.contains("Received file, reply to file")
+                old = at.clone()
+            }?
+
+            let waiting = run_paired(desk.home, send_args("send", file, old))?
+            assert waiting.code == 3 && waiting.out.contains("file is waiting") && count(box.home, .In)? == 1
+            while_serving(box.home) { at =>
+                assert run_paired(desk.home, send_args("sync", "box", at))?.code == 0 && count(box.home, .In)? == 2
+                hako.remove_peer(box.home, "desk")?
+                assert run_paired(desk.home, send_args("send", file, at))?.code == 3 && count(box.home, .In)? == 2
+            }?
+            assert hako.list_peers(desk.home)?.is_empty() && hako.list_peers(box.home)?.is_empty()
+        }?
+    }
+}
+
+/// Whether the box is receiving a file and has some of it.
+priv fn is_receiving(home: str) -> bool needs { std.sys.Fs } {
+    try {
+        for stage in std.sys.Fs.list("$home/tmp")? {
+            for file in std.sys.Fs.list("$home/tmp/${stage.name}/file")? {
+                if std.sys.Fs.stat("$home/tmp/${stage.name}/file/${file.name}")?.len > 1_000_000 { return true }
+            }
+        }
+        false
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Starts to send `file` and kills the program while the file is on its way.
+priv fn kill_sender(from: str, to: str, file: str, at: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let c = std.sys.spawn_io(paired_command(from, send_args("send", file, at)), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move c)
+    for _ in 0..10_000 {
+        if is_receiving(to) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "a sender that was killed in the middle of a file gets through again at once" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+            assert run_paired(box.home, pair_args("${desk.home}.card", "desk", desk.id, desk.key))?.code == 0
+            let file = "$root/file"
+            std.sys.Fs.write(file, std.rand.stream_bytes(2, 60_000_000))?
+            while_serving(box.home) { at =>
+                // More than once, because which connection MiniP2P keeps is up to chance.
+                for done in 0..4 {
+                    assert kill_sender(desk.home, box.home, file, at)? && count(box.home, .In)? == done
+                    assert run_paired(desk.home, send_args("sync", "box", at))?.code == 0
+                    assert count(box.home, .In)? == done + 1
+                    for stage in std.sys.Fs.list("${box.home}/tmp")? { std.sys.Fs.remove_tree("${box.home}/tmp/${stage.name}")? }
+                }
+            }?
+        }?
+    }
+}
+
+test "without a sound key nothing is served, saved or replaced" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+            let (file, key) = ("$root/file", "${desk.home}/minip2p.key")
+            std.sys.Fs.write(file, b"file")?
+            std.sys.Fs.write(key, b"short")?
+            let at = "/ip4/127.0.0.1/udp/9/quic-v1"
+            assert run_paired(desk.home, send_args("send", file, at))?.err.contains("is damaged")
+            assert run_paired(desk.home, ["setup", "--upgrade-folder"])?.code == 1 && std.sys.Fs.read_text(key)? == "short"
+            std.sys.Fs.remove(key)?
+            for args in [send_args("send", file, at), ["serve", "--listen", LOOPBACK], ["card"]] {
+                let r = run_paired(desk.home, args)?
+                assert r.code == 1 && r.err.contains("there is no key") && !std.sys.Fs.exists(key)?
+            }
+            // With a new key, the pairing made with the old one does not count.
+            assert run_paired(desk.home, ["setup", "--upgrade-folder"])?.code == 0
+            assert run_paired(desk.home, send_args("send", file, at))?.err.contains("is not paired")
+            for listen in ["/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/8.8.8.8/udp/4001/quic-v1"] {
+                assert run_paired(desk.home, ["serve", "--listen", listen.clone()])?.err.contains("is not a private address")
+            }
+            assert !has_saved(desk.home)?
+        }?
+    }
+}

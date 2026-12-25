@@ -15,7 +15,7 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       BLOOD_CC: /usr/lib/llvm-21/bin/clang
       # Run the verified download below; never fetch another version.
@@ -76,7 +76,23 @@ jobs:
           HAKO_BIN: ${{ github.workspace }}/build/hako
 
       # The adapter links a native library, so it is a project of its own and nothing above needs it.
-      # It names a published commit of the library. Here it gets the commit under test.
+      # Its binding is not released yet, so the library is built here from the commit that it names. It
+      # names a published commit of Hako too, and here it gets the commit under test.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: deepso7/minip2p
+          ref: c5459adfd56a7e6eead31b6c94f21eb63a1fb7ce
+          path: minip2p
+          persist-credentials: false
+      - name: Compare it with the commit the adapter names
+        run: grep -F "$(git -C minip2p rev-parse HEAD)" hakop2p/package.blood
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Build the native library
+        working-directory: minip2p
+        run: cargo +1.91.1 build --release --locked -p minip2p-blood-cabi
+      - name: Let the linker find it
+        run: echo "LIBRARY_PATH=$GITHUB_WORKSPACE/minip2p/target/release" >> "$GITHUB_ENV"
+
       - name: Copy the MiniP2P adapter out of the workspace
         run: cp -R hakop2p "$RUNNER_TEMP/hakop2p"
       - name: Give it the library under test
@@ -86,5 +102,8 @@ jobs:
         working-directory: ${{ runner.temp }}/hakop2p
       - run: blood lint
         working-directory: ${{ runner.temp }}/hakop2p
-      - run: blood test
+      # Its tests run this program.
+      - run: blood build hakop2p.example.main -o build/hako-paired
+        working-directory: ${{ runner.temp }}/hakop2p
+      - run: blood test --timeout 240 --slowest 10
         working-directory: ${{ runner.temp }}/hakop2p

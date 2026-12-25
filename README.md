@@ -243,7 +243,7 @@ Every report lists the expired items it met, again each time, so your program ke
 
 ### Letting paired devices in
 
-A program with its own way of connecting can let other devices in, and contact them, without SSH. **Hako has no such connection itself.** It opens no port and proves no key, and no `hako` command pairs devices or sends to one that is only paired. [`hakop2p/`](hakop2p/README.md) is a separate, experimental package that connects and proves keys over MiniP2P, so far only between programs on one machine. It does not use `sync_paired_over` yet.
+A program with its own way of connecting can let other devices in, and contact them, without SSH. **Hako has no such connection itself.** It opens no port and proves no key, and no `hako` command pairs devices or sends to one that is only paired. [`hakop2p/`](hakop2p/README.md) is a separate, experimental package that does this over MiniP2P, between Linux devices on a private network.
 
 | Call | What it does |
 |---|---|
