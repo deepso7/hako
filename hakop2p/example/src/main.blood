@@ -3,6 +3,8 @@ namespace hakop2p.example
 /// How long what is under way may take to end after a stop, for example while something else holds the folder's
 /// lock. Exiting anyway is safe, as after a crash: the next contact settles it.
 priv const GRACE_NS: u64 = 10_000_000_000
+/// How long the last line may take. Nobody may be reading it any more.
+priv const LAST_LINE_NS: u64 = 1_000_000_000
 
 /// Sends files between two paired devices on a private network, without SSH.
 @derive(cli.Command)
@@ -152,8 +154,9 @@ priv fn run(command: Paired) -> u8
             defer hakop2p.close_node(move node)
             say("serving ${device.name} at ${hakop2p.node_route(node)}")
             let asked = serve_until_stopped(node, home, [], Pace { every: 0, longest: 0 })?
-            say("stopped")
-            if asked { 0 } else { 1 }
+            let code: u8 = if asked { 0 } else { 1 }
+            say_or_exit("stopped", code)
+            code
         }
         .Run { listen, peer, every, longest } => {
             let pace = pace_of(every, longest)?
@@ -162,8 +165,9 @@ priv fn run(command: Paired) -> u8
             let routes = routes_of(home, hakop2p.node_identity(node), peer)?
             say("running ${device.name} at ${hakop2p.node_route(node)}")
             let asked = serve_until_stopped(node, home, routes, pace)?
-            say("stopped")
-            if asked { 0 } else { 1 }
+            let code: u8 = if asked { 0 } else { 1 }
+            say_or_exit("stopped", code)
+            code
         }
         .Queue { file, to } => {
             let item = hakop2p.queue_file(home, hakop2p.identity_at(key_path(home))?, to, file)?.item
@@ -175,10 +179,7 @@ priv fn run(command: Paired) -> u8
             // First, so that nothing is saved when another program is using the key.
             let node = hakop2p.open_node(key_path(home), listen)?
             defer hakop2p.close_node(move node)
-            let mine = hakop2p.node_identity(node)
-            let item = hakop2p.queue_file(home, mine, to, file)?.item
-            say("Saved ${item.id}  ${item.name}")
-            contact(node, home, find_paired(home, mine, to)?, at)?
+            send_file(node, home, Route { name: to.clone(), at: at.clone() }, file)?
         }
         .Sync { with, at, listen } => {
             let node = hakop2p.open_node(key_path(home), listen)?
@@ -243,6 +244,18 @@ priv fn find_paired(home: str, mine: hako.Identity, name: str) -> hako.Identity
     needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
     for p in hako.list_paired(home, mine)? { if p.name == name { return p.identity.clone() } }
     fail hako.Problem { code: .NotEnrolled, text: "$name is not paired with this device's key" }
+}
+
+/// Saves the file and contacts the device. The pairing is looked up once, so that both are for the same key, even
+/// if the device is paired again meanwhile. That then fails without contact, and the file waits.
+priv fn send_file(node: Shared<Mutex<hakop2p.Node>>, home: str, to: Route, file: str) -> u8
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, hako.Problem } {
+    let mine = hakop2p.node_identity(node)
+    let remote = find_paired(home, mine, to.name)?
+    let item = hako.save_paired(home, mine, remote, file)?.item
+    say("Saved ${item.id}  ${item.name}")
+    contact(node, home, remote, to.at)?
 }
 
 /// One contact. Answers 0 when everything is settled, 3 when a later sync has to go on, and 1 for trouble.
@@ -339,7 +352,7 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, routes
         let asked = !ended.load(.Acquire)
         std.tasks.scope_token().cancel()
         if !quiet.wait_timeout(GRACE_NS) {
-            say("stopped, though something held it up. The next contact settles what was under way")
+            // Without a word, because that may be what held it up.
             std.sys.Process.exit(if asked && trouble.is_none() { 0 } else { 1 })
         }
         std.tasks.Task.join_ok(move work)
@@ -404,6 +417,20 @@ priv fn name_of(home: str, who: hako.Identity) -> str needs { minip2p.Native, st
 priv fn say(line: str) needs { std.sys.Stdio } {
     // A closed output does not undo what was done, so the exit code still tells.
     let _shown: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out("$line\n")
+}
+
+/// Says the last line, and ends the program with `code` if nobody takes it.
+priv fn say_or_exit(line: str, code: u8) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let said = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move said)
+    scope {
+        let saying = fork {
+            say(line)
+            said.notify_all()
+        }
+        if !said.wait_timeout(LAST_LINE_NS) { std.sys.Process.exit(code) }
+        std.tasks.Task.join_ok(move saying)
+    }
 }
 
 priv fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("hako-paired: $line") }

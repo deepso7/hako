@@ -59,7 +59,7 @@ hako-paired send report.pdf --to box --at /ip4/192.168.1.20/udp/4001/quic-v1 --l
 
 ### Leave it running
 
-`run` does both sides in one program, so files and replies travel without another command. Each device names the others and where they run:
+`run` does both sides in one program, so files and replies travel without another command. Each device names the ones it contacts and where they run:
 
 ```sh
 hako-paired run --listen /ip4/192.168.1.10/udp/4001/quic-v1 --peer box=/ip4/192.168.1.20/udp/4001/quic-v1   # on the desk
@@ -72,11 +72,13 @@ It has the key to itself, so `send` and `sync` are refused meanwhile. Use `queue
 hako-paired queue report.pdf --to box
 ```
 
-- **What is saved goes out at once.** `run` looks at the folder once a second. A reply saved with `hako back` makes it call the desk, which then collects the reply. A reply saved within 5 seconds of the last contact may wait for the next one.
-- **Otherwise it makes contact every 30 seconds** (`--every`). While that fails it waits twice as long each time, up to 10 minutes (`--longest`). A device that could not be reached is tried again as soon as it calls, and any device when something is saved, or when you pair, enrol or remove one.
-- **A damaged file does not hold up the rest.** Contact goes on as usual unless some of the file may have been sent already. Then it slows down as above, so that the same content is not sent again and again.
+- **`--peer` says whom to contact, not who may call.** Any device that is paired can call, and do what its pairing allows. To keep one out, end its pairing with `hako peer remove`.
+- **What is saved goes out at once.** `run` looks at the folder once a second. A reply saved with `hako back` makes it call the desk, which then collects the reply. One saved within 5 seconds of a contact in which nothing was sent or collected may wait for the next one.
+- **Otherwise it makes contact every 30 seconds** (`--every`). While that fails it waits twice as long each time, up to 10 minutes (`--longest`). It tries again early when a device calls that could not be reached, when something is saved, or when you pair, enrol or remove a device.
+- **Content is not sent again and again.** After a transfer was cut off or not confirmed, it leaves that device alone for at least `--every`. Then something saved or a changed pairing makes it try early, but a call does not. Other devices are not affected.
+- **A damaged file or reply does not hold up the rest** as long as none of it is sent. A reply that arrives damaged comes again with each contact, so those are at least `--every` apart.
 - **Strangers get nothing.** A device that is not paired is cut off, and `run` tells of at most one a minute.
-- **It stays in the foreground** and installs nothing. Ctrl-C or SIGTERM stops it, as it does `serve`, and the next contact settles what was cut off. If something holds that up, such as another program that keeps the folder locked, it exits after 10 seconds anyway. If it cannot go on by itself it exits `1`, and does not start again.
+- **It stays in the foreground** and installs nothing. Ctrl-C or SIGTERM stops it, as it does `serve`, and the next contact settles what was cut off. If something holds that up, such as another program that keeps the folder locked or a log that nobody reads, it exits after 10 seconds anyway. If it cannot go on by itself it exits `1`, and does not start again.
 - **`hakod` is separate.** It serves enrolled devices, and `run` only the ones you name.
 
 Without `run`, `send` and `sync` exit `0` when everything is settled, `3` when a later sync has to go on, and `1` for trouble.
