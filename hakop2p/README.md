@@ -27,10 +27,13 @@ To test a change to `core/` too, work in a copy of this folder, so that no path 
 
 ```sh
 hako=$PWD work=$(mktemp -d)
+blood build hakod.testkit.main -o build/hakod-testkit
 cp -R hakop2p "$work" && cd "$work/hakop2p"
 blood pkg add "file://$hako" --rev "$(git -C "$hako" rev-parse HEAD)" --path core --name hako --caps Clock,Fs,Process,Random
 export HAKOD_TESTKIT_BIN="$hako/build/hakod-testkit"
 ```
+
+Then check, build and test as above, without building the testkit again: the copy has no main folder beside it.
 
 ## Try it
 
