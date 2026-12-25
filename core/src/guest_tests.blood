@@ -8,6 +8,8 @@ priv enum Change {
     Nothing
     Removed
     NothingAllowed
+    /// Removed, and paired again with the same key for nothing.
+    PairedAgain
 }
 
 /// One conversation: what the caller sends, piece by piece, and what came of it.
@@ -33,6 +35,10 @@ priv fn change_pairing(change: Change) needs { std.sys.Fs } fails { std.sys.IoEr
         match change {
             .Nothing => {}
             .Removed => remove_peer("/box", "desk")?,
+            .PairedAgain => {
+                remove_peer("/box", "desk")?
+                save_pairing("/box", identity_of(OWN_KEY), desk_card(), agree("desk", desk_card()))?
+            }
             .NothingAllowed => save_pairing("/box", identity_of(OWN_KEY), desk_card(), agree("desk", desk_card()))?,
         }
     } catch {
@@ -296,7 +302,7 @@ priv fn grow_reply() needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
 }
 
 test "nothing is stored, confirmed or handed over after a pairing ends or allows nothing" {
-    for change in [Change.Removed, .NothingAllowed] {
+    for change in [Change.Removed, .NothingAllowed, .PairedAgain] {
         let ended: u64 = 0
         let at: u64 = 0
         while true {

@@ -199,7 +199,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 
 Tests that run a built program are in `src/` and `hakod/src/`; the library's own are in `core/src/`.
 
-Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. It also does the first two over a connection of its own, without starting a process. Its tests also let a paired device in. To run it on the current commit, from this folder after a build:
+Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. It also does the first two over a connection of its own, without starting a process, with an enrolled device and with a paired one. Its tests also let a paired device in. To run it on the current commit, from this folder after a build:
 
 ```sh
 hako=$PWD
@@ -243,7 +243,7 @@ Every report lists the expired items it met, again each time, so your program ke
 
 ### Letting paired devices in
 
-A program with its own way of connecting can let other devices in without SSH. **Hako has no such connection itself.** It opens no port and proves no key, no `hako` command pairs devices, and the library cannot yet dial a paired device. [`hakop2p/`](hakop2p/README.md) is a separate, experimental package that does both over MiniP2P, so far only between programs on one machine.
+A program with its own way of connecting can let other devices in, and contact them, without SSH. **Hako has no such connection itself.** It opens no port and proves no key, and no `hako` command pairs devices or sends to one that is only paired. [`hakop2p/`](hakop2p/README.md) is a separate, experimental package that connects and proves keys over MiniP2P, so far only between programs on one machine. It does not use `sync_paired_over` yet.
 
 | Call | What it does |
 |---|---|
@@ -252,13 +252,20 @@ A program with its own way of connecting can let other devices in without SSH. *
 | `count_held` | Counts what is still here for an ID. Show it before pairing, because the ID on a card is only a claim |
 | `pair` | Remembers the device on a card and what it may do: put items here, collect its replies, or nothing, which is the default |
 | `serve_peer` | Answers one paired device over your `Connection`. You pass in both keys, as your transport proved them |
+| `list_paired` | The devices paired with the key you name as this device's own |
+| `save_paired` | As `save`, for a paired device, which you name by its key. Nothing but that key gets the file |
+| `sync_paired_over` | Contacts one paired device over your `Transport`: delivers what is unsettled and collects replies |
 | `sender_name`, `recipient_name` | The name your user gave the device that sent an item, or that it is for |
 
 - **Your transport must prove both ends.** Hako compares the keys you pass in and cannot tell whether they were proved. An ID or name that the caller sends never lets it in.
+- **Say who answered.** `sync_paired_over` sends nothing, not even a greeting, until your transport's `proved` answers exactly the paired key. The address you pass is only a hint, and the device's name and ID come from the pairing.
+- **Pairing decides what the other device may ask for here.** What you send to it needs no permission in the pairing, because you save each file for it yourself. If you also enrolled the device, its record stays as it is, and a contact does not send or collect what that record does not allow, even if you change it on the way.
+- **What you save with `save_paired` is for one key.** Only `sync_paired_over` sends it, to exactly the key you named and from exactly the key this device had. `deliver` refuses it and `sync_all` passes over it, even if a device with the same name and ID is enrolled over SSH. It is kept apart, in `pinned/` in the Hako folder, where an older `hako` does not look. If either key changes, it waits for the old pair of keys until it expires, so save it again for the new ones.
+- **An answer to a paired device is for its key too.** `save_reply` and `hako back` see which key an item came from, and `serve` hands the answer to nobody. If the record of that key is lost, the file stays readable but cannot be answered. An older `hako` shows such an item as damaged. Items that arrived before this version are not covered: answers to them go to whoever has the device's ID, as before. If the device changes its key, send the answer as a new file with `save_paired`.
 - **Use `serve_peer`, never `serve`, where others can connect.** `serve` believes the ID it is told, so it is only for desks that could get in anyway, as over SSH. Pairing does not change it.
 - **Both sides pair.** Each owner confirms the other's ID and key some other way than the card came, and decides alone what the other may do.
 - **A pairing belongs to one key at each end.** If this device's own key changes, its pairings stay in the folder but do not count until both sides pair again. Pass in the key your transport really uses, each time: Hako refuses one that differs from the pairing, but cannot tell which is right.
-- **`remove_peer` and `hako peer remove` end a pairing.** Once they return, nothing more from that device is saved or confirmed. A reply that is being sent stops within 512 KiB.
+- **`remove_peer` and `hako peer remove` end a pairing.** Once they return, no new receipt or reply from that device is saved, whether it called or `sync_paired_over` contacted it. At most one message already on its way can still go out, even one that confirms a reply saved before, and a file that is being sent stops within 512 KiB. If contact was lost at that very moment, the reason noted with a waiting item can still be in the device's words. Other devices are not affected. If you pair the same device again with the same key, a contact from before can go on, but only as far as your settings allow by then. A `deliver` or `sync_all` that is already running, also over a connection of your own, can still finish with a device that was enrolled.
 - **End quiet connections yourself.** `serve_peer` has no time limit, and does not limit how much a paired device may store.
 - **A denied device hears so and can try again.** On its side, the report's `collect_refused` says why it got no replies, and `hako sync` exits `1` and `hakod` logs it once. Items it sent still count as delivered.
 

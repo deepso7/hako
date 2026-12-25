@@ -154,6 +154,9 @@ priv fn status(home: str) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Report } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     let sent = list_entries(home, .Out)?
+    let pinned = list_entries(home, .Pinned)?
+    for e in pinned.entries { sent.entries.push(e.clone()) }
+    for d in pinned.damaged { sent.damaged.push(d.clone()) }
     let received = list_entries(home, .In)?
     if sent.entries.is_empty() && received.entries.is_empty() { say("${device.name} has no items yet") }
     let failed = false
@@ -169,7 +172,12 @@ priv fn status(home: str) -> u8
             .Expired(offered) => if offered { "expired; may have arrived" } else { "expired" }
             .Unknown(error) => {
                 let why = if error.is_empty() { "" } else { " ($error)" }
-                "unknown: may have arrived$why; run \"hako sync\" to check"
+                let how = if pinned.entries.any({ p => p.item.id == e.item.id }) {
+                    "the program that is paired with $to can check"
+                } else {
+                    "run \"hako sync\" to check"
+                }
+                "unknown: may have arrived$why; $how"
             }
             .Waiting(error) => if e.item.reply_to is .Some(_) {
                 "waiting for $to to collect it"
@@ -192,7 +200,7 @@ priv fn status(home: str) -> u8
 priv fn answers(home: str, item: Item) -> str needs { std.sys.Fs } {
     let .Some(id) = item.reply_to else { return "" }
     let original = try {
-        load_entry(home, .Out, id)?.item.name.clone()
+        find_sent(home, id)?.item.name.clone()
     } catch {
         Problem { .. } => short_id(id)
         std.sys.IoError { .. } => short_id(id)

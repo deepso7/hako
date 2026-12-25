@@ -36,6 +36,42 @@ pub fn pair(home: str, mine: Identity, card: Card, consent: Consent)
     save_pairing(home, mine, card, consent)?
 }
 
+/// The paired devices that a program with the key `mine` can contact. One that was paired under an
+/// earlier key of this device is left out, and so is one whose record is damaged.
+pub fn list_paired(home: str, mine: Identity) -> Vec<Pairing>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    paired_under(home, mine)?
+}
+
+/// As `save`, for the paired device with the key `remote`, which need not be enrolled. `save` never
+/// does this by itself. If the device is enrolled too and may not be sent to, that holds here as well.
+///
+/// The file is for exactly these two keys, for good. Only `sync_paired_over` sends it, over a connection
+/// that proved them. `deliver` refuses it, and `sync_all` passes over it, also for an enrolled device with
+/// the same name and ID. After a removal or a new key it waits, until the same two keys are paired again.
+pub fn save_paired(home: str, mine: Identity, remote: Identity, path: str) -> Entry
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    save_for_guest(home, Guest { mine: mine.clone(), who: remote.clone() }, path)?
+}
+
+/// Contacts one paired device over the caller's `Transport`: delivers what is unsettled and collects
+/// replies. The other side answers with `serve_peer`, and decides alone what it allows.
+///
+/// The device comes from its pairing, never from an enrolled peer, and nothing is enrolled. `address` is
+/// one line for the transport, and only a hint: nothing is said until `Transport.proved` answers exactly
+/// `remote`. `mine` is who the transport proves this device to be. If the device is enrolled too, that
+/// stays as it is, and what it does not allow is not done here either.
+///
+/// Fails before any contact when the two keys are not paired with each other. Once `remove_peer` returns,
+/// a contact under way saves no new receipt or reply. At most one message on its way still goes out, even
+/// one that confirms a reply saved before, and content stops within 512 KiB. The lock is never held while
+/// writing to the transport, so that a slow device cannot hold up the folder.
+pub fn sync_paired_over(home: str, mine: Identity, remote: Identity, address: str) -> SyncReport
+    needs { std.sys.Fs, Transport, std.sys.Clock, std.sys.Random, Report }
+    fails { std.sys.IoError, Problem } {
+    contact_paired(home, Guest { mine: mine.clone(), who: remote.clone() }, address)?
+}
+
 /// Speaks for this folder to a paired device, over one connection, until it hangs up. It gets only what
 /// its pairing allows at that moment.
 ///

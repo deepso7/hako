@@ -51,11 +51,14 @@ pub struct Receipt {
 pub enum Side {
     In
     Out
+    /// Files and replies for one paired key. Only a connection that proved that key can take them: nothing
+    /// that sends or answers without one looks here, and neither do programs from before this existed.
+    Pinned
 }
 
 pub struct Entry {
     pub item: Item
-    /// The exact bytes of `item.json`.
+    /// The exact bytes of the item's record.
     pub text: str
 }
 
@@ -101,11 +104,21 @@ pub fn side_dir(home: str, side: Side) -> str {
     match side {
         .In => "$home/in",
         .Out => "$home/out",
+        .Pinned => "$home/pinned",
     }
 }
 
 pub fn item_dir(home: str, side: Side, id: str) -> str {
     "${side_dir(home, side)}/$id"
+}
+
+/// Where this device keeps the item `id` that it sends or answers with.
+priv fn sent_side(home: str, id: str) -> Side needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(item_dir(home, .Pinned, id))? { .Pinned } else { .Out }
+}
+
+priv fn sent_dir(home: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    item_dir(home, sent_side(home, id)?, id)
 }
 
 pub fn item_file(home: str, side: Side, item: Item) -> str {
@@ -397,9 +410,19 @@ pub fn publish(home: str, side: Side, dir: str, item: Item, text: str) -> Publis
     result
 }
 
+/// The name of an item's record.
+priv const ORDINARY: str = "item.json"
+/// The same for a received item that a paired device sent. The name says so even without the keys beside it,
+/// so losing them cannot make it an ordinary item. Programs from before this take it for damaged.
+priv const FROM_PAIRED: str = "paired.json"
+
 /// Adds the record to a stage and flushes all of it, ready for `place`.
 priv fn finish_stage(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_new("$dir/item.json", text)?
+    finish_stage_as(dir, ORDINARY, text)?
+}
+
+priv fn finish_stage_as(dir: str, record: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_new("$dir/$record", text)?
     sync_dir("$dir/file")?
     sync_dir(dir)?
 }
@@ -444,6 +467,14 @@ pub fn confirm_stored(home: str, side: Side, id: str, text: str) -> bool
 pub fn save_outgoing(
     home: str, device: Device, path: str, to: str, to_name: str, reply_to: Option<str>,
 ) -> Entry needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    save_copy(home, device, path, to, to_name, reply_to, .None)?
+}
+
+/// As `save_outgoing`. With `pin`, only a connection with exactly those two keys can take the copy. A file
+/// for a paired device is dropped if it may not be saved any more by the time the copy is complete.
+priv fn save_copy(
+    home: str, device: Device, path: str, to: str, to_name: str, reply_to: Option<str>, pin: Option<Guest>,
+) -> Entry needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let name = std.path.file_name(path) ?? ""
     if !is_file_name(name) { fail Problem { text: "${printable(path)} does not have a usable file name" } }
     // Non-blocking, so that naming a pipe is refused below instead of hanging here.
@@ -483,7 +514,21 @@ pub fn save_outgoing(
         reply_to: reply_to.clone(),
     }
     let text = std.json.encode(item)
-    let _ = publish(home, .Out, dir, item, text)?
+    let .Some(keys) = pin else {
+        let _ = publish(home, .Out, dir, item, text)?
+        return Entry { item, text }
+    }
+    write_pin(dir, item.id, keys)?
+    finish_stage(dir, text)?
+    let _ = std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
+        // An answer is for whoever sent the original, paired now or not.
+        if item.reply_to.is_none() && may_save(home, keys)?.id != to {
+            fail Problem { code: .NotEnrolled, text: "$to_name is not the device it was. Nothing was saved" }
+        }
+        let _ = make_dir(side_dir(home, .Pinned))?
+        sync_dir(home)?
+        place(home, .Pinned, dir, item, text)?
+    }?
     Entry { item, text }
 }
 
@@ -500,7 +545,8 @@ pub fn save(home: str, peer: str, path: str) -> Entry
 }
 
 /// Saves a copy of the file at `path` for the sender of the received item `id` to collect. `id` is
-/// the whole ID; `find_received` finds an item by its start. A reply cannot be answered.
+/// the whole ID; `find_received` finds an item by its start. A reply cannot be answered. If a paired device
+/// sent the item, only the key it did that with can collect the reply.
 pub fn save_reply(home: str, id: str, path: str) -> Entry
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
@@ -508,7 +554,8 @@ pub fn save_reply(home: str, id: str, path: str) -> Entry
     if original.reply_to is .Some(_) {
         fail Problem { code: .NotAllowed, text: "${original.name} is itself a reply" }
     }
-    save_outgoing(home, device, path, original.from, original.from_name, .Some(original.id.clone()))?
+    let pin = read_origin(home, id)?
+    save_copy(home, device, path, original.from, original.from_name, .Some(original.id.clone()), pin)?
 }
 
 // Reading items
@@ -517,19 +564,35 @@ pub fn load_entry(home: str, side: Side, id: str) -> Entry
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if !is_id(id) { fail Problem { code: .NotFound, text: "there is no item ${printable(id)}" } }
     let dir = item_dir(home, side, id)
-    let .Some(text) = read_record("$dir/item.json")? else {
+    let record = read_record("$dir/$ORDINARY")?
+    if side == .In && read_record("$dir/$FROM_PAIRED")? is .Some(paired) {
+        if record.is_some() { fail Problem { code: .Damaged, text: "it has two records" } }
+        record = .Some(paired.clone())
+    }
+    let .Some(text) = record else {
         // The folder is moved into place whole, so one without a record was damaged later.
         let code: Code = if std.sys.Fs.exists(dir)? { .Damaged } else { .NotFound }
         fail Problem { code, text: "there is no item ${short_id(id)}" }
     }
     let item = parse_item(text)?
     if item.id != id { fail Problem { code: .Damaged, text: "the record does not match its folder" } }
+    if side == .Pinned && read_pin(home, side, id)?.is_none() {
+        fail Problem { code: .Damaged, text: "the keys it is for are missing" }
+    }
     Entry { item, text }
+}
+
+/// An item that this device sends or answers with, whether or not it is for one paired key.
+pub fn find_sent(home: str, id: str) -> Entry needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !is_id(id) { fail Problem { code: .NotFound, text: "there is no item ${printable(id)}" } }
+    load_entry(home, sent_side(home, id)?, id)?
 }
 
 pub fn list_entries(home: str, side: Side) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries: Vec<Entry> = []
     let damaged: Vec<Damaged> = []
+    // Made with the first item in it.
+    if side == .Pinned && !std.sys.Fs.exists(side_dir(home, side))? { return Listing { entries, damaged } }
     for e in std.sys.Fs.list(side_dir(home, side))? {
         if !(e.kind is .Dir) || !is_id(e.name) { continue }
         try {
@@ -560,7 +623,7 @@ pub fn find_received(home: str, prefix: str) -> Entry needs { std.sys.Fs } fails
 // What is known about an item this device sends
 
 pub fn read_receipt(home: str, id: str) -> Option<Receipt> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let path = "${item_dir(home, .Out, id)}/receipt.json"
+    let path = "${sent_dir(home, id)?}/receipt.json"
     let .Some(text) = read_record(path)? else { return .None }
     let r = try {
         std.json.decode<Receipt>(text)?
@@ -581,7 +644,7 @@ pub fn save_receipt(home: str, id: str, stored: bool, reason: str)
 priv fn settle(home: str, id: str, stored: bool, reason: str)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let settled = if read_receipt(home, id)? is .Some(old) { old.stored } else { false }
-    let dir = item_dir(home, .Out, id)
+    let dir = sent_dir(home, id)?
     if settled {
         sync_dir(dir)?
     } else {
@@ -591,7 +654,7 @@ priv fn settle(home: str, id: str, stored: bool, reason: str)
 }
 
 pub fn read_attempt(home: str, id: str) -> Option<Attempt> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let path = "${item_dir(home, .Out, id)}/attempt.json"
+    let path = "${sent_dir(home, id)?}/attempt.json"
     let .Some(text) = read_record(path)? else { return .None }
     try {
         .Some(std.json.decode<Attempt>(text)?)
@@ -604,15 +667,19 @@ pub fn read_attempt(home: str, id: str) -> Option<Attempt> needs { std.sys.Fs } 
 /// failure may already hold the item, so only a receipt settles it. Answers whether it is set now.
 pub fn note_attempt(home: str, id: str, offered: bool, error: str) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
-        let before = read_attempt(home, id)? ?? Attempt { v: LAYOUT, offered: false, error: "" }
-        let next = Attempt { v: LAYOUT, offered: offered || before.offered, error: printable(error) }
-        // A long queue for an unreachable machine should not be flushed to disk again every time.
-        if next.offered != before.offered || next.error != before.error {
-            write_record("${item_dir(home, .Out, id)}/attempt.json", std.json.encode(next))?
-        }
-        next.offered
-    }?
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { => put_attempt(home, id, offered, error)? }?
+}
+
+/// The part of `note_attempt` that needs the lock, which the caller holds.
+priv fn put_attempt(home: str, id: str, offered: bool, error: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let before = read_attempt(home, id)? ?? Attempt { v: LAYOUT, offered: false, error: "" }
+    let next = Attempt { v: LAYOUT, offered: offered || before.offered, error: printable(error) }
+    // A long queue for an unreachable machine should not be flushed to disk again every time.
+    if next.offered != before.offered || next.error != before.error {
+        write_record("${sent_dir(home, id)?}/attempt.json", std.json.encode(next))?
+    }
+    next.offered
 }
 
 pub fn item_state(home: str, item: Item) -> State
@@ -630,7 +697,7 @@ pub fn item_state(home: str, item: Item) -> State
     if offered { .Unknown(error) } else { .Waiting(error) }
 }
 
-/// How many items for the device `to` a sync would still offer.
+/// How many items for the device `to` a sync would still offer. Those for one paired key are not among them.
 pub fn count_unsettled(home: str, to: str) -> u64
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let count: u64 = 0

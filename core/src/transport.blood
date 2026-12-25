@@ -1,8 +1,8 @@
 namespace hako
 
 /// The desk's end of a conversation, and how it is opened. `probe_over`, `deliver_over` and
-/// `sync_all_over` run over the layer the caller provides; `probe`, `deliver` and `sync_all` start a
-/// program, directly or through `ssh`.
+/// `sync_all_over` run over the layer the caller provides, and so does `sync_paired_over`; `probe`,
+/// `deliver` and `sync_all` start a program, directly or through `ssh`.
 ///
 /// Hako opens one connection at a time. Between `open` and `close` it carries only protocol messages
 /// and file bytes, in order and unchanged, to a device that answers with `serve`.
@@ -17,6 +17,10 @@ pub service Transport {
     /// probing. After a failure nothing is open, and `close` is not called. The reason is shown to the
     /// user, as is the answer of `explain`, so make text from elsewhere `printable`.
     fn open(peer: Peer) fails { Lost }
+    /// Who the handshake of the open connection proved to be at the other end, for as long as it is open.
+    /// Never something the other device said, or what was only asked for. `sync_paired_over` says nothing
+    /// to a device whose key this does not answer, so without a proof there is no contact.
+    fn proved() -> Option<Identity> { .None }
     /// Adds the next bytes to `into`, waiting at most `timeout_ns` for the first. Answers how many, or
     /// 0 at the end. Fails with `TimedOut` when none came. Read a bounded amount: what the device has
     /// sent beyond that should wait on its side.

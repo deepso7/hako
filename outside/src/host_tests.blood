@@ -2,7 +2,7 @@ namespace outside
 
 // A host with a transport of its own, which lets paired devices in through the library alone. The
 // connection is memory and nothing proves a key: the host says who is calling, as one that had checked
-// would. The caller is a script, because the library cannot yet dial a paired device.
+// would. The caller is a script. `memory.blood` has both sides of the library talk to each other.
 
 priv fn link_key(key: str) -> hako.Identity { hako.Identity { transport: "outside.link", key: key.clone() } }
 

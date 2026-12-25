@@ -1,0 +1,847 @@
+namespace hako
+
+// `/desk` contacts paired devices here. Nothing proves a key: each test says who the transport proved.
+
+priv fn ends(mine: str, who: str) -> Guest { Guest { mine: identity_of(mine), who: identity_of(who) } }
+
+/// Adds the proof to the transport below, as a handshake would.
+layer Proving(who: Option<Identity>): Transport needs { Transport } {
+    fn proved() -> Option<Identity> { who.clone() }
+    ..
+}
+
+priv fn answer_paired(
+    box: str, mine: Identity, caller: Identity, up: std.sync.Channel<Vec<u8>>, down: std.sync.Channel<Vec<u8>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let whole = provide { MemoryConnection(up, down, std.u64.MAX) } {
+        try {
+            serve_guest(box, mine, caller)?
+            true
+        } catch {
+            Problem { .. } => false
+            std.sys.IoError { .. } => false
+        }
+    }
+    up.close()
+    down.close()
+    whole
+}
+
+/// Runs one contact from `desk` with the device in `box`, which answers as a host of its own.
+priv fn meet(desk: str, desk_key: str, box: str, box_key: str) -> SyncReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let up = new_pipe()
+    let down = new_pipe()
+    defer std.sync.Channel.release(move up)
+    defer std.sync.Channel.release(move down)
+    let result: Result<SyncReport, Problem> = scope {
+        let answering = fork { answer_paired(box, identity_of(box_key), identity_of(desk_key), up, down) }
+        let got: Result<SyncReport, Problem> = provide {
+            MemoryTransport(up, down, std.u64.MAX), Proving(.Some(identity_of(box_key))), AnyPlace, Report.Silent
+        } {
+            try {
+                .Ok(contact_paired(desk, ends(desk_key, box_key), "test")?)
+            } catch {
+                Problem { code, text } => .Err(Problem { code, text })
+                std.sys.IoError { kind, .. } => .Err(Problem { text: kind.message() })
+            }
+        }
+        up.close()
+        down.close()
+        if std.tasks.Task.join_ok(move answering) { got } else { .Err(Problem { text: "the box stopped early" }) }
+    }
+    match move result {
+        .Ok(report) => report
+        .Err(problem) => fail problem
+    }
+}
+
+/// `MemoryTransport` only takes peers recorded as `memory`, and these are named after their proof.
+layer AnyPlace: Transport needs { Transport } {
+    fn check(peer: Peer) fails { Problem } {}
+    ..
+}
+
+test "two paired devices send and reply in both directions, and nothing is enrolled" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        for name in ["a", "b"] {
+            let _ = init_home("/$name", name)?
+            upgrade_home("/$name")?
+        }
+        for (here, there) in [("a", "b"), ("b", "a")] {
+            let card = card_for("/$there", identity_of(there))?
+            let consent = Consent { accept: true, collect: true, ..agree("my-$there", card) }
+            save_pairing("/$here", identity_of(here), card, consent)?
+        }
+        std.sys.Fs.write("/question", std.rand.stream_bytes(1, CHUNK * 2 + 1))?
+        std.sys.Fs.write("/answer", std.rand.stream_bytes(2, CHUNK + 1))?
+        for (here, there) in [("a", "b"), ("b", "a")] {
+            let (desk, box) = ("/$here", "/$there")
+            let sent = save_for_guest(desk, ends(here, there), "/question")?.item
+            assert sent.to == open_home(box)?.id && sent.to_name == "my-$there" && sent.reply_to.is_none()
+            let first = meet(desk, here, box, there)?
+            assert first.peers.len() == 1 && first.peers[0].outcome is .Finished
+            assert first.peers[0].name == "my-$there" && first.sent.len() == 1 && first.sent[0].outcome is .Delivered
+            let reply = save_reply(box, sent.id, "/answer")?.item
+            let second = meet(desk, here, box, there)?
+            assert second.sent.is_empty() && second.replies.len() == 1
+            assert second.replies[0].outcome is .Received { original, .. } && original.id == sent.id
+            assert item_state(desk, sent)? is .Delivered && item_state(box, reply)? is .Delivered
+            let again = meet(desk, here, box, there)?
+            assert again.peers[0].outcome is .Finished && again.sent.is_empty() && again.replies.is_empty()
+        }
+        for home in ["/a", "/b"] {
+            assert count_whole(home, .In)? == 2 && count_whole(home, .Pinned)? == 2 && list_peers(home)?.is_empty()
+        }
+    }
+}
+
+// One side only, against answers written out in advance
+
+/// What the desk does with its pairings in the middle of a contact.
+@derive(Copy, Eq)
+priv enum Turn {
+    Removed
+    /// Removed, and paired again with a new key.
+    Rekeyed
+    /// It may not ask this device for anything any more, which says nothing about contacting it.
+    NothingAllowed
+    /// Another paired device is removed.
+    OtherRemoved
+    /// Removed, and paired again with the same key.
+    PairedAgain
+    /// Enrolled too, as a device that is not sent to or collected from.
+    Denied
+    /// Both of these.
+    PairedAgainDenied
+}
+
+priv struct Talk {
+    answers: Vec<Vec<u8>>
+    /// The turn comes just before this call of the transport.
+    at: u64
+    steps: u64 = 0
+    reads: u64 = 0
+    opened: u64 = 0
+    closed: u64 = 0
+    said: std.bytes.Bytes
+    /// What was said in calls that began after the turn.
+    late: std.bytes.Bytes
+}
+
+priv fn new_talk(answers: Vec<Vec<u8>>, at: u64) -> Shared<Mutex<Talk>> {
+    std.sync.Shared.new_mutex(Talk { answers: answers.clone(), at, said: std.bytes.Bytes.new(), late: std.bytes.Bytes.new() })
+}
+
+priv fn far_card() -> Card { Card { id: ITEM, name: "far", identity: identity_of("KeyOfFar"), ..box_card() } }
+
+priv fn ssh_route(send: bool, back: bool) -> Peer {
+    Peer { v: LAYOUT, name: "box", id: BOX, transport: "ssh", address: "me@far.example", send, back }
+}
+
+/// What was saved when the turn came. The file is there only after that.
+priv const THEN: str = "/then"
+
+priv fn take_turn(turn: Turn) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        match turn {
+            .Removed => remove_peer("/desk", "box")?,
+            .Rekeyed => {
+                remove_peer("/desk", "box")?
+                let card = Card { identity: identity_of(OTHER_KEY), ..box_card() }
+                save_pairing("/desk", identity_of(OWN_KEY), card, Consent { accept: true, collect: true, ..agree("box", card) })?
+            }
+            .NothingAllowed => save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?,
+            .OtherRemoved => remove_peer("/desk", "far")?,
+            .PairedAgain | .PairedAgainDenied => {
+                remove_peer("/desk", "box")?
+                save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+            }
+            .Denied => {}
+        }
+        if turn == .Denied || turn == .PairedAgainDenied { save_peer("/desk", ssh_route(false, false))? }
+    } catch {
+        Problem { text, .. } => fail std.sys.io(.Invalid, text)
+        _ => ?
+    }
+    put_text(THEN, saved_now()?)?
+}
+
+/// What the desk has saved from or about the box: replies, receipts and whether content was offered.
+priv fn saved_now() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let offered = try { read_attempt("/desk", ITEM)? is .Some(a) && a.offered } catch { Problem { .. } => false, _ => ? }
+    let receipt = std.sys.Fs.exists("${item_dir("/desk", .Out, ITEM)}/receipt.json")?
+    let reply = std.sys.Fs.exists(item_dir("/desk", .In, REPLY))?
+    "$offered $receipt $reply"
+}
+
+priv fn count_step(talk: Shared<Mutex<Talk>>, turn: Turn) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = talk.with_mutex { mut t =>
+        t.steps += 1
+        t.steps - 1 == t.at
+    }
+    if now { take_turn(turn)? }
+}
+
+layer ScriptedTransport(talk: view Shared<Mutex<Talk>>, turn: Option<Turn>, who: Option<Identity>): Transport
+    needs { std.sys.Fs } {
+    fn check(peer: Peer) fails { Problem } {}
+    fn open(peer: Peer) fails { Lost } {
+        talk.with_mutex { mut t => t.opened += 1 }
+        try {
+            if turn is .Some(what) { count_step(talk, what)? }
+        } catch {
+            std.sys.IoError { path, .. } => fail Lost { reason: path }
+        }
+    }
+    fn proved() -> Option<Identity> { who.clone() }
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        if turn is .Some(what) { count_step(talk, what)? }
+        talk.with_mutex { mut t =>
+            if t.reads == t.answers.len() { return 0 }
+            let answer = t.answers[t.reads].clone()
+            t.reads += 1
+            into.push_bytes(answer)
+            answer.len()
+        }
+    }
+    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        let late = std.sys.Fs.exists(THEN)?
+        if turn is .Some(what) { count_step(talk, what)? }
+        talk.with_mutex { mut t =>
+            t.said.push_bytes(bytes)
+            if late { t.late.push_bytes(bytes) }
+        }
+        bytes.len()
+    }
+    fn close() { talk.with_mutex { mut t => t.closed += 1 } }
+}
+
+/// Takes the turn at the last moment before the lock is taken for the time numbered `at`.
+layer TurnBeforeLock(at: u64, turn: Turn): std.sys.Fs needs { std.sys.Fs } {
+    let uses: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "/desk/lock" && uses.fetch_add(1, .Relaxed) == at { take_turn(turn)? }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// Takes the turn at the event numbered `at`. Events come between saving something and the next message.
+layer TurnAtEvent(at: u64, turn: Turn): Report needs { std.sys.Fs } {
+    let events: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn tell(event: Event) {
+        // Without the file that a turn leaves, the test takes this contact for one without a turn.
+        if events.fetch_add(1, .Relaxed) == at { let _ = try take_turn(turn) }
+    }
+}
+
+/// A desk with one item for the box, which takes two chunks, and two paired devices.
+priv fn paired_desk() needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    old_desk()?
+    let big: Vec<u8> = Vec.filled(CHUNK + 1, 'x')
+    let dir = item_dir("/desk", .Out, ITEM)
+    std.sys.Fs.write("$dir/file/crash.log", big)?
+    let item = Item { size: big.len(), sha256: std.enc.hex_32(std.crypto.sha256(big)), ..parse_item(SENT_TEXT)? }
+    put_text("$dir/item.json", std.json.encode(item))?
+    upgrade_home("/desk")?
+    save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+    save_pairing("/desk", identity_of(OWN_KEY), far_card(), agree("far", far_card()))?
+}
+
+priv fn reply_line(a: Answer) -> Vec<u8> { std.bytes.of_str(to_line(a)) }
+
+priv fn hello_from(id: str) -> Vec<u8> { reply_line(Answer { v: PROTOCOL, op: "hello", id: id.clone(), name: "attic" }) }
+
+/// A box that takes the item and hands over a reply. `last` is what it says to the item's content.
+priv fn box_answers(last: str) -> Vec<Vec<u8>> {
+    [
+        hello_from(BOX), reply_line(Answer { op: "ready", id: ITEM }),
+        reply_line(Answer { op: last.clone(), id: ITEM, reason: "words of the box" }),
+        reply_line(Answer { op: "reply", id: REPLY, item: REPLY_TEXT }), reply_line(Answer { op: "end" }),
+        reply_line(Answer { op: "item", id: REPLY, item: REPLY_TEXT }), b"pa", b"tch",
+        reply_line(Answer { op: "ok", id: REPLY }),
+    ]
+}
+
+/// One contact with the device that has the key `key`. Answers the report, or the code it failed with.
+priv fn contact_as(mine: str, key: str, proved: Option<Identity>, talk: Shared<Mutex<Talk>>, turn: Option<Turn>)
+    -> Result<SyncReport, Code>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Report } fails { std.sys.IoError } {
+    provide { ScriptedTransport(talk, turn, proved) } {
+        try {
+            .Ok(contact_paired("/desk", ends(mine, key), "test")?)
+        } catch {
+            Problem { code, .. } => .Err(code)
+            _ => ?
+        }
+    }
+}
+
+/// One contact with the box, which is paired and goes ahead.
+priv fn contact_box(proved: Option<Identity>, talk: Shared<Mutex<Talk>>, turn: Option<Turn>) -> SyncReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Report } fails { std.sys.IoError, Problem } {
+    match move contact_as(OWN_KEY, KEY, proved, talk, turn)? {
+        .Ok(report) => report
+        .Err(code) => fail Problem { code, text: "the contact was refused" }
+    }
+}
+
+test "a device that did not prove the paired key hears nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, Report.Silent } {
+        paired_desk()?
+        // Not paired, or paired with another key of this device: not even contacted.
+        for (mine, key, want) in [
+            (OWN_KEY, OTHER_KEY, Code.NotEnrolled), ("NewKey", KEY, .NotAllowed), (OWN_KEY, "", .Other),
+            (KEY, KEY, .NotAllowed),
+        ] {
+            let talk = new_talk(box_answers("stored"), 0)
+            defer std.sync.Shared.release_mutex(move talk)
+            assert contact_as(mine, key, .Some(identity_of(key)), talk, .None)? is .Err(code) && code == want
+            assert talk.with_mutex { mut t => t.opened == 0 && t.said.is_empty() }
+        }
+        let others: Vec<Option<Identity>> = [
+            .None, .Some(identity_of(OTHER_KEY)), .Some(identity_of("KeyOfFar")), .Some(identity_of("")),
+            .Some(identity_of("$KEY ")), .Some(Identity { transport: "example.other", key: KEY }),
+        ]
+        for proved in others {
+            let talk = new_talk(box_answers("stored"), 0)
+            defer std.sync.Shared.release_mutex(move talk)
+            let r = contact_box(proved, talk, .None)?
+            assert r.replies.is_empty() && r.sent.len() == 1 && r.sent[0].outcome is .Waiting(.NoContact)
+            assert if proved.is_some() {
+                r.peers[0].outcome is .NoContact(.WrongDevice)
+            } else {
+                r.peers[0].outcome is .NoContact(.Unreachable { .. })
+            }
+            assert talk.with_mutex { mut t => t.reads == 0 && t.said.is_empty() && t.closed == 1 }
+        }
+        // The right key with another Hako ID is greeted, and offered nothing.
+        let talk = new_talk([hello_from(REPLY)], 0)
+        defer std.sync.Shared.release_mutex(move talk)
+        let r = contact_box(.Some(identity_of(KEY)), talk, .None)?
+        assert r.peers[0].outcome is .NoContact(.WrongDevice)
+        assert !talk.with_mutex({ mut t => std.text.from_utf8_lossy(t.said.view_of()) }).contains("crash.log")
+        assert saved_now()? == "false false false"
+    }
+}
+
+test "a pairing is no way around what an enrolled device may not do" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, Report.Silent } {
+        paired_desk()?
+        put_text("/f", "content")?
+        for (send, back) in [(true, true), (true, false), (false, true), (false, false)] {
+            save_peer("/desk", ssh_route(send, back))?
+            let record = std.sys.Fs.read_text("/desk/peers/box.json")?
+            assert save_paired_code(KEY)? is .Some(.NotAllowed) == !send
+            // The box says nothing of use, so that the next round still has the item.
+            let talk = new_talk([hello_from(BOX), reply_line(Answer { op: "end" })], 0)
+            defer std.sync.Shared.release_mutex(move talk)
+            let r = contact_box(.Some(identity_of(KEY)), talk, .None)?
+            let said = talk.with_mutex { mut t => std.text.from_utf8_lossy(t.said.view_of()) }
+            assert said.contains(r#""op":"put""#) == send
+            // With nothing allowed there is no reason to connect.
+            assert (r.peers[0].outcome is .NotContacted) == (!send && !back)
+            assert talk.with_mutex { mut t => t.opened == 0 } == (!send && !back)
+            // Without anything to send, asking for replies comes straight after the greeting.
+            assert send || said.contains(r#""op":"list""#) == back
+            if !send { assert r.sent.len() >= 1 && !r.sent.any({ s => !(s.outcome is .Waiting(.NotAllowed)) }) }
+            assert std.sys.Fs.read_text("/desk/peers/box.json")? == record
+        }
+        // A record that cannot be read may forbid it, and one for another device leaves it unclear.
+        for text in ["{", std.json.encode(Peer { id: REPLY, ..ssh_route(true, true) })] {
+            put_text("/desk/peers/box.json", text)?
+            let talk = new_talk(box_answers("stored"), 0)
+            defer std.sync.Shared.release_mutex(move talk)
+            assert contact_as(OWN_KEY, KEY, .Some(identity_of(KEY)), talk, .None)?.is_err()
+            assert save_paired_code(KEY)?.is_some() && talk.with_mutex { mut t => t.opened == 0 }
+        }
+    }
+}
+
+/// The code that saving a file for the device with the key `key` is refused with.
+priv fn save_paired_code(key: str) -> Option<Code>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    try {
+        let _ = save_for_guest("/desk", ends(OWN_KEY, key), "/f")?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+test "files are saved for a paired device only when its key is named" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        paired_desk()?
+        put_text("/f", "content")?
+        let by_name = try {
+            let _ = save("/desk", "box", "/f")?
+            false
+        } catch {
+            Problem { code, .. } => code == .NotEnrolled
+            _ => ?
+        }
+        assert by_name && save_paired_code(OTHER_KEY)? is .Some(.NotEnrolled)
+        assert list_entries("/desk", .Pinned)?.entries.is_empty()
+        assert save_paired_code(KEY)?.is_none() && list_entries("/desk", .Pinned)?.entries.len() == 1
+        assert list_entries("/desk", .Out)?.entries.len() == 1
+
+        let names = [p.name.clone() for p in paired_under("/desk", identity_of(OWN_KEY))?]
+        assert names.len() == 2 && names.contains("box") && names.contains("far")
+        assert paired_under("/desk", identity_of("NewKey"))?.is_empty()
+        put_text("/desk/pairs/far.json", "{")?
+        assert paired_under("/desk", identity_of(OWN_KEY))?.len() == 1
+        remove_peer("/desk", "box")?
+        assert save_paired_code(KEY)? is .Some(.NotEnrolled)
+        assert paired_under("/desk", identity_of(OWN_KEY))?.is_empty()
+    }
+    provide { std.sys.MemFs } {
+        old_desk()?
+        assert paired_under("/desk", identity_of(OWN_KEY))?.is_empty()
+    }
+}
+
+test "only a transport of the caller's own reaches a paired device" {
+    for transport in ["ssh", "local"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.SystemProcess, Report.Silent } {
+            old_desk()?
+            upgrade_home("/desk")?
+            let (mine, who) = (Identity { transport: transport.clone(), key: OWN_KEY }, Identity { transport: transport.clone(), key: KEY })
+            let card = Card { identity: who.clone(), ..box_card() }
+            save_pairing("/desk", mine, card, agree("box", card))?
+            provide { Transport.Processes(.Program("/no/such/program")) } {
+                let refused = try {
+                    let _ = contact_paired("/desk", Guest { mine, who }, "box")?
+                    false
+                } catch {
+                    Problem { .. } => true
+                    _ => ?
+                }
+                assert refused
+            }
+        }
+    }
+}
+
+/// What the steps of a contact are.
+@derive(Copy, Eq)
+priv enum Steps {
+    /// Calls of the transport.
+    Calls
+    /// Uses of the lock.
+    Locks
+    Events
+}
+
+/// Runs one contact with the turn at the step `at`, and checks what it left. Answers whether the contact
+/// was over before that.
+priv fn check_step(turn: Turn, last: str, steps: Steps, at: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, Problem } {
+    paired_desk()?
+    let talk = new_talk(box_answers(last), at)
+    defer std.sync.Shared.release_mutex(move talk)
+    let proved = Option<Identity>.Some(identity_of(KEY))
+    let r = match steps {
+        .Calls => provide { Report.Silent } { contact_box(proved, talk, .Some(turn))? }
+        .Locks => provide { TurnBeforeLock(at, turn), Report.Silent } { contact_box(proved, talk, .None)? }
+        .Events => provide { TurnAtEvent(at, turn) } { contact_box(proved, talk, .None)? }
+    }
+    let passed = !std.sys.Fs.exists(THEN)?
+    assert std.sys.Fs.list("/desk/tmp")?.is_empty() && talk.with_mutex { mut t => t.closed == 1 }
+    if passed || turn == .OtherRemoved || turn == .NothingAllowed || turn == .PairedAgain {
+        assert r.peers[0].outcome is .Finished
+        assert saved_now()? == if last == "failed" { "true false true" } else { "true true true" }
+    } else if turn == .Denied || turn == .PairedAgainDenied {
+        // The box's answer to what it already has is still kept. Nothing else is offered, asked or taken.
+        let (now, then) = (saved_now()?.split(" "), std.sys.Fs.read_text(THEN)?.split(" "))
+        assert now[0] == then[0] && now[2] == then[2]
+        let late = talk.with_mutex { mut t => std.text.from_utf8_lossy(t.late.view_of()) }
+        assert late.is_empty() || (late.lines().len() == 1 && late.contains(r#""op":"hello""#))
+    } else {
+        assert saved_now()? == std.sys.Fs.read_text(THEN)?
+        assert talk.with_mutex { mut t => t.late.is_empty() }
+    }
+    passed
+}
+
+/// Moves the turn on by one step until the contact is over first.
+priv fn check_every_step(turn: Turn, last: str, steps: Steps)
+    needs { std.sys.Random, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Problem } {
+    let at: u64 = 0
+    while !(provide { std.sys.MemFs, std.sys.Clock.Fixed } { check_step(turn, last, steps, at)? }) { at += 1 }
+    // Offering, the answer and the reply each use the lock, and the last two are also told.
+    assert at >= match steps {
+        .Calls => 16
+        .Locks => 3
+        .Events => 2
+    }
+}
+
+test "nothing is sent, saved or confirmed once a paired device was removed or has a new key" {
+    provide { std.sys.Random.Live } {
+        for last in ["stored", "refused", "failed"] { check_every_step(.Removed, last, .Calls)? }
+        check_every_step(.Rekeyed, "stored", .Calls)?
+    }
+}
+
+test "a removal just before the lock is taken still counts for a contact under way" {
+    provide { std.sys.Random.Live } {
+        for turn in [Turn.Removed, .Rekeyed] {
+            for last in ["stored", "refused", "failed"] { check_every_step(turn, last, .Locks)? }
+        }
+    }
+}
+
+test "a removal between saving something and the next message ends a contact" {
+    provide { std.sys.Random.Live } {
+        for turn in [Turn.Removed, .Rekeyed] { check_every_step(turn, "stored", .Events)? }
+    }
+}
+
+test "sending and collecting stop as soon as the device's own settings forbid them" {
+    provide { std.sys.Random.Live } {
+        for steps in [Steps.Calls, .Locks, .Events] { check_every_step(.Denied, "stored", steps)? }
+        // Pairing again with the same key does not bring back what was allowed before.
+        check_every_step(.PairedAgainDenied, "stored", .Calls)?
+    }
+}
+
+test "what does not end the pairing with this very key does not end a contact" {
+    provide { std.sys.Random.Live } {
+        for turn in [Turn.OtherRemoved, .NothingAllowed, .PairedAgain] { check_every_step(turn, "stored", .Calls)? }
+    }
+}
+
+/// Makes the waiting item an empty one. A box stores that as soon as it is offered.
+priv fn empty_item() needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let dir = item_dir("/desk", .Out, ITEM)
+    put_text("$dir/file/crash.log", "")?
+    let sha256 = std.enc.hex_32(std.crypto.sha256(b""))
+    put_text("$dir/item.json", std.json.encode(Item { size: 0, sha256, ..parse_item(SENT_TEXT)? }))?
+}
+
+test "an empty file that the box may have is never called waiting" {
+    // The same for an enrolled device, when contact is lost before it answers.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, Report.Silent } {
+        old_desk()?
+        empty_item()?
+        let talk = new_talk([hello_from(BOX)], 0)
+        defer std.sync.Shared.release_mutex(move talk)
+        let r = SyncReport {}
+        provide { ScriptedTransport(talk, .None, .None) } {
+            contact("/desk", open_home("/desk")?, ssh_route(true, true), 7, mut r)?
+        }
+        assert r.sent.len() == 1 && r.sent[0].outcome is .Unknown(.NoContact)
+    }
+    let at: u64 = 0
+    while !(provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, Report.Silent } {
+        paired_desk()?
+        empty_item()?
+        let talk = new_talk(box_answers("stored"), at)
+        defer std.sync.Shared.release_mutex(move talk)
+        let r = contact_box(.Some(identity_of(KEY)), talk, .Some(.Removed))?
+        let offered = talk.with_mutex { mut t => std.text.from_utf8_lossy(t.said.view_of()).contains(r#""op":"put""#) }
+        assert offered != (r.sent[0].outcome is .Waiting { .. })
+        assert offered != (item_state("/desk", parse_item(SENT_TEXT)?)? is .Waiting { .. })
+        !std.sys.Fs.exists(THEN)?
+    }) { at += 1 }
+    assert at > 5
+}
+
+test "a file is not saved for a device that was removed or denied while it was copied" {
+    for (turn, want) in [
+        (Turn.Removed, Option<Code>.Some(.NotEnrolled)), (.Rekeyed, .Some(.NotEnrolled)), (.Denied, .Some(.NotAllowed)),
+        (.PairedAgainDenied, .Some(.NotAllowed)), (.PairedAgain, .None), (.OtherRemoved, .None),
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            paired_desk()?
+            put_text("/f", "content")?
+            // The lock is first taken once the copy is complete.
+            let code = provide { TurnBeforeLock(0, turn) } { save_paired_code(KEY)? }
+            assert std.sys.Fs.exists(THEN)? && code == want
+            assert list_entries("/desk", .Pinned)?.entries.len() == if want.is_none() { 1 } else { 0 }
+            assert std.sys.Fs.list("/desk/tmp")?.is_empty()
+        }
+    }
+}
+
+// Files that are for one key
+
+priv fn init_as(home: str, id: str, name: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem } {
+    let device = init_home(home, name)?
+    put_text("$home/device.json", std.json.encode(Device { id: id.clone(), ..device }))?
+}
+
+/// Two paired devices, and a third that uses the ID and name of the second one without having its key.
+priv fn pair_beside_impostor() needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem } {
+    init_as("/a", DESK, "a")?
+    init_as("/b", BOX, "b")?
+    init_as("/fake", BOX, "b")?
+    for (here, there) in [("a", "b"), ("b", "a")] {
+        upgrade_home("/$here")?
+        let card = card_for("/$there", identity_of(there))?
+        save_pairing("/$here", identity_of(here), card, Consent { accept: true, collect: true, ..agree(there, card) })?
+    }
+    put_text("/f", "secret")?
+}
+
+/// The route to the other two is only as good as its login. It stands in for SSH.
+priv fn enrol_route(home: str, name: str, id: str, send: bool) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    save_peer(home, Peer { v: LAYOUT, name: name.clone(), id: id.clone(), transport: "memory", address: "x", send, back: true })?
+}
+
+priv fn holds_any(home: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    !list_entries(home, .In)?.entries.is_empty()
+}
+
+test "a file for a paired key goes to no other device with the same name and ID" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        pair_beside_impostor()?
+        // Enrolled before the file is saved, and again after, as a user who is taken in would.
+        enrol_route("/a", "b", BOX, true)?
+        let item = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        assert count_unsettled("/a", BOX)? == 0 && held_for("/a", BOX)? == 1
+        enrol_route("/a", "b", BOX, true)?
+        let all = connect_whole("/a", "/fake", .Sync)?
+        assert all.peers[0].outcome is .Finished && all.sent.is_empty()
+        let one = try connect_whole("/a", "/fake", .Deliver(item.id.clone()))
+        assert one is .Err(problem) && problem.code == .NotAllowed
+        assert !holds_any("/fake")? && item_state("/a", item)? is .Waiting { .. }
+
+        // An ordinary file still takes that way, and the paired device still gets its own.
+        let plain = save("/a", "b", "/f")?.item
+        assert connect_whole("/a", "/fake", .Sync)?.sent[0].item.id == plain.id
+        let r = meet("/a", "a", "/b", "b")?
+        assert r.sent.len() == 1 && r.sent[0].item.id == item.id && r.sent[0].outcome is .Delivered
+        assert find_received("/b", item.id)?.item.id == item.id && list_entries("/fake", .In)?.entries.len() == 1
+
+        // Nor can the impostor answer it, though it learned the ID.
+        let forged = Item {
+            id: REPLY, from: BOX, from_name: "b", to: DESK, to_name: "a", reply_to: .Some(item.id.clone()), ..item.clone()
+        }
+        std.sys.Fs.make_dir_all("/fake/out/$REPLY/file")?
+        put_text("/fake/out/$REPLY/file/f", "secret")?
+        put_text("/fake/out/$REPLY/item.json", std.json.encode(forged))?
+        let answer = connect_whole("/a", "/fake", .Sync)?
+        assert answer.replies.len() == 1 && answer.replies[0].outcome is .Failed { .. } && !holds_any("/a")?
+    }
+}
+
+test "an answer to a paired device is for its key alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        pair_beside_impostor()?
+        let item = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        let _ = meet("/a", "a", "/b", "b")?
+        let reply = save_reply("/b", item.id, "/f")?.item
+        // Someone with a login at the box who claims the desk's ID, and even has its item.
+        init_as("/desk", DESK, "a")?
+        enrol_route("/desk", "b", BOX, true)?
+        let taken = connect_whole("/desk", "/b", .Sync)?
+        assert taken.peers[0].outcome is .Finished && taken.replies.is_empty()
+        for op in ["get", "ack"] {
+            let script = new_script([hello_as(DESK), line(Ask { op: op.clone(), id: reply.id.clone() })], 9, .Nothing)
+            defer std.sync.Shared.release_mutex(move script)
+            provide { ScriptedConnection(script) } { let _: Option<()> = try serve("/b") }
+            assert !said(script).contains("secret") && !said(script).contains(r#""op":"ok""#)
+        }
+        assert item_state("/b", reply)? is .Waiting { .. }
+
+        let r = meet("/a", "a", "/b", "b")?
+        assert r.replies.len() == 1 && r.replies[0].outcome is .Received { .. }
+        assert item_state("/b", reply)? is .Delivered
+
+        // When it is not clear which key sent the item, there is no answer to it.
+        put_text("/b/in/${item.id}/pin.json", "{")?
+        let unclear = try {
+            let _ = save_reply("/b", item.id, "/f")?
+            false
+        } catch {
+            Problem { code, .. } => code == .Damaged
+            _ => ?
+        }
+        assert unclear && list_entries("/b", .Pinned)?.entries.len() == 1 && list_entries("/b", .Out)?.entries.is_empty()
+    }
+}
+
+/// What the box says to `pieces` from a desk that only claims its ID, as one with a login there could.
+priv fn say_unproved(pieces: Vec<Vec<u8>>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let all: Vec<Vec<u8>> = [hello_as(DESK)]
+    for p in pieces { all.push(p.clone()) }
+    let script = new_script(all, 0, .Nothing)
+    defer std.sync.Shared.release_mutex(move script)
+    provide { ScriptedConnection(script) } { let _: Option<()> = try serve("/box") }
+    ops_in(said(script))
+}
+
+/// The code that answering `ITEM` is refused with.
+priv fn answer_code() -> Option<Code>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    try {
+        let _ = save_reply("/box", ITEM, "/f")?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+test "an item that a paired device sent never passes for an ordinary one" {
+    let (list, put) = (line(Ask { op: "list" }), put_line(sample_item(ITEM, "a.log", b"")))
+    let dir = "/box/in/$ITEM"
+    // Losing any one file of it, or gaining the record of an ordinary one, leaves no answer to hand out.
+    for change in ["none", "no keys", "no record", "two records"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            paired_box(true, true)?
+            std.sys.Fs.remove_tree(item_dir("/box", .Out, REPLY))?
+            put_text("/f", "secret")?
+            assert say([put.clone()])? == "ready stored"
+            let names = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+            assert names.len() == 3 && names.contains("pin.json") && !names.contains("item.json")
+            match change {
+                "no keys" => std.sys.Fs.remove("$dir/pin.json")?,
+                "no record" => std.sys.Fs.remove("$dir/paired.json")?,
+                "two records" => std.sys.Fs.write("$dir/item.json", std.sys.Fs.read("$dir/paired.json")?)?,
+                _ => {}
+            }
+            assert answer_code()? == if change == "none" { .None } else { .Some(Code.Damaged) }
+            assert say_unproved([list.clone()]) == "end"
+            assert say([list.clone()])? == if change == "none" { "reply end" } else { "end" }
+            assert list_entries("/box", .Out)?.entries.is_empty()
+            // Without its keys the file is still here to read, and the sender can still settle it.
+            let whole = change == "none" || change == "no keys"
+            assert (find_code_received()? is .None) == whole
+            assert say([put.clone()])? == if whole { "stored" } else { "failed" }
+        }
+    }
+}
+
+priv fn find_code_received() -> Option<Code> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = find_received("/box", ITEM)?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+test "an item is stored once and stays what it first was, whichever way it comes again" {
+    let put = put_line(sample_item(ITEM, "a.log", b""))
+    let other = put_line(sample_item(ITEM, "b.log", b""))
+    for paired_first in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            paired_box(true, true)?
+            std.sys.Fs.remove_tree(item_dir("/box", .Out, REPLY))?
+            put_text("/f", "x")?
+            assert (if paired_first { say([put.clone()])? } else { say_unproved([put.clone()]) }) == "ready stored"
+            for _ in 0..2 {
+                assert say([put.clone()])? == "stored" && say_unproved([put.clone()]) == "stored"
+                assert say([other.clone()])? == "refused" && say_unproved([other.clone()]) == "refused"
+            }
+            assert inbox_names()? == "a.log" && std.sys.Fs.list("/box/tmp")?.is_empty()
+            assert std.sys.Fs.exists("/box/in/$ITEM/item.json")? == !paired_first
+            assert answer_code()?.is_none()
+            // An ordinary item is answered as before, for whoever has the ID.
+            assert say_unproved([line(Ask { op: "list" })]) == if paired_first { "end" } else { "reply end" }
+            assert say([line(Ask { op: "list" })])? == "reply end"
+        }
+    }
+}
+
+/// Pairs `/a` with the device in `/b` again, after either of them has changed its key.
+priv fn pair_anew(a_key: str, b_key: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    remove_peer("/a", "b")?
+    remove_peer("/b", "a")?
+    let (a, b) = (card_for("/a", identity_of(a_key))?, card_for("/b", identity_of(b_key))?)
+    save_pairing("/a", identity_of(a_key), b, Consent { accept: true, collect: true, ..agree("b", b) })?
+    save_pairing("/b", identity_of(b_key), a, Consent { accept: true, collect: true, ..agree("a", a) })?
+}
+
+test "files and answers for a paired key wait for that key, through removal and new keys" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        pair_beside_impostor()?
+        let first = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        let _ = meet("/a", "a", "/b", "b")?
+        let reply = save_reply("/b", first.id, "/f")?.item
+        let item = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        // The same devices under the same names and IDs. Each key on its own is enough to hold them back.
+        for (a_key, b_key) in [("a", "b2"), ("a2", "b"), ("a2", "b2")] {
+            pair_anew(a_key, b_key)?
+            let r = meet("/a", a_key, "/b", b_key)?
+            assert r.peers[0].outcome is .Finished && r.sent.is_empty() && r.replies.is_empty()
+            assert item_state("/a", item)? is .Waiting { .. } && item_state("/b", reply)? is .Waiting { .. }
+        }
+        pair_anew("a", "b")?
+        let r = meet("/a", "a", "/b", "b")?
+        assert r.sent.len() == 1 && r.sent[0].outcome is .Delivered
+        assert r.replies.len() == 1 && r.replies[0].outcome is .Received { .. }
+    }
+}
+
+test "without its exact keys on record, a file for a paired device goes nowhere" {
+    let good = ""
+    for change in ["none", "missing", "cut", "extra", "other item", "other key", "other own key", "other transport"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+            pair_beside_impostor()?
+            enrol_route("/a", "b", BOX, true)?
+            let item = save_for_guest("/a", ends("a", "b"), "/f")?.item
+            let path = "/a/pinned/${item.id}/pin.json"
+            good = std.sys.Fs.read_text(path)?
+            match change {
+                "none" => {}
+                "missing" => std.sys.Fs.remove(path)?,
+                "cut" => put_text(path, good[0..good.len() / 2])?,
+                "extra" => put_text(path, good.replace("{\"v\":1", "{\"limit\":1,\"v\":1"))?,
+                "other item" => put_text(path, good.replace(item.id, REPLY))?,
+                "other key" => put_text(path, good.replace("\"key\":\"b\"", "\"key\":\"c\""))?,
+                "other own key" => put_text(path, good.replace("\"key\":\"a\"", "\"key\":\"c\""))?,
+                _ => put_text(path, good.replace("example.link", "example.other"))?,
+            }
+            assert change == "none" || change == "missing" || std.sys.Fs.read_text(path)? != good
+            let r = meet("/a", "a", "/b", "b")?
+            assert holds_any("/b")? == (change == "none") && r.sent.len() == if change == "none" { 1 } else { 0 }
+            let _ = connect_whole("/a", "/fake", .Sync)?
+            assert !holds_any("/fake")?
+            // A record that cannot be used is damage to show, and one for another key is not.
+            let unusable = change == "missing" || change == "cut" || change == "extra" || change == "other item"
+            assert (r.damaged.len() == 1) == unusable
+            assert (list_entries("/a", .Pinned)?.damaged.len() == 1) == unusable
+        }
+    }
+}
+
+test "a lost receipt for a paired file is settled by a retry, and never by another key" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, Report.Silent, std.tasks.PoolTasks } {
+        paired_desk()?
+        put_text("/f", "content")?
+        let item = save_for_guest("/desk", ends(OWN_KEY, KEY), "/f")?.item
+        // The first item is in the way of this one.
+        save_receipt("/desk", ITEM, true, "")?
+        let lost = new_talk([hello_from(BOX), reply_line(Answer { op: "ready", id: item.id.clone() })], 0)
+        defer std.sync.Shared.release_mutex(move lost)
+        assert contact_box(.Some(identity_of(KEY)), lost, .None)?.sent[0].outcome is .Unknown(.NoContact)
+        assert item_state("/desk", item)? is .Unknown { .. }
+
+        let stored: Vec<Vec<u8>> = [hello_from(BOX), reply_line(Answer { op: "stored", id: item.id.clone() }), reply_line(Answer { op: "end" })]
+        let card = Card { identity: identity_of(OTHER_KEY), ..box_card() }
+        remove_peer("/desk", "box")?
+        save_pairing("/desk", identity_of(OWN_KEY), card, agree("box", card))?
+        let other = new_talk(stored, 0)
+        defer std.sync.Shared.release_mutex(move other)
+        let r = contact_as(OWN_KEY, OTHER_KEY, .Some(identity_of(OTHER_KEY)), other, .None)?
+        assert r is .Ok(report) && report.sent.is_empty()
+        assert !other.with_mutex({ mut t => std.text.from_utf8_lossy(t.said.view_of()) }).contains(item.id)
+        assert item_state("/desk", item)? is .Unknown { .. }
+
+        remove_peer("/desk", "box")?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        let again = new_talk(stored, 0)
+        defer std.sync.Shared.release_mutex(move again)
+        assert contact_box(.Some(identity_of(KEY)), again, .None)?.sent[0].outcome is .Delivered
+        assert item_state("/desk", item)? is .Delivered
+    }
+}
