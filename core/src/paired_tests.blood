@@ -91,7 +91,7 @@ test "two paired devices send and reply in both directions, and nothing is enrol
             assert again.peers[0].outcome is .Finished && again.sent.is_empty() && again.replies.is_empty()
         }
         for home in ["/a", "/b"] {
-            assert count_whole(home, .In)? == 2 && count_whole(home, .Out)? == 2 && list_peers(home)?.is_empty()
+            assert count_whole(home, .In)? == 2 && count_whole(home, .Pinned)? == 2 && list_peers(home)?.is_empty()
         }
     }
 }
@@ -385,8 +385,9 @@ test "files are saved for a paired device only when its key is named" {
             _ => ?
         }
         assert by_name && save_paired_code(OTHER_KEY)? is .Some(.NotEnrolled)
+        assert list_entries("/desk", .Pinned)?.entries.is_empty()
+        assert save_paired_code(KEY)?.is_none() && list_entries("/desk", .Pinned)?.entries.len() == 1
         assert list_entries("/desk", .Out)?.entries.len() == 1
-        assert save_paired_code(KEY)?.is_none() && list_entries("/desk", .Out)?.entries.len() == 2
 
         let names = [p.name.clone() for p in paired_under("/desk", identity_of(OWN_KEY))?]
         assert names.len() == 2 && names.contains("box") && names.contains("far")
@@ -562,62 +563,200 @@ test "a file is not saved for a device that was removed or denied while it was c
             // The lock is first taken once the copy is complete.
             let code = provide { TurnBeforeLock(0, turn) } { save_paired_code(KEY)? }
             assert std.sys.Fs.exists(THEN)? && code == want
-            assert list_entries("/desk", .Out)?.entries.len() == if want.is_none() { 2 } else { 1 }
+            assert list_entries("/desk", .Pinned)?.entries.len() == if want.is_none() { 1 } else { 0 }
             assert std.sys.Fs.list("/desk/tmp")?.is_empty()
         }
     }
 }
 
-/// Answers for any enrolled device, and counts how often one is contacted.
-layer CountedRoute(opened: view Mutex<u64>): Transport {
-    fn check(peer: Peer) fails { Problem } {}
-    fn open(peer: Peer) fails { Lost } {
-        opened.with { mut n => n += 1 }
-        fail Lost { reason: "no route" }
-    }
-    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } { 0 }
-    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } { 0 }
-    fn close() {}
+// Files that are for one key
+
+priv fn init_as(home: str, id: str, name: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem } {
+    let device = init_home(home, name)?
+    put_text("$home/device.json", std.json.encode(Device { id: id.clone(), ..device }))?
 }
 
-priv fn drop_count(move opened: Mutex<u64>) { let _ = Mutex.into_inner(move opened) }
+/// Two paired devices, and a third that uses the ID and name of the second one without having its key.
+priv fn pair_beside_impostor() needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem } {
+    init_as("/a", DESK, "a")?
+    init_as("/b", BOX, "b")?
+    init_as("/fake", BOX, "b")?
+    for (here, there) in [("a", "b"), ("b", "a")] {
+        upgrade_home("/$here")?
+        let card = card_for("/$there", identity_of(there))?
+        save_pairing("/$here", identity_of(here), card, Consent { accept: true, collect: true, ..agree(there, card) })?
+    }
+    put_text("/f", "secret")?
+}
 
-test "a saved file is for the device, by any route its user enrolled and allowed, and no other" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, Report.Silent } {
+/// The route to the other two is only as good as its login. It stands in for SSH.
+priv fn enrol_route(home: str, name: str, id: str, send: bool) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    save_peer(home, Peer { v: LAYOUT, name: name.clone(), id: id.clone(), transport: "memory", address: "x", send, back: true })?
+}
+
+priv fn holds_any(home: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    !list_entries(home, .In)?.entries.is_empty()
+}
+
+test "a file for a paired key goes to no other device with the same name and ID" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        pair_beside_impostor()?
+        // Enrolled before the file is saved, and again after, as a user who is taken in would.
+        enrol_route("/a", "b", BOX, true)?
+        let item = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        assert count_unsettled("/a", BOX)? == 0 && held_for("/a", BOX)? == 1
+        enrol_route("/a", "b", BOX, true)?
+        let all = connect_whole("/a", "/fake", .Sync)?
+        assert all.peers[0].outcome is .Finished && all.sent.is_empty()
+        let one = try connect_whole("/a", "/fake", .Deliver(item.id.clone()))
+        assert one is .Err(problem) && problem.code == .NotAllowed
+        assert !holds_any("/fake")? && item_state("/a", item)? is .Waiting { .. }
+
+        // An ordinary file still takes that way, and the paired device still gets its own.
+        let plain = save("/a", "b", "/f")?.item
+        assert connect_whole("/a", "/fake", .Sync)?.sent[0].item.id == plain.id
+        let r = meet("/a", "a", "/b", "b")?
+        assert r.sent.len() == 1 && r.sent[0].item.id == item.id && r.sent[0].outcome is .Delivered
+        assert find_received("/b", item.id)?.item.id == item.id && list_entries("/fake", .In)?.entries.len() == 1
+
+        // Nor can the impostor answer it, though it learned the ID.
+        let forged = Item {
+            id: REPLY, from: BOX, from_name: "b", to: DESK, to_name: "a", reply_to: .Some(item.id.clone()), ..item.clone()
+        }
+        std.sys.Fs.make_dir_all("/fake/out/$REPLY/file")?
+        put_text("/fake/out/$REPLY/file/f", "secret")?
+        put_text("/fake/out/$REPLY/item.json", std.json.encode(forged))?
+        let answer = connect_whole("/a", "/fake", .Sync)?
+        assert answer.replies.len() == 1 && answer.replies[0].outcome is .Failed { .. } && !holds_any("/a")?
+    }
+}
+
+test "an answer to a paired device is for its key alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        pair_beside_impostor()?
+        let item = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        let _ = meet("/a", "a", "/b", "b")?
+        let reply = save_reply("/b", item.id, "/f")?.item
+        // Someone with a login at the box who claims the desk's ID, and even has its item.
+        init_as("/desk", DESK, "a")?
+        enrol_route("/desk", "b", BOX, true)?
+        let taken = connect_whole("/desk", "/b", .Sync)?
+        assert taken.peers[0].outcome is .Finished && taken.replies.is_empty()
+        for op in ["get", "ack"] {
+            let script = new_script([hello_as(DESK), line(Ask { op: op.clone(), id: reply.id.clone() })], 9, .Nothing)
+            defer std.sync.Shared.release_mutex(move script)
+            provide { ScriptedConnection(script) } { let _: Option<()> = try serve("/b") }
+            assert !said(script).contains("secret") && !said(script).contains(r#""op":"ok""#)
+        }
+        assert item_state("/b", reply)? is .Waiting { .. }
+
+        let r = meet("/a", "a", "/b", "b")?
+        assert r.replies.len() == 1 && r.replies[0].outcome is .Received { .. }
+        assert item_state("/b", reply)? is .Delivered
+
+        // When it is not clear which key sent the item, there is no answer to it.
+        put_text("/b/in/${item.id}/pin.json", "{")?
+        let unclear = try {
+            let _ = save_reply("/b", item.id, "/f")?
+            false
+        } catch {
+            Problem { code, .. } => code == .Damaged
+            _ => ?
+        }
+        assert unclear && list_entries("/b", .Pinned)?.entries.len() == 1 && list_entries("/b", .Out)?.entries.is_empty()
+    }
+}
+
+/// Pairs `/a` with the device in `/b` again, after either of them has changed its key.
+priv fn pair_anew(a_key: str, b_key: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    remove_peer("/a", "b")?
+    remove_peer("/b", "a")?
+    let (a, b) = (card_for("/a", identity_of(a_key))?, card_for("/b", identity_of(b_key))?)
+    save_pairing("/a", identity_of(a_key), b, Consent { accept: true, collect: true, ..agree("b", b) })?
+    save_pairing("/b", identity_of(b_key), a, Consent { accept: true, collect: true, ..agree("a", a) })?
+}
+
+test "files and answers for a paired key wait for that key, through removal and new keys" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        pair_beside_impostor()?
+        let first = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        let _ = meet("/a", "a", "/b", "b")?
+        let reply = save_reply("/b", first.id, "/f")?.item
+        let item = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        // The same devices under the same names and IDs. Each key on its own is enough to hold them back.
+        for (a_key, b_key) in [("a", "b2"), ("a2", "b"), ("a2", "b2")] {
+            pair_anew(a_key, b_key)?
+            let r = meet("/a", a_key, "/b", b_key)?
+            assert r.peers[0].outcome is .Finished && r.sent.is_empty() && r.replies.is_empty()
+            assert item_state("/a", item)? is .Waiting { .. } && item_state("/b", reply)? is .Waiting { .. }
+        }
+        pair_anew("a", "b")?
+        let r = meet("/a", "a", "/b", "b")?
+        assert r.sent.len() == 1 && r.sent[0].outcome is .Delivered
+        assert r.replies.len() == 1 && r.replies[0].outcome is .Received { .. }
+    }
+}
+
+test "without its exact keys on record, a file for a paired device goes nowhere" {
+    let good = ""
+    for change in ["none", "missing", "cut", "extra", "other item", "other key", "other own key", "other transport"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+            pair_beside_impostor()?
+            enrol_route("/a", "b", BOX, true)?
+            let item = save_for_guest("/a", ends("a", "b"), "/f")?.item
+            let path = "/a/pinned/${item.id}/pin.json"
+            good = std.sys.Fs.read_text(path)?
+            match change {
+                "none" => {}
+                "missing" => std.sys.Fs.remove(path)?,
+                "cut" => put_text(path, good[0..good.len() / 2])?,
+                "extra" => put_text(path, good.replace("{\"v\":1", "{\"limit\":1,\"v\":1"))?,
+                "other item" => put_text(path, good.replace(item.id, REPLY))?,
+                "other key" => put_text(path, good.replace("\"key\":\"b\"", "\"key\":\"c\""))?,
+                "other own key" => put_text(path, good.replace("\"key\":\"a\"", "\"key\":\"c\""))?,
+                _ => put_text(path, good.replace("example.link", "example.other"))?,
+            }
+            assert change == "none" || change == "missing" || std.sys.Fs.read_text(path)? != good
+            let r = meet("/a", "a", "/b", "b")?
+            assert holds_any("/b")? == (change == "none") && r.sent.len() == if change == "none" { 1 } else { 0 }
+            let _ = connect_whole("/a", "/fake", .Sync)?
+            assert !holds_any("/fake")?
+            // A record that cannot be used is damage to show, and one for another key is not.
+            let unusable = change == "missing" || change == "cut" || change == "extra" || change == "other item"
+            assert (r.damaged.len() == 1) == unusable
+            assert (list_entries("/a", .Pinned)?.damaged.len() == 1) == unusable
+        }
+    }
+}
+
+test "a lost receipt for a paired file is settled by a retry, and never by another key" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, Report.Silent, std.tasks.PoolTasks } {
         paired_desk()?
         put_text("/f", "content")?
         let item = save_for_guest("/desk", ends(OWN_KEY, KEY), "/f")?.item
-        let opened: Mutex<u64> = Mutex.new(0)
-        defer drop_count(move opened)
-        provide { CountedRoute(opened) } {
-            // Being paired is no route, and saving a file made none.
-            let alone = sync_all_over("/desk")?
-            assert alone.peers.is_empty() && alone.sent.len() == 2 && list_peers("/desk")?.is_empty()
-            assert alone.sent.all({ s => s.outcome is .Waiting(.NotEnrolled) })
-            assert deliver_over("/desk", item.id)?.sent[0].outcome is .Waiting(.NotEnrolled)
-            assert opened.with({ mut n => n }) == 0
+        // The first item is in the way of this one.
+        save_receipt("/desk", ITEM, true, "")?
+        let lost = new_talk([hello_from(BOX), reply_line(Answer { op: "ready", id: item.id.clone() })], 0)
+        defer std.sync.Shared.release_mutex(move lost)
+        assert contact_box(.Some(identity_of(KEY)), lost, .None)?.sent[0].outcome is .Unknown(.NoContact)
+        assert item_state("/desk", item)? is .Unknown { .. }
 
-            // Whoever enrols the device is told what is held for it, and cannot do so under another name.
-            assert count_unsettled("/desk", BOX)? == 2 && held_for("/desk", BOX)? == 2
-            for peer in [Peer { name: "other", ..ssh_route(true, true) }, Peer { id: REPLY, ..ssh_route(true, true) }] {
-                let refused = try {
-                    save_peer("/desk", peer)?
-                    false
-                } catch {
-                    Problem { code, .. } => code == .Conflict
-                    _ => ?
-                }
-                assert refused
-            }
+        let stored: Vec<Vec<u8>> = [hello_from(BOX), reply_line(Answer { op: "stored", id: item.id.clone() }), reply_line(Answer { op: "end" })]
+        let card = Card { identity: identity_of(OTHER_KEY), ..box_card() }
+        remove_peer("/desk", "box")?
+        save_pairing("/desk", identity_of(OWN_KEY), card, agree("box", card))?
+        let other = new_talk(stored, 0)
+        defer std.sync.Shared.release_mutex(move other)
+        let r = contact_as(OWN_KEY, OTHER_KEY, .Some(identity_of(OTHER_KEY)), other, .None)?
+        assert r is .Ok(report) && report.sent.is_empty()
+        assert !other.with_mutex({ mut t => std.text.from_utf8_lossy(t.said.view_of()) }).contains(item.id)
+        assert item_state("/desk", item)? is .Unknown { .. }
 
-            // A route that may not be used for sending holds it too, and one that may takes it.
-            save_peer("/desk", ssh_route(false, false))?
-            assert sync_all_over("/desk")?.sent.all({ s => s.outcome is .Waiting(.NotAllowed) })
-            assert deliver_over("/desk", item.id)?.sent[0].outcome is .Waiting(.NotAllowed)
-            assert opened.with({ mut n => n }) == 0
-            save_peer("/desk", ssh_route(true, false))?
-            assert deliver_over("/desk", item.id)?.sent[0].outcome is .Waiting(.NoContact)
-            assert opened.with({ mut n => n }) == 1
-        }
+        remove_peer("/desk", "box")?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        let again = new_talk(stored, 0)
+        defer std.sync.Shared.release_mutex(move again)
+        assert contact_box(.Some(identity_of(KEY)), again, .None)?.sent[0].outcome is .Delivered
+        assert item_state("/desk", item)? is .Delivered
     }
 }

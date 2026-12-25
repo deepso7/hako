@@ -65,6 +65,62 @@ priv struct Guest {
     who: Identity
 }
 
+/// Saved with an item: the two keys of the only connection that may take it, or that brought it. It names
+/// the item, so that it counts for no other one.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Pin {
+    v: u64
+    item: str
+    mine: Identity
+    who: Identity
+}
+
+/// Adds a pin to a stage, for `finish_stage` to flush.
+priv fn write_pin(dir: str, id: str, keys: Guest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pin = Pin { v: LAYOUT, item: id.clone(), mine: keys.mine.clone(), who: keys.who.clone() }
+    write_new("$dir/pin.json", std.json.encode(pin))?
+}
+
+/// The keys saved with an item. Fails on a pin that is not understood, which is not the same as none.
+priv fn read_pin(home: str, side: Side, id: str) -> Option<Guest>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let .Some(text) = read_record("${item_dir(home, side, id)}/pin.json")? else { return .None }
+    let pin = try {
+        std.json.decode<Pin>(text)?
+    } catch {
+        std.json.Bad { .. } => fail Problem { code: .Damaged, text: "the keys it is for are damaged" }
+    }
+    if pin.v != LAYOUT || pin.item != id || !is_identity(pin.mine) || !is_identity(pin.who) {
+        fail Problem { code: .Damaged, text: "the keys it is for are damaged" }
+    }
+    .Some(Guest { mine: pin.mine.clone(), who: pin.who.clone() })
+}
+
+/// Whether the connection `guest` may take the item `id` that this device keeps in `side`. Only pinned
+/// ones ask for keys, and then both have to be exactly those.
+priv fn may_take(home: str, side: Side, id: str, guest: Option<Guest>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if side != .Pinned { return true }
+    let .Some(g) = guest else { return false }
+    let .Some(pin) = read_pin(home, side, id)? else { return false }
+    is_same(pin.mine, g.mine) && is_same(pin.who, g.who)
+}
+
+/// The items that the connection `guest` may take. A pinned one that cannot be read is for nobody.
+priv fn takeable(home: str, guest: Option<Guest>) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = list_entries(home, .Out)?.entries
+    if guest.is_none() { return out }
+    for e in list_entries(home, .Pinned)?.entries {
+        let allowed = try { may_take(home, .Pinned, e.item.id, guest)? } catch {
+            Problem { .. } => false
+            _ => ?
+        }
+        if allowed { out.push(e.clone()) }
+    }
+    out
+}
+
 /// What a caller asks to do.
 @derive(Copy, Eq)
 pub enum Scope {
@@ -300,11 +356,14 @@ priv fn name_of(home: str, id: str, claimed: str) -> str needs { std.sys.Fs } {
 priv fn held_for(home: str, id: str) -> u64
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let count: u64 = 0
-    for e in list_entries(home, .Out)?.entries {
-        if e.item.to != id { continue }
-        match item_state(home, e.item)? {
-            .Delivered | .Refused { .. } => {}
-            _ => count += 1
+    // Those for another key are counted too, because pairing with that key would release them.
+    for side in [Side.Out, .Pinned] {
+        for e in list_entries(home, side)?.entries {
+            if e.item.to != id { continue }
+            match item_state(home, e.item)? {
+                .Delivered | .Refused { .. } => {}
+                _ => count += 1
+            }
         }
     }
     count

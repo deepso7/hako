@@ -46,8 +46,9 @@ pub fn list_paired(home: str, mine: Identity) -> Vec<Pairing>
 /// As `save`, for the paired device with the key `remote`, which need not be enrolled. `save` never
 /// does this by itself. If the device is enrolled too and may not be sent to, that holds here as well.
 ///
-/// The key decides which device the file is for, not how it travels. If the device is enrolled too, `deliver`
-/// and `sync_all` can send the file that way, and then that connection has to prove who answers.
+/// The file is for exactly these two keys, for good. Only `sync_paired_over` sends it, over a connection
+/// that proved them. `deliver` refuses it, and `sync_all` passes over it, also for an enrolled device with
+/// the same name and ID. After a removal or a new key it waits, until the same two keys are paired again.
 pub fn save_paired(home: str, mine: Identity, remote: Identity, path: str) -> Entry
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Problem } {
     save_for_guest(home, Guest { mine: mine.clone(), who: remote.clone() }, path)?
