@@ -129,6 +129,149 @@ test "a stranger that keeps calling gets nothing, does not hold up two running d
     }
 }
 
+/// Whether something is being received at `home`.
+priv fn has_stage(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..200 {
+        if !std.sys.Fs.list("$home/tmp")?.is_empty() { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Asks the program to stop, and answers its exit code and how long that took.
+priv fn stop(mut c: std.sys.IoChild) -> (u64, u64)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let since = std.sys.Clock.now()
+    std.sys.Process.kill(c.pid().to_u64(), 15)?
+    let exit = c.wait_within(20 * SECOND)?
+    (if exit is .Some(.Code(n)) { n.to_u64() } else { 999 }, std.sys.Clock.now() - since)
+}
+
+/// Both devices, set up and paired with each other.
+priv fn two_paired(root: str) -> (Side, Side)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, hako.Problem } {
+    let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+    assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+    assert run_paired(box.home, pair_args("${desk.home}.card", "desk", desk.id, desk.key))?.code == 0
+    (desk, box)
+}
+
+/// Holds the lock of `held` until `then` is done.
+priv fn while_locked(held: str, then: () -> () fails E) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let lock = std.sys.Fs.open("$held/lock", .Read)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    then()?
+}
+
+test "a program that waits for the folder's lock still stops, whether it sends or answers" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = two_paired(root)?
+            let (at, box_at) = (free_address()?, free_address()?)
+            let file = "$root/file"
+            std.sys.Fs.write(file, b"file")?
+            queue(desk.home, file, "box")?
+            while_locked(desk.home) {
+                let b = start(box, box_at, "desk", at)?
+                defer std.sys.IoChild.abort(move b)
+                let a = start(desk, at, "box", box_at)?
+                defer std.sys.IoChild.abort(move a)
+                // The box has said that it is ready, and the desk may not note that it offers the file.
+                assert has_stage(box.home)?
+                let (code, took) = stop(mut a)?
+                assert code == 0 && took > 5 * SECOND && took < 15 * SECOND
+            }?
+            for stage in std.sys.Fs.list("${box.home}/tmp")? { std.sys.Fs.remove_tree("${box.home}/tmp/${stage.name}")? }
+            let a = start(desk, at, "box", box_at)?
+            defer std.sys.IoChild.abort(move a)
+            while_locked(box.home) {
+                let b = std.sys.spawn_io(paired_command(box.home, ["serve", "--listen", box_at.clone()]), std.sys.SpawnOptions.piped())?
+                defer std.sys.IoChild.abort(move b)
+                queue(desk.home, file, "box")?
+                assert has_stage(box.home)?
+                let (code, took) = stop(mut b)?
+                assert code == 0 && took > 5 * SECOND && took < 15 * SECOND
+            }?
+            assert count(box.home, .In)? == 0
+            // Nothing is lost, and without anything in the way it stops at once.
+            let b = start(box, box_at, "desk", at)?
+            defer std.sys.IoChild.abort(move b)
+            queue(desk.home, file, "box")?
+            assert holds(box.home, 3)? && is_settled(desk.home, 3)?
+            let (code, took) = stop(mut a)?
+            assert code == 0 && took < 5 * SECOND
+        }?
+    }
+}
+
+/// Delivers one file from the desk to the box, and waits until a call is news again. Answers its ID.
+priv fn deliver_one(desk: Side, box: Side, file: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    queue(desk.home, file, "box")?
+    assert holds(box.home, 1)?
+    std.sys.Clock.sleep(std.time.nanos(ECHO_NS + 2 * SECOND))
+    hako.list_entries(box.home, .In)?.entries[0].item.id.clone()
+}
+
+test "pairing again and new settings count at once, however long the wait was" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = two_paired(root)?
+            let (at, box_at) = (free_address()?, free_address()?)
+            let file = "$root/file"
+            std.sys.Fs.write(file, b"file")?
+            let b = start(box, box_at, "desk", at)?
+            defer std.sys.IoChild.abort(move b)
+            let a = start(desk, at, "box", box_at)?
+            defer std.sys.IoChild.abort(move a)
+            let id = deliver_one(desk, box, file)?
+
+            hako.remove_peer(desk.home, "box")?
+            std.sys.Clock.sleep(std.time.nanos(3 * SECOND))
+            let _ = hako.save_reply(box.home, id, file)?
+            std.sys.Clock.sleep(std.time.nanos(3 * SECOND))
+            assert count(desk.home, .In)? == 0
+            assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+            assert holds(desk.home, 1)?
+
+            // Also enrolled, which may forbid what the pairing allows.
+            let peer = hako.Peer {
+                v: hako.LAYOUT, name: "box", id: box.id.clone(), transport: "local", address: "$root/none", send: true, back: false,
+            }
+            hako.save_peer(desk.home, peer)?
+            std.sys.Clock.sleep(std.time.nanos(ECHO_NS + 2 * SECOND))
+            let _ = hako.save_reply(box.home, id, file)?
+            std.sys.Clock.sleep(std.time.nanos(3 * SECOND))
+            assert count(desk.home, .In)? == 1
+            hako.save_peer(desk.home, hako.Peer { back: true, ..peer.clone() })?
+            assert holds(desk.home, 2)?
+        }?
+    }
+}
+
+test "a damaged file that was never offered does not hold up replies" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = two_paired(root)?
+            let (at, box_at) = (free_address()?, free_address()?)
+            let file = "$root/file"
+            std.sys.Fs.write(file, b"file")?
+            queue(desk.home, file, "box")?
+            let bad = hako.find_sent(desk.home, sent_ids(desk.home)?[0])?.item
+            std.sys.Fs.write(hako.item_file(desk.home, .Pinned, bad), b"cut")?
+            let b = start(box, box_at, "desk", at)?
+            defer std.sys.IoChild.abort(move b)
+            let a = start(desk, at, "box", box_at)?
+            defer std.sys.IoChild.abort(move a)
+            let id = deliver_one(desk, box, file)?
+            let _ = hako.save_reply(box.home, id, file)?
+            assert holds(desk.home, 1)? && is_settled(box.home, 1)?
+            assert hako.read_receipt(desk.home, bad.id)?.is_none() && !was_offered(desk.home, bad.id)
+        }?
+    }
+}
+
 test "running starts only with paired devices at private addresses" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakop2p") { root =>
@@ -157,4 +300,33 @@ test "contact that keeps failing is tried less and less often, up to the longest
     assert after(pace, 30, .Unreached) == 60 && after(pace, 60, .Badly) == 120
     assert after(pace, 120, .Badly) == 200 && after(pace, 200, .Unreached) == 200
     assert after(pace, 200, .Well) == 30
+}
+
+/// A report about a contact that ended like `outcome`, with an item that could not be sent.
+priv fn report_of(move outcome: hako.PeerOutcome, item: hako.Item) -> hako.SyncReport {
+    let r = hako.SyncReport {}
+    r.peers.push(hako.PeerReport { name: "box", id: item.to.clone(), outcome })
+    r.sent.push(hako.SentReport { item: item.clone(), outcome: .LocalFailure("the saved copy is damaged") })
+    r
+}
+
+test "only what may have left this device slows contact down, and only contact is called that" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, _) = two_paired(root)?
+            std.sys.Fs.write("$root/file", b"file")?
+            queue(desk.home, "$root/file", "box")?
+            let item = hako.find_sent(desk.home, sent_ids(desk.home)?[0])?.item
+            let (lines, went) = sum_up(desk.home, report_of(move .Finished, item))
+            assert went == .Well && lines.len() == 2 && lines[0] == "in contact with box"
+            assert sum_up(desk.home, report_of(move .NoContact(.Unreachable { reason: "" }), item)).1 == .Unreached
+            let (quiet, still) = sum_up(desk.home, report_of(move .NotContacted, item))
+            assert still == .Well && quiet.len() == 1 && !quiet[0].contains("in contact")
+
+            let _ = hako.note_attempt(desk.home, item.id, true, "")?
+            for outcome in [hako.PeerOutcome.Finished, .NoContact(.Unreachable { reason: "" })] {
+                assert sum_up(desk.home, report_of(move outcome.clone(), item)).1 == .Badly
+            }
+        }?
+    }
 }

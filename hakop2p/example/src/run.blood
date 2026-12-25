@@ -83,8 +83,8 @@ priv fn keep_contact(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route,
     let before: Vec<str> = []
     let retry = pace.every
     while !std.tasks.scope_cancelled() {
-        // Before the contact, so that a file saved while it goes on is noticed after it.
-        let (saved, began) = (outbox_mark(home), std.sys.Clock.now())
+        // Before the contact, so that a change while it goes on is noticed after it.
+        let (saved, settings, began) = (outbox_mark(home), settings_mark(home), std.sys.Clock.now())
         let (lines, went, key) = contact_once(node, home, route)
         if std.tasks.scope_cancelled() { return }
         // Lasting trouble is told once.
@@ -98,22 +98,28 @@ priv fn keep_contact(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route,
             .Badly => .None
         }
         try {
-            rest(home, key, heard, saved, news_from, wait * SECOND)?
+            rest(home, key, heard, saved, settings, news_from, wait * SECOND)?
         } catch {
             std.tasks.Cancelled { .. } => return
         }
+        // What failed under the old settings says nothing about the new ones.
+        if settings_mark(home) != settings { retry = pace.every }
     }
 }
 
-/// Waits for `wait_ns`, or until something was saved in the folder or the device called after `news_from`.
-priv fn rest(home: str, key: str, heard: Mutex<Vec<Heard>>, saved: (i64, i64), news_from: Option<u64>, wait_ns: u64)
+/// Waits for `wait_ns`, or until something was saved in the folder, a device was paired, enrolled or removed, or
+/// this one called after `news_from`.
+priv fn rest(
+    home: str, key: str, heard: Mutex<Vec<Heard>>, saved: (i64, i64), settings: (i64, i64), news_from: Option<u64>,
+    wait_ns: u64,
+)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     let left = wait_ns
     while left > 0 {
         let nap = std.num.min(left, LOOK_NS)
         std.tasks.sleep(std.time.nanos(nap))?
         left -= nap
-        if outbox_mark(home) != saved { return }
+        if outbox_mark(home) != saved || settings_mark(home) != settings { return }
         if news_from is .Some(from) && heard.with({ mut h => h.any({ c => c.key == key && c.at >= from }) }) { return }
     }
 }
@@ -121,6 +127,9 @@ priv fn rest(home: str, key: str, heard: Mutex<Vec<Heard>>, saved: (i64, i64), n
 /// Changes when an item or reply is saved in the folder, by any program, and not when one is delivered. What is
 /// for one paired key may be kept in `pinned`, which is made with the first such item.
 priv fn outbox_mark(home: str) -> (i64, i64) needs { std.sys.Fs } { (changed_at("$home/out"), changed_at("$home/pinned")) }
+
+/// Changes when a device is paired, enrolled or removed, or what it may do changes. A contact never does that.
+priv fn settings_mark(home: str) -> (i64, i64) needs { std.sys.Fs } { (changed_at("$home/pairs"), changed_at("$home/peers")) }
 
 priv fn changed_at(dir: str) -> i64 needs { std.sys.Fs } {
     try { std.sys.Fs.stat(dir)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
@@ -141,7 +150,7 @@ priv fn contact_once(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route)
     try {
         let remote = find_paired(home, hakop2p.node_identity(node), route.name)?
         let report = provide { hako.Report.Silent } { hakop2p.sync_with(node, home, remote, route.at)? }
-        let (lines, went) = sum_up(report)
+        let (lines, went) = sum_up(home, report)
         (lines, went, remote.key.clone())
     } catch {
         hako.Problem { text, .. } => (["${route.name}: $text"], .Badly, "")
@@ -149,7 +158,18 @@ priv fn contact_once(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route)
     }
 }
 
-priv fn sum_up(r: hako.SyncReport) -> (Vec<str>, Went) {
+/// Whether content of the item may have left this device. A state that cannot be read keeps an item from being
+/// sent at all.
+priv fn was_offered(home: str, id: str) -> bool needs { std.sys.Fs } {
+    try {
+        hako.read_attempt(home, id)? is .Some(a) && a.offered
+    } catch {
+        hako.Problem { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn sum_up(home: str, r: hako.SyncReport) -> (Vec<str>, Went) needs { std.sys.Fs } {
     let (lines, went): (Vec<str>, Went) = ([], .Well)
     for p in r.peers {
         match p.outcome {
@@ -157,7 +177,10 @@ priv fn sum_up(r: hako.SyncReport) -> (Vec<str>, Went) {
                 lines.push(trouble.text(p.name))
                 went = if trouble is .Unreachable { .. } { .Unreached } else { .Badly }
             }
-            _ => lines.push("in contact with ${p.name}")
+            .Finished => lines.push("in contact with ${p.name}")
+            // There was nothing to say to it, or nothing that is allowed.
+            .NotContacted => {}
+            .BadRecord(why) => lines.push("${p.name}: $why")
         }
         if p.collect_refused is .Some(why) { lines.push("${p.name} does not let its replies be collected: $why") }
     }
@@ -168,7 +191,8 @@ priv fn sum_up(r: hako.SyncReport) -> (Vec<str>, Went) {
             .Refused(why) => lines.push("$to refused $what: $why")
             .LocalFailure(why) => {
                 lines.push("trouble with $what on this device: $why")
-                went = .Badly
+                // One that never left costs nothing to try again, and must not hold up the rest.
+                if was_offered(home, s.item.id) { went = .Badly }
             }
             .Expired { .. } => lines.push("$what to $to expired. Your copy is kept")
             .Waiting(.NotConfirmed(why)) | .Unknown(.NotConfirmed(why)) => {

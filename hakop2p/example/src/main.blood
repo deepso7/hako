@@ -1,5 +1,9 @@
 namespace hakop2p.example
 
+/// How long what is under way may take to end after a stop, for example while something else holds the folder's
+/// lock. Exiting anyway is safe, as after a crash: the next contact settles it.
+priv const GRACE_NS: u64 = 10_000_000_000
+
 /// Sends files between two paired devices on a private network, without SSH.
 @derive(cli.Command)
 @cli.Command(
@@ -122,7 +126,7 @@ priv fn key_path(home: str) -> str { "$home/minip2p.key" }
 priv fn run(command: Paired) -> u8
     needs {
         minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random,
-        std.sys.Signals, std.tasks.Tasks,
+        std.sys.Signals, std.sys.Process, std.tasks.Tasks,
     }
     fails { std.sys.IoError, hako.Problem, std.Malformed } {
     let home = home_path()?
@@ -172,10 +176,9 @@ priv fn run(command: Paired) -> u8
             let node = hakop2p.open_node(key_path(home), listen)?
             defer hakop2p.close_node(move node)
             let mine = hakop2p.node_identity(node)
-            let remote = find_paired(home, mine, to)?
-            let item = hako.save_paired(home, mine, remote, file)?.item
+            let item = hakop2p.queue_file(home, mine, to, file)?.item
             say("Saved ${item.id}  ${item.name}")
-            contact(node, home, remote, at)?
+            contact(node, home, find_paired(home, mine, to)?, at)?
         }
         .Sync { with, at, listen } => {
             let node = hakop2p.open_node(key_path(home), listen)?
@@ -239,7 +242,7 @@ priv fn pair(home: str, device: hako.Device, path: str, allow: [str], agreed: u6
 priv fn find_paired(home: str, mine: hako.Identity, name: str) -> hako.Identity
     needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
     for p in hako.list_paired(home, mine)? { if p.name == name { return p.identity.clone() } }
-    fail hako.Problem { code: .NotEnrolled, text: "$name is not paired with this device's key. Nothing was saved" }
+    fail hako.Problem { code: .NotEnrolled, text: "$name is not paired with this device's key" }
 }
 
 /// One contact. Answers 0 when everything is settled, 3 when a later sync has to go on, and 1 for trouble.
@@ -300,25 +303,32 @@ priv fn contact(node: Shared<Mutex<hakop2p.Node>>, home: str, remote: hako.Ident
 
 /// Also keeps contact with the devices in `routes`, if there are any. A conversation that is under way when it
 /// stops is cut off, and the next sync settles it. Answers whether it was stopped, and did not end by itself.
+/// If something does not end within `GRACE_NS`, it ends the whole program instead.
 priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, routes: [Route], pace: Pace) -> bool
     needs {
         minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals,
-        std.tasks.Tasks,
+        std.sys.Process, std.tasks.Tasks,
     }
     fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.SignalWatcher.close(move signals)?
     let ended = std.sync.Atomic.new(false)
+    let (running, quiet) = (std.sync.Atomic.new(routes.len() + 1), std.sync.WaitFlag.new())
+    defer std.sync.WaitFlag.close(move quiet)
     let heard: Mutex<Vec<Heard>> = Mutex.new([])
     defer { let _ = Mutex.into_inner(move heard) }
     let trouble: Option<std.sys.IoError> = scope {
         let work = fork {
             serve_for_ever(node, home, heard, !routes.is_empty())
             ended.store(true, .Release)
+            if running.fetch_sub(1, .AcqRel) == 1 { quiet.notify_all() }
         }
         let contacts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0..routes.len() {
-            contacts.push_linear(fork { keep_contact(node, home, routes[i], pace, heard) })
+            contacts.push_linear(fork {
+                keep_contact(node, home, routes[i], pace, heard)
+                if running.fetch_sub(1, .AcqRel) == 1 { quiet.notify_all() }
+            })
         }
         let trouble: Option<std.sys.IoError> = try {
             while std.sys.Signals.wait(signals, .Some(500_000_000))?.is_none() && !ended.load(.Acquire) {}
@@ -328,6 +338,10 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, routes
         }
         let asked = !ended.load(.Acquire)
         std.tasks.scope_token().cancel()
+        if !quiet.wait_timeout(GRACE_NS) {
+            say("stopped, though something held it up. The next contact settles what was under way")
+            std.sys.Process.exit(if asked && trouble.is_none() { 0 } else { 1 })
+        }
         std.tasks.Task.join_ok(move work)
         Vec.drain_with(move contacts) { move c => std.tasks.Task.join_ok(move c) }
         ended.store(!asked, .Release)
