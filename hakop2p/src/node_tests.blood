@@ -700,7 +700,7 @@ test "a paired device that waits is answered before refusals are reported" {
     }
 }
 
-test "only so many calls may wait, whichever connections were checked meanwhile" {
+test "only so many calls of paired devices may wait, and a new device always finds a place" {
     let talks: Vec<Talk> = []
     let fresh: Vec<u64> = []
     // Paired devices come one by one. Their calls wait, and then their connections are checked.
@@ -711,10 +711,11 @@ test "only so many calls may wait, whichever connections were checked meanwhile"
                 talks.push(Talk { key: minip2p.StreamKey { conn, stream }, held: false, ready: true, inbox: std.bytes.Bytes.new() })
             }
         }
-        assert talks.filter({ t => t.key.conn == conn }).len() <= MAX_FRESH_CALLS
+        assert talks.filter({ t => t.key.conn == conn }).len() == MAX_FRESH_CALLS
         fresh.clear()
+        while find_excess(talks, fresh, conn) is .Some(i) { let _ = talks.try_remove(i) }
+        assert talks.len() == std.num.min((conn + 1) * MAX_FRESH_CALLS, MAX_ALL_CALLS)
     }
-    assert talks.len() == MAX_WAITING
 }
 
 test "calls that wait while the box is busy are all answered" {

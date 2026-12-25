@@ -76,7 +76,7 @@ priv fn check_fresh(node: Shared<Mutex<Node>>, home: str)
     needs { minip2p.Native, std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
     while node.with_mutex({ mut n => n.fresh.get_cloned(0) }) is .Some(conn) {
         // It counts as unchecked until this is decided.
-        defer node.with_mutex { mut n => n.fresh.retain { c => c != conn } }
+        defer node.with_mutex { mut n => end_check(mut n, conn) }
         let .Some(who) = node.with_mutex({ mut n => proved_by(n, conn) }) else { continue }
         errdefer cut_off(node, conn)
         if is_paired(home, node_identity(node), who)? { continue }
