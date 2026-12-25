@@ -62,6 +62,8 @@ priv fn set_up(root: str, name: str) -> Side
     Side { home, id, key }
 }
 
+priv fn link_key(key: str) -> hako.Identity { hako.Identity { transport: hakop2p.TRANSPORT, key: key.clone() } }
+
 priv fn pair_args(card: str, name: str, id: str, key: str) -> Vec<str> {
     ["pair", card.clone(), "--name", name.clone(), "--id", id.clone(), "--key", key.clone(), "--allow", "send,collect"]
 }
@@ -147,6 +149,31 @@ priv fn kill_sender(from: str, to: str, file: str, at: str) -> bool
     false
 }
 
+test "pairing first says what is held for that ID, and releases it only when told to" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            let args = pair_args("${box.home}.card", "box", box.id, box.key)
+            assert run_paired(desk.home, args)?.code == 0
+            let file = "$root/file"
+            std.sys.Fs.write(file, b"file")?
+            let (mine, remote) = (link_key(desk.key), link_key(box.key))
+            for _ in 0..2 { let _ = hako.save_paired(desk.home, mine, remote, file)? }
+            hako.remove_peer(desk.home, "box")?
+            for agreed in ["", "1"] {
+                let again = args.clone()
+                if !agreed.is_empty() { again.push("--held"); again.push(agreed.clone()) }
+                let r = run_paired(desk.home, again)?
+                assert r.code == 1 && r.err.contains("2 unsettled items here are for the ID ${box.id}")
+                assert std.sys.Fs.list("${desk.home}/pairs")?.is_empty()
+            }
+            args.push("--held")
+            args.push("2")
+            assert run_paired(desk.home, args)?.code == 0 && std.sys.Fs.list("${desk.home}/pairs")?.len() == 1
+        }?
+    }
+}
+
 test "a sender that was killed in the middle of a file gets through again at once" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakop2p") { root =>
@@ -175,8 +202,12 @@ test "without a sound key nothing is served, saved or replaced" {
             assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
             let (file, key) = ("$root/file", "${desk.home}/minip2p.key")
             std.sys.Fs.write(file, b"file")?
-            std.sys.Fs.write(key, b"short")?
             let at = "/ip4/127.0.0.1/udp/9/quic-v1"
+            for wrong in ["/ip4/8.8.8.8/udp/4001/quic-v1", "/ip4/127.0.0.1/udp/0/quic-v1", "192.168.1.5:4001", ""] {
+                let r = run_paired(desk.home, send_args("send", file, wrong))?
+                assert r.code == 1 && r.err.contains("is not a private MiniP2P address") && !has_saved(desk.home)?
+            }
+            std.sys.Fs.write(key, b"short")?
             assert run_paired(desk.home, send_args("send", file, at))?.err.contains("is damaged")
             assert run_paired(desk.home, ["setup", "--upgrade-folder"])?.code == 1 && std.sys.Fs.read_text(key)? == "short"
             std.sys.Fs.remove(key)?

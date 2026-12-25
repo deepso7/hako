@@ -209,7 +209,7 @@ priv fn sync_cut(node: Shared<Mutex<Node>>, from: Side, to: Side, cut: Cut) -> h
     fails { std.sys.IoError, hako.Problem } {
     let left = std.sync.Mutex.new(cut)
     defer { let _ = std.sync.Mutex.into_inner(move left) }
-    provide { Dialed(node), CutOff(left), hako.Report.Silent } {
+    provide { Dialed(node, from.home), CutOff(left), hako.Report.Silent } {
         hako.sync_paired_over(from.home, from.who, to.who, "${to.at}/p2p/${to.who.key}")?
     }
 }
@@ -447,7 +447,7 @@ test "nothing is said to a device whose proved key is not the paired one" {
                 let serving = fork { serve_all(b, box.home, stop) }
                 // `sync_with` cannot ask for this, because it puts the paired key in the address.
                 let report: Option<hako.SyncReport> = try {
-                    provide { Dialed(a), hako.Report.Silent } {
+                    provide { Dialed(a, desk.home), hako.Report.Silent } {
                         hako.sync_paired_over(desk.home, desk.who, lost, "${box.at}/p2p/${box.who.key}")?
                     }
                 }
@@ -489,7 +489,7 @@ priv fn collect_once(root: str, box: Side) -> hako.SyncReport
     fails { std.sys.IoError, hako.Problem } {
     let node = open_node("$root/desk.key", LOOPBACK)?
     defer close_node(move node)
-    provide { Dialed(node), Slowly, hako.Report.Silent } {
+    provide { Dialed(node, "$root/desk"), Slowly, hako.Report.Silent } {
         hako.sync_paired_over("$root/desk", node_identity(node), box.who, "${box.at}/p2p/${box.who.key}")?
     }
 }
@@ -547,6 +547,204 @@ priv fn reach_served(a: Shared<Mutex<Node>>, b: Shared<Mutex<Node>>, box: Side) 
     }
 }
 
+/// How many calls wait at the node, and with how many bytes.
+priv fn waiting_at(node: Shared<Mutex<Node>>) -> (u64, u64) {
+    node.with_mutex { mut n =>
+        let (calls, bytes): (u64, u64) = (0, 0)
+        for t in n.talks { if !t.held { calls += 1; bytes += t.inbox.len() } }
+        (calls, bytes)
+    }
+}
+
+/// Opens another stream on the connection, whether or not the other side wants it.
+priv fn call_more(node: Shared<Mutex<Node>>, conn: u64) -> bool needs { minip2p.Native } {
+    let opened = try {
+        node.with_mutex { mut n =>
+            let key = n.endpoint.open_stream(conn)?
+            n.talks.push(Talk { key, held: true, ready: false, inbox: std.bytes.Bytes.new() })
+        }
+    }
+    opened.is_ok()
+}
+
+/// Sends as much as the stream takes, so that one batch at the other side has several pieces of it.
+/// Answers false once the other side has cut it off.
+priv fn say_more(node: Shared<Mutex<Node>>, key: minip2p.StreamKey) -> bool needs { minip2p.Native } {
+    let flood = std.bytes.Bytes.zeroed(4 * MAX_CHUNK)
+    let sent = try { node.with_mutex { mut n => while n.endpoint.send(key, flood)? > 0 {} } }
+    sent.is_ok()
+}
+
+priv fn say_little(node: Shared<Mutex<Node>>, key: minip2p.StreamKey) -> bool needs { minip2p.Native } {
+    let sent = try { node.with_mutex { mut n => n.endpoint.send(key, b"{")? } }
+    sent.is_ok()
+}
+
+priv fn hang_up_all(node: Shared<Mutex<Node>>) needs { minip2p.Native } {
+    for key in node.with_mutex({ mut n => [t.key for t in n.talks] }) { hang_up(node, key) }
+}
+
+/// What a stranger achieved.
+@derive(Copy)
+priv struct Flood {
+    connections: u64 = 0
+    /// The most that waited at the box at any time.
+    calls: u64 = 0
+    bytes: u64 = 0
+    /// The longest time that it stayed connected.
+    longest_ns: u64 = 0
+}
+
+/// Connects to `address` again and again until `stop`, and says as much as it can on 40 streams at once.
+priv fn flood(
+    node: Shared<Mutex<Node>>, address: str, box: Shared<Mutex<Node>>, stop: std.sync.Atomic<bool>,
+) -> Flood
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } {
+    let out = Flood {}
+    while !stop.load(.Acquire) {
+        try {
+            let dial = connect(node, address, 2_000_000_000)?
+            if dial is .Some(d) && d.conn is .Some(conn) {
+                out.connections += 1
+                let since = std.sys.Clock.now()
+                for _ in 0..40 { let _ = call_more(node, conn) }
+                while pause(node, since, 5_000_000_000)? && proved_at(node, conn) && !stop.load(.Acquire) {
+                    for key in node.with_mutex({ mut n => [t.key for t in n.talks if t.ready && !t.gone] }) { let _ = say_more(node, key) }
+                    let (calls, bytes) = waiting_at(box)
+                    out.calls = std.num.max(out.calls, calls)
+                    out.bytes = std.num.max(out.bytes, bytes)
+                }
+                out.longest_ns = std.num.max(out.longest_ns, std.sys.Clock.now() - since)
+                hang_up_all(node)
+            }
+        } catch {
+            std.sys.IoError { .. } => return out
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    out
+}
+
+priv fn proved_at(node: Shared<Mutex<Node>>, conn: u64) -> bool needs { minip2p.Native } {
+    node.with_mutex { mut n => proved_by(n, conn).is_some() }
+}
+
+test "a stranger is cut off and holds almost nothing while the box is busy with a paired device" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = node_of(root, "desk")?
+            defer close_node(move a)
+            let b = node_of(root, "box")?
+            defer close_node(move b)
+            let c = node_of(root, "stranger")?
+            defer close_node(move c)
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_pair(desk, box)?
+            let stop = std.sync.Atomic.new(false)
+            let (seen, stalled, trouble) = scope {
+                let serving = fork { serve_all(b, box.home, stop) }
+                let flooding = fork { flood(c, "${box.at}/p2p/${box.who.key}", b, stop) }
+                let stalled = stall(a, "${box.at}/p2p/${box.who.key}", 4_000_000_000)
+                let trouble = try { do_work(a, desk, box, .Exchange)? } catch {
+                    std.sys.IoError { kind, .. } => kind.message()
+                    std.Malformed { .. } => "malformed"
+                    hako.Problem { text, .. } => text
+                }
+                stop.store(true, .Release)
+                let seen = std.tasks.Task.join_ok(move flooding)
+                let _ = std.tasks.Task.join_ok(move serving)
+                (seen, stalled, trouble)
+            }
+            assert trouble == ""
+            assert stalled
+            assert seen.connections > 1 && seen.longest_ns < 2_000_000_000
+            // One more is the desk's own call, before the box takes it.
+            assert seen.calls <= MAX_FRESH_CALLS + 1 && seen.bytes <= (MAX_FRESH_CALLS + 1) * hako.MAX_LINE
+        }?
+    }
+}
+
+/// Starts to greet and then says nothing for a while. Answers whether the other side held on that long.
+priv fn stall(node: Shared<Mutex<Node>>, address: str, time_ns: u64) -> bool
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } {
+    let key = try { reach(node, address, DIAL_NS)? } catch { hako.Lost { .. } => return false }
+    defer hang_up(node, key)
+    let since = std.sys.Clock.now()
+    let _ = say_little(node, key)
+    while try { pause(node, since, time_ns)? } catch { std.sys.IoError { .. } => false } {}
+    !node.with_mutex { mut n => is_over(n.talks, key) }
+}
+
+test "calls that wait while the box is busy are all answered" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = node_of(root, "desk")?
+            defer close_node(move a)
+            let b = node_of(root, "box")?
+            defer close_node(move b)
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_pair(desk, box)?
+            let stop = std.sync.Atomic.new(false)
+            let (stalled, done, at_once) = scope {
+                let serving = fork { serve_all(b, box.home, stop) }
+                let stalling = fork { stall(a, "${box.at}/p2p/${box.who.key}", 1_500_000_000) }
+                std.sys.Clock.sleep(std.time.millis(300))
+                let c1 = fork { finishes(a, desk.home, box) }
+                let c2 = fork { finishes(a, desk.home, box) }
+                let c3 = fork { finishes(a, desk.home, box) }
+                std.sys.Clock.sleep(std.time.millis(500))
+                let at_once = waiting_at(b).0
+                let done = finishes(a, desk.home, box)
+                for last in [std.tasks.Task.join_ok(move c1), std.tasks.Task.join_ok(move c2), std.tasks.Task.join_ok(move c3)] { done = done && last }
+                let stalled = std.tasks.Task.join_ok(move stalling)
+                stop.store(true, .Release)
+                let _ = std.tasks.Task.join_ok(move serving)
+                (stalled, done, at_once)
+            }
+            assert stalled && done && at_once == 3
+        }?
+    }
+}
+
+test "a stranger is cut off while this side only syncs" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = node_of(root, "desk")?
+            defer close_node(move a)
+            let b = node_of(root, "box")?
+            defer close_node(move b)
+            let c = node_of(root, "stranger")?
+            defer close_node(move c)
+            let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
+            make_pair(desk, box)?
+            let stop = std.sync.Atomic.new(false)
+            // The box takes the conversation and does not answer, so the desk waits for its greeting.
+            let (seen, reached) = scope {
+                let holding = fork { hold(b, stop) }
+                let flooding = fork { flood(c, "${desk.at}/p2p/${desk.who.key}", a, stop) }
+                let syncing = fork { finishes(a, desk.home, box) }
+                std.sys.Clock.sleep(std.time.millis(4_000))
+                stop.store(true, .Release)
+                let seen = std.tasks.Task.join_ok(move flooding)
+                std.tasks.Task.join_ok(move holding)
+                (seen, std.tasks.Task.join_ok(move syncing))
+            }
+            assert !reached && seen.connections > 1 && seen.longest_ns < 2_000_000_000
+            assert seen.calls <= MAX_FRESH_CALLS && seen.bytes <= MAX_FRESH_CALLS * hako.MAX_LINE
+        }?
+    }
+}
+
+/// Keeps the node going until `stop` and answers nobody. Then it cuts every call off.
+priv fn hold(node: Shared<Mutex<Node>>, stop: std.sync.Atomic<bool>)
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } {
+    let since = std.sys.Clock.now()
+    while !stop.load(.Acquire) {
+        if !(try { pause(node, since, 60_000_000_000)? } catch { std.sys.IoError { .. } => false }) { return }
+    }
+    hang_up_all(node)
+}
+
 test "a caller that goes quiet or says too much does not keep the box" {
     provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
         std.test.with_temp_dir("hakop2p") { root =>
@@ -568,19 +766,26 @@ test "a caller that goes quiet or says too much does not keep the box" {
             assert (try read_some(a, key, 100, mut heard, 1_000_000_000)) is .Err(e) && e.kind is .BrokenPipe
             hang_up(a, key)
 
-            // Far more than a greeting, before anyone answered. The box holds only so much of it.
-            let flood = std.rand.stream_bytes(4, MAX_CHUNK)
+            // Far more than a greeting, before anyone answered. The box cuts that call off, and keeps none of it.
             let second = reach_served(a, b, box)?
-            let said: u64 = 0
             let since = std.sys.Clock.now()
             while pause(a, since, 1_000_000_000)? && pause(b, since, 1_000_000_000)? {
-                said += a.with_mutex { mut n => n.endpoint.send(second, flood)? }
+                let _ = say_more(a, second)
+                assert waiting_at(b).1 <= hako.MAX_LINE
             }
-            assert said < 20_000_000
+            assert !say_more(a, second) && talks_of(b) == 0
             hang_up(a, second)
-            let served = serve_within(b, box.home, 1_000_000_000, 100_000_000)?
-            assert served.is_none() || (served is .Some(s) && s.problem.is_some())
-            assert talks_of(a) == 0 && talks_of(b) == 0
+
+            // More calls than may wait, each with a little to say. The others are cut off.
+            for _ in 0..40 { let _ = call_more(a, second.conn) }
+            let then = std.sys.Clock.now()
+            while pause(a, then, 1_000_000_000)? && pause(b, then, 1_000_000_000)? {
+                for key in a.with_mutex({ mut n => [t.key for t in n.talks if t.ready] }) { let _ = say_little(a, key) }
+                assert waiting_at(b).0 <= MAX_CALLS
+            }
+            assert waiting_at(b).0 == MAX_CALLS
+            hang_up_all(a)
+            assert works_again(a, desk, b, box) && talks_of(a) == 0 && talks_of(b) == 0
         }?
     }
 }

@@ -27,6 +27,9 @@ pub enum Paired {
         /// What it may do here: "send" files to this device, "collect" the replies you save for it, or both. Nothing by default
         @cli.Command(value_name: "send,collect", delimiter: ",")
         allow: Vec<str>
+        /// How many unsettled items here are for its ID already, if there are any. Without this it only says so
+        @cli.Command(value_name: "COUNT")
+        held: Option<u64>
     }
     /// Answers paired devices until you stop it
     Serve {
@@ -117,7 +120,7 @@ priv fn run(command: Paired) -> u8
             say(std.json.encode(hako.make_card(home, mine)?))
             0
         }
-        .Pair { card, name, id, key, allow } => pair(home, device, card, allow, hako.Consent {
+        .Pair { card, name, id, key, allow, held } => pair(home, device, card, allow, held ?? 0, hako.Consent {
             name: name.clone(), id: id.clone(), identity: hako.Identity { transport: hakop2p.TRANSPORT, key: key.clone() },
         })?
         .Serve(listen) => {
@@ -129,6 +132,7 @@ priv fn run(command: Paired) -> u8
             if asked { 0 } else { 1 }
         }
         .Send { file, to, at, listen } => {
+            hakop2p.check_route(at)?
             // First, so that nothing is saved when another program is using the key.
             let node = hakop2p.open_node(key_path(home), listen)?
             defer hakop2p.close_node(move node)
@@ -152,7 +156,7 @@ priv fn tell_who(device: hako.Device, mine: hako.Identity) needs { std.sys.Stdio
     say("Key ${mine.key}")
 }
 
-priv fn pair(home: str, device: hako.Device, path: str, allow: [str], consent: hako.Consent) -> u8
+priv fn pair(home: str, device: hako.Device, path: str, allow: [str], agreed: u64, consent: hako.Consent) -> u8
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, hako.Problem, std.Malformed } {
     let (accept, collect) = (false, false)
@@ -164,10 +168,13 @@ priv fn pair(home: str, device: hako.Device, path: str, allow: [str], consent: h
         }
     }
     let mine = hakop2p.identity_at(key_path(home))?
+    // An ID is only a claim until its owner confirms it, and pairing can hand these over.
     let held = hako.count_held(home, consent.id)?
+    if held > 0 && held != agreed {
+        fail hako.Problem { code: .NotAllowed, text: "$held unsettled items here are for the ID ${hako.printable(consent.id)}, and it could get them once it is paired. Nothing was paired. Look at them with hako, and if that is all right, add --held $held" }
+    }
     hako.pair(home, mine, hako.read_card(std.sys.Fs.read_text(path)?)?, hako.Consent { accept, collect, ..consent.clone() })?
     say("Paired ${consent.name}. It may ${if accept { "" } else { "not " }}send files here and may ${if collect { "" } else { "not " }}collect replies")
-    if held > 0 { say("$held items here are for its ID already") }
     tell_who(device, mine)
     0
 }

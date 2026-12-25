@@ -15,15 +15,21 @@ pub fn sync_with(node: Shared<Mutex<Node>>, home: str, remote: hako.Identity, at
     if remote.transport != TRANSPORT || !is_key(remote.key) {
         fail hako.Problem { text: "that device is not reached over MiniP2P" }
     }
-    if !is_route(at, false) { fail hako.Problem { text: "$at is not a private MiniP2P address" } }
-    provide { Dialed(node) } {
+    check_route(at)?
+    provide { Dialed(node, home) } {
         hako.sync_paired_over(home, node_identity(node), remote, "$at/p2p/${remote.key}")?
     }
 }
 
+/// Fails unless `at` can be passed to `sync_with`. Contacts nobody. Ask before `hako.save_paired`, so that a
+/// mistyped address leaves nothing behind that would be sent later.
+pub fn check_route(at: str) fails { hako.Problem } {
+    if !is_route(at, false) { fail hako.Problem { text: "$at is not a private MiniP2P address" } }
+}
+
 /// The connecting side. Private, because a device that is only enrolled has no key to compare.
-priv layer Dialed(node: view Shared<Mutex<Node>>): hako.Transport
-    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } {
+priv layer Dialed(node: view Shared<Mutex<Node>>, home: str): hako.Transport
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     // The stream of the open conversation, if there is one.
     let line: Shared<Mutex<Option<minip2p.StreamKey>>> = std.sync.Shared.new_mutex(Option<minip2p.StreamKey>.None)
 
@@ -42,11 +48,11 @@ priv layer Dialed(node: view Shared<Mutex<Node>>): hako.Transport
     }
     fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
         let .Some(key) = line.with_mutex({ mut l => l }) else { return 0 }
-        read_some(node, key, MAX_CHUNK, mut into, timeout_ns)?
+        read_watching(node, home, key, MAX_CHUNK, mut into, timeout_ns)?
     }
     fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } {
         let .Some(key) = line.with_mutex({ mut l => l }) else { fail std.sys.io(.BrokenPipe, "") }
-        write_some(node, key, bytes, timeout_ns)?
+        write_watching(node, home, key, bytes, timeout_ns)?
     }
     fn finish() {
         if line.with_mutex({ mut l => std.mem.replace(mut l, .None) }) is .Some(key) { say_goodbye(node, key) }

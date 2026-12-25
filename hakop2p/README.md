@@ -57,6 +57,8 @@ hako-paired card > desk.card
 hako-paired pair box.card --name box --id ID --key KEY --allow send,collect
 ```
 
+If files or replies for that ID are already here, `pair` says how many and stops, because the device could get them once it is paired. Look at them with `hako`, and add `--held` with that number if it may have them.
+
 On the box, and then on the desk:
 
 ```sh
@@ -93,15 +95,17 @@ That also gives you `hako` and `minip2p`, at the versions above, and the linker 
 | `identity_at` | What a device with that key proves about itself, for `hako.make_card` and `hako.pair` |
 | `open_node`, `close_node` | Opens this device's end on one private address, and lets go of it. Tasks can share a node |
 | `node_identity`, `node_route` | Who the node is, for `hako.save_paired`, and where others reach it |
+| `check_route` | Whether an address can be passed to `sync_with`. Ask before `hako.save_paired`, or a mistyped one leaves a file that is sent later |
 | `sync_with` | Contacts one paired device: delivers what is unsettled and collects replies |
 | `serve_next` | Waits for one paired device to call and answers it with `hako.serve_peer` |
 
 Provide `minip2p.Native` beside `std.sys.Host` in `main`. `example/src/main.blood` shows all of it.
 
-- **Only paired devices, by key.** `sync_with` connects to the holder of the paired key or to nobody. `serve_next` cuts off a caller whose proved key is not paired, and does not look at what it said. There is no way to enrol a device here, and `hako.serve` is never used.
+- **Only paired devices, by key.** `sync_with` connects to the holder of the paired key or to nobody. A caller whose proved key is not paired is cut off without looking at what it said, also while the node is busy with another device. There is no way to enrol a device here, and `hako.serve` is never used.
 - **The key is the device.** Whoever can read the file can pose as it. A key that is missing, damaged or open to others stops the node, and is never replaced. If it is lost, make a new one and pair again on both sides. Files and replies saved for the old key are not sent to the new one, so save them again.
 - **One program for each key.** A node holds a lock on the key file, so a second one on this machine is refused. Do not copy the key to another machine: the lock cannot see that. A device that serves and sends has to do both in one program, from two tasks.
 - **Lost contact is safe.** Sync again: a file is stored once, however often it was sent.
 - **Each conversation has a stream of its own.** It starts only when the other side answers on it. One that is finished ended well, and one that is cut off is lost contact.
 - **Callers are answered one at a time,** and a quiet one is dropped after 30 seconds. Until then it keeps the others waiting.
+- **A caller that waits holds little.** Until it is answered, a call may hold no more than its greeting, and only a few calls may wait: 16 from one device, 64 from all paired ones. The rest are cut off, and the caller has to sync again. Anyone on the network can still connect and be cut off, over and over, which costs some work, and MiniP2P itself takes in a little before this package sees it. So listen only on a network you trust that far.
 - **Keep calling.** A node does its network work only inside these calls. One that is left alone for 30 seconds loses its connections, and the next call connects again.
