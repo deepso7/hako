@@ -195,6 +195,8 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 
 `hakod/testkit/` is a program for those tests only. It ends a daemon whose test died, and stands in for a `hako` that hangs.
 
+`hakop2p/` is a project of its own, because it links a native library. Its [README](hakop2p/README.md) says how to use and test it.
+
 Tests that run a built program are in `src/` and `hakod/src/`; the library's own are in `core/src/`.
 
 Blood checks a package's permissions fully only when another project fetches it. `outside/` is such a project, so the commands above leave it out. It sends a file, collects a reply and replaces a device through the library alone, and prints nothing. It also does the first two over a connection of its own, without starting a process. Its tests also let a paired device in. To run it on the current commit, from this folder after a build:
@@ -241,7 +243,7 @@ Every report lists the expired items it met, again each time, so your program ke
 
 ### Letting paired devices in
 
-A program with its own way of connecting can let other devices in without SSH. **Hako has no such connection itself.** It opens no port and proves no key, no `hako` command pairs devices, and the library cannot yet dial a paired device.
+A program with its own way of connecting can let other devices in without SSH. **Hako has no such connection itself.** It opens no port and proves no key, no `hako` command pairs devices, and the library cannot yet dial a paired device. [`hakop2p/`](hakop2p/README.md) is a separate, experimental package that does both over MiniP2P, so far only between programs on one machine.
 
 | Call | What it does |
 |---|---|

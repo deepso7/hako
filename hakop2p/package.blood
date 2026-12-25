@@ -1,0 +1,14 @@
+/// `hakop2p`: Hako over MiniP2P, between programs on one machine. Optional: nothing in Hako uses it.
+Package {
+    name: "hakop2p"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Fs, .Net, .Process, .Clock, .Random]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "hako", source: .Git { url: "https://github.com/deepso7/hako.git", rev: "91869d7a054c52619652833bf808d7cca44df44a", path: "core" }, caps: [.Clock, .Fs, .Process, .Random] }
+        Dep { name: "minip2p", source: .Git { url: "https://github.com/deepso7/minip2p-blood.git", tag: "v0.17.0" }, allow_ffi: true }
+    ]
+    // No C of its own. Blood asks for this where a layer over the binding is provided.
+    ffi: Ffi {}
+}
