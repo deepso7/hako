@@ -17,16 +17,23 @@ blood pkg fetch
 blood check
 blood lint
 blood build hakop2p.example.main -o build/hako-paired
+(cd .. && blood build hakod.testkit.main -o build/hakod-testkit)
 blood test
 ```
+
+The last program stops what a failed test would leave running.
 
 To test a change to `core/` too, work in a copy of this folder, so that no path of your machine gets into the two files. From the main folder, with the change committed:
 
 ```sh
 hako=$PWD work=$(mktemp -d)
+blood build hakod.testkit.main -o build/hakod-testkit
 cp -R hakop2p "$work" && cd "$work/hakop2p"
 blood pkg add "file://$hako" --rev "$(git -C "$hako" rev-parse HEAD)" --path core --name hako --caps Clock,Fs,Process,Random
+export HAKOD_TESTKIT_BIN="$hako/build/hakod-testkit"
 ```
+
+Then check, build and test as above, without building the testkit again: the copy has no main folder beside it.
 
 ## Try it
 

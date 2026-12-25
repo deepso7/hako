@@ -1,7 +1,7 @@
 namespace hakod.testkit
 
-// A program for hakod's tests only. `watch PROGRAM ARGS` keeps a program from outliving its test, and
-// `stdio` stands in for a `hako` that answers a little and then hangs.
+// A program for tests only, those of hakod and of `hakop2p/example`. `watch PROGRAM ARGS` keeps a program
+// from outliving its test, and `stdio` stands in for a `hako` that answers a little and then hangs.
 
 pub fn main() -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock }

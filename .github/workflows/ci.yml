@@ -97,3 +97,5 @@ jobs:
         working-directory: ${{ runner.temp }}/hakop2p
       - run: blood test --timeout 240 --slowest 10
         working-directory: ${{ runner.temp }}/hakop2p
+        env:
+          HAKOD_TESTKIT_BIN: ${{ github.workspace }}/build/hakod-testkit

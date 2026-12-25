@@ -1,6 +1,6 @@
 namespace hakop2p.example
 
-// These run the built program, so build it first: blood build hakop2p.example.main -o build/hako-paired
+// These run the built program, and hakod's testkit from the main folder. The README says how to build both.
 
 priv const LOOPBACK: str = "/ip4/127.0.0.1/udp/0/quic-v1"
 
@@ -10,18 +10,37 @@ priv struct Ran {
     err: str
 }
 
-priv fn paired_command(home: str, args: [str]) -> std.sys.Command needs { std.sys.Fs } {
-    let program = try { std.sys.Fs.resolve("build/hako-paired")? } catch { std.sys.IoError { .. } => "missing: build hako-paired first" }
-    let cmd = std.sys.command(program)
+priv fn built(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => "missing: build $path first" }
+}
+
+/// Runs the program under a watcher. A failed assertion ends the test process without any cleanup, and so does
+/// its time limit. That ends the watcher's input, and then the watcher ends the program.
+priv fn paired_command(home: str, args: [str]) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let cmd = std.sys.command(built(std.sys.Env.var("HAKOD_TESTKIT_BIN") ?? "../build/hakod-testkit"))
+    for a in ["watch", built("build/hako-paired")] { std.sys.arg(mut cmd, a) }
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.env = .Some(["HAKO_HOME=$home"])
-    // Also ends one that a failed test leaves behind.
-    std.sys.timeout(mut cmd, 90_000_000_000)
     cmd
 }
 
-priv fn run_paired(home: str, args: [str]) -> Ran needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let c = std.sys.spawn_io(paired_command(home, args), std.sys.SpawnOptions.piped())?
+priv fn spawn_paired(home: str, args: [str]) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(paired_command(home, args), std.sys.SpawnOptions.piped())?
+}
+
+/// Kills the program if it still runs, which tells nobody. Killing the watcher first would leave it behind.
+priv fn finish(move c: std.sys.IoChild) needs { std.sys.Process } {
+    c.close_stdin()
+    let _ = try c.wait_within(5_000_000_000)
+    std.sys.IoChild.abort(move c)
+}
+
+/// Waits for the program to end by itself, and kills it after a minute and a half.
+priv fn run_paired(home: str, args: [str]) -> Ran
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = spawn_paired(home, args)?
+    let _ = try c.wait_within(90_000_000_000)
     let out = std.sys.IoChild.close(move c)?
     let code: u64 = if out.status is .Code(n) { n.to_u64() } else { 999 }
     Ran { code, out: out.stdout.clone(), err: out.stderr.clone() }
@@ -29,9 +48,9 @@ priv fn run_paired(home: str, args: [str]) -> Ran needs { std.sys.Fs, std.sys.Pr
 
 /// Runs `then` with the route of `home` while it serves, and then kills it, which tells nobody.
 priv fn while_serving(home: str, then: (str) -> () fails E)
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, E } {
-    let c = std.sys.spawn_io(paired_command(home, ["serve", "--listen", LOOPBACK]), std.sys.SpawnOptions.piped())?
-    defer std.sys.IoChild.abort(move c)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, E } {
+    let c = spawn_paired(home, ["serve", "--listen", LOOPBACK])?
+    defer finish(move c)
     let said = std.bytes.Bytes.new()
     while !std.text.from_utf8_lossy(said).contains("\n") {
         if c.read_stdout_within(mut said, 20_000_000_000)? == 0 { break }
@@ -48,7 +67,7 @@ priv struct Side {
 
 /// Makes the folder and key of the device `name`, and writes its card beside them.
 priv fn set_up(root: str, name: str) -> Side
-    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.test.Asserts }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.test.Asserts }
     fails { std.sys.IoError, hako.Problem } {
     let home = "$root/$name"
     let id = hako.init_home(home, name)?.id.clone()
@@ -139,9 +158,9 @@ priv fn is_receiving(home: str) -> bool needs { std.sys.Fs } {
 
 /// Starts to send `file` and kills the program while the file is on its way.
 priv fn kill_sender(from: str, to: str, file: str, at: str) -> bool
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let c = std.sys.spawn_io(paired_command(from, send_args("send", file, at)), std.sys.SpawnOptions.piped())?
-    defer std.sys.IoChild.abort(move c)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let c = spawn_paired(from, send_args("send", file, at))?
+    defer finish(move c)
     for _ in 0..10_000 {
         if is_receiving(to) { return true }
         std.sys.Clock.sleep(std.time.millis(1))
