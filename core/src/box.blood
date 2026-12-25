@@ -217,9 +217,13 @@ priv fn receive_put(
         n
     }?
     if content.size != item.size || content.sha256 != item.sha256 { fail Mismatch { size: content.size } }
-    // An answer to it is then for this key alone.
-    if guest is .Some(keys) { write_pin(dir, item.id, keys)? }
-    finish_stage(dir, text)?
+    if guest is .Some(keys) {
+        // An answer to it is then for this key alone.
+        write_pin(dir, item.id, keys)?
+        finish_stage_as(dir, FROM_PAIRED, text)?
+    } else {
+        finish_stage(dir, text)?
+    }
     let result = std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
         check_guest(home, desk, guest, .Accept)?
         if guest.is_some() && item.is_expired(std.sys.Clock.wall()) { fail Problem { text: EXPIRED } }

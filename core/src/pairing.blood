@@ -97,6 +97,17 @@ priv fn read_pin(home: str, side: Side, id: str) -> Option<Guest>
     .Some(Guest { mine: pin.mine.clone(), who: pin.who.clone() })
 }
 
+/// The keys that a received item came with, or `.None` for an ordinary one. Fails when a paired device sent
+/// it and the keys are gone.
+priv fn read_origin(home: str, id: str) -> Option<Guest>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let keys = read_pin(home, .In, id)?
+    if keys.is_none() && std.sys.Fs.exists("${item_dir(home, .In, id)}/$FROM_PAIRED")? {
+        fail Problem { code: .Damaged, text: "the keys it came with are missing, so it cannot be answered" }
+    }
+    keys
+}
+
 /// Whether the connection `guest` may take the item `id` that this device keeps in `side`. Only pinned
 /// ones ask for keys, and then both have to be exactly those.
 priv fn may_take(home: str, side: Side, id: str, guest: Option<Guest>) -> bool

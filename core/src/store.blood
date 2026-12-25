@@ -58,7 +58,7 @@ pub enum Side {
 
 pub struct Entry {
     pub item: Item
-    /// The exact bytes of `item.json`.
+    /// The exact bytes of the item's record.
     pub text: str
 }
 
@@ -410,9 +410,19 @@ pub fn publish(home: str, side: Side, dir: str, item: Item, text: str) -> Publis
     result
 }
 
+/// The name of an item's record.
+priv const ORDINARY: str = "item.json"
+/// The same for a received item that a paired device sent. The name says so even without the keys beside it,
+/// so losing them cannot make it an ordinary item. Programs from before this take it for damaged.
+priv const FROM_PAIRED: str = "paired.json"
+
 /// Adds the record to a stage and flushes all of it, ready for `place`.
 priv fn finish_stage(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_new("$dir/item.json", text)?
+    finish_stage_as(dir, ORDINARY, text)?
+}
+
+priv fn finish_stage_as(dir: str, record: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_new("$dir/$record", text)?
     sync_dir("$dir/file")?
     sync_dir(dir)?
 }
@@ -544,7 +554,7 @@ pub fn save_reply(home: str, id: str, path: str) -> Entry
     if original.reply_to is .Some(_) {
         fail Problem { code: .NotAllowed, text: "${original.name} is itself a reply" }
     }
-    let pin = read_pin(home, .In, id)?
+    let pin = read_origin(home, id)?
     save_copy(home, device, path, original.from, original.from_name, .Some(original.id.clone()), pin)?
 }
 
@@ -554,7 +564,12 @@ pub fn load_entry(home: str, side: Side, id: str) -> Entry
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if !is_id(id) { fail Problem { code: .NotFound, text: "there is no item ${printable(id)}" } }
     let dir = item_dir(home, side, id)
-    let .Some(text) = read_record("$dir/item.json")? else {
+    let record = read_record("$dir/$ORDINARY")?
+    if side == .In && read_record("$dir/$FROM_PAIRED")? is .Some(paired) {
+        if record.is_some() { fail Problem { code: .Damaged, text: "it has two records" } }
+        record = .Some(paired.clone())
+    }
+    let .Some(text) = record else {
         // The folder is moved into place whole, so one without a record was damaged later.
         let code: Code = if std.sys.Fs.exists(dir)? { .Damaged } else { .NotFound }
         fail Problem { code, text: "there is no item ${short_id(id)}" }
