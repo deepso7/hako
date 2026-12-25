@@ -183,15 +183,15 @@ priv struct Stages {
     wasted: bool = false
 }
 
-/// Notes which replies failed after their content came. Hako stages content before it keeps it, so without a new
-/// stage there was none. A file that arrives from another device meanwhile looks the same, and only makes this
-/// more careful.
+/// Notes which replies failed after their content came. One that could not be saved here counts always, because
+/// its content is read past even when no stage could be made for it. One that was turned down counts only if
+/// there is a new stage, because the other side may not have handed it over. A file that arrives from another
+/// device meanwhile looks the same, and only makes this more careful.
 priv layer Watched(home: str, stages: view Mutex<Stages>): hako.Report needs { std.sys.Fs } {
     fn tell(event: hako.Event) {
         let now = changed_at("$home/tmp")
-        let failed = event is .ReplyIgnored { .. } || event is .ReplyNotSaved { .. }
         stages.with { mut s =>
-            if failed && s.mark != now { s.wasted = true }
+            if event is .ReplyNotSaved { .. } || (event is .ReplyIgnored { .. } && s.mark != now) { s.wasted = true }
             s.mark = now
         }
     }

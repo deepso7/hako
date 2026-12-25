@@ -545,6 +545,11 @@ test "only a reply whose content came for nothing slows contact down" {
                 }
                 assert stages.with { mut s => s.wasted } == wasted
             }
+            // When not even a stage can be made, the content still came and was read past.
+            let stages = Mutex.new(Stages { mark: changed_at(dir) })
+            defer { let _ = Mutex.into_inner(move stages) }
+            provide { Watched(root, stages) } { hako.Report.tell(.ReplyNotSaved { id: "", peer: "box", reason: "" }) }
+            assert stages.with { mut s => s.wasted }
         }?
     }
 }
