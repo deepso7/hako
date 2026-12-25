@@ -1,0 +1,16 @@
+namespace hakop2p
+
+/// Saves a copy of the file at `path` for the paired device that this user calls `to`. Sends nothing. `mine` is
+/// what `identity_at` answers, so this also works while another program has the key in use. The next `sync_with`
+/// that device delivers it.
+///
+/// The device's ID and key come from its pairing, so there is nothing here to pass a wrong one in.
+pub fn queue_file(home: str, mine: hako.Identity, to: str, path: str) -> hako.Entry
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    for p in hako.list_paired(home, mine)? {
+        if p.name == to { return hako.save_paired(home, mine, p.identity, path)? }
+    }
+    fail hako.Problem {
+        code: .NotEnrolled, text: "${hako.printable(to)} is not paired with this device's key. Nothing was saved",
+    }
+}

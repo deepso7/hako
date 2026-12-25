@@ -15,7 +15,8 @@ priv const MAX_ROUNDS: u64 = 64
 /// Another task on the same node may take in what this one waits for, so no wait is longer.
 priv const SLICE_NS: u64 = 10_000_000
 priv const GOODBYE_NS: u64 = 5_000_000_000
-/// How often a conversation that is under way looks for new connections to check.
+/// How often a conversation that is under way looks for new connections to check. A node with nothing to do
+/// waits no longer either, because another task may take in the start of a call.
 priv const WATCH_NS: u64 = 100_000_000
 /// A call waits with no more than its greeting, which is one line of at most `hako.MAX_LINE` bytes. This is
 /// how many may wait on one connection, and on one that nobody has checked yet.
@@ -313,13 +314,17 @@ priv fn pause(node: Shared<Mutex<Node>>, since: u64, timeout_ns: u64) -> bool
     // Waiting ends at once in a cancelled task, so this would only spin.
     if std.tasks.scope_cancelled() { fail std.sys.io_of(std.os.EINTR, "") }
     let due = try {
-        node.with_mutex { mut n => if n.turn()? { 0 } else { n.endpoint.timeout_ns()? ?? SLICE_NS } }
+        node.with_mutex { mut n =>
+            let idle = n.talks.is_empty() && n.dials.is_empty() && n.fresh.is_empty()
+            let slice = if idle { WATCH_NS } else { SLICE_NS }
+            if n.turn()? { 0 } else { std.num.min(n.endpoint.timeout_ns()? ?? slice, slice) }
+        }
     } catch {
         e => fail native_error(e)
     }
     let passed = std.sys.Clock.now() - since
     if passed >= timeout_ns { return false }
-    let limit = std.num.min(std.num.min(due, SLICE_NS), timeout_ns - passed)
+    let limit = std.num.min(due, timeout_ns - passed)
     if limit == 0 { return true }
 
     let poller = std.sys.Poll.open()?
