@@ -1,0 +1,22 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "hako"
+      url: "https://github.com/deepso7/hako.git"
+      version: "0.1.0"
+      commit: "91869d7a054c52619652833bf808d7cca44df44a"
+      hash: "blake3:0ed5eb9c20fdc145dc3833d650b031c00eec0a53e9d8c5e73566495d0b47a699"
+      path: "core"
+      caps: [.Clock, .Fs, .Process, .Random]
+    }
+    LockedDep {
+      name: "minip2p"
+      url: "https://github.com/deepso7/minip2p-blood.git"
+      version: "0.17.0"
+      ref: "refs/tags/v0.17.0"
+      commit: "7b1d0ea57c35cf9de5ffbe030352435e1df5e0c6"
+      hash: "blake3:4e644481c87ba9dfa922ac8aa483d1141aa982e19c7a247ba9d2cc6030fb053b"
+      allow_ffi: true
+    }
+  ]
+}

@@ -74,3 +74,17 @@ jobs:
         working-directory: ${{ runner.temp }}/outside
         env:
           HAKO_BIN: ${{ github.workspace }}/build/hako
+
+      # The adapter links a native library, so it is a project of its own and nothing above needs it.
+      # It names a published commit of the library. Here it gets the commit under test.
+      - name: Copy the MiniP2P adapter out of the workspace
+        run: cp -R hakop2p "$RUNNER_TEMP/hakop2p"
+      - name: Give it the library under test
+        working-directory: ${{ runner.temp }}/hakop2p
+        run: blood pkg add "file://$GITHUB_WORKSPACE" --tag outside-check --path core --name hako --caps Clock,Fs,Process,Random
+      - run: blood check
+        working-directory: ${{ runner.temp }}/hakop2p
+      - run: blood lint
+        working-directory: ${{ runner.temp }}/hakop2p
+      - run: blood test
+        working-directory: ${{ runner.temp }}/hakop2p

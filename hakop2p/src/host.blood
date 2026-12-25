@@ -1,0 +1,103 @@
+namespace hakop2p
+
+priv const ASK_NS: u64 = 1_000_000_000
+
+/// One conversation with a paired device.
+pub struct Served {
+    /// Whom MiniP2P proved to be calling.
+    pub who: hako.Identity
+    /// Why it ended early. For this device's user only: the caller is never told.
+    pub problem: Option<hako.Problem>
+}
+
+/// Waits up to `wait_ns` for a paired device to call, and speaks for the folder at `home` to it through
+/// `hako.serve_peer` until it hangs up. Answers `.None` when nobody did. Call it again and again: one
+/// caller is served at a time, and it ends a conversation in which nothing moves for 30 seconds.
+///
+/// `callers` are the identities that this device has paired with. A caller that MiniP2P does not prove
+/// to be one of them is hung up on, and nothing it said is looked at. What each may do is up to its
+/// pairing, so naming one here allows it nothing.
+pub fn serve_next(node: Shared<Mutex<Node>>, home: str, callers: [hako.Identity], wait_ns: u64) -> Option<Served>
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    serve_within(node, home, callers, wait_ns, hako.PATIENCE_NS)?
+}
+
+priv fn serve_within(
+    node: Shared<Mutex<Node>>, home: str, callers: [hako.Identity], wait_ns: u64, patience_ns: u64,
+) -> Option<Served>
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let since = std.sys.Clock.now()
+    while true {
+        let .Some(key) = node.with_mutex({ mut n => next_call(mut n.flows) }) else {
+            if !pause(node, since, wait_ns)? { return .None }
+            continue
+        }
+        defer hang_up(node, key)
+        let .Some(who) = caller_of(node, key.conn, callers)? else {
+            // Strangers that keep calling do not keep the program from its other work.
+            if std.sys.Clock.now() - since >= wait_ns { return .None }
+            continue
+        }
+        let problem: Option<hako.Problem> = provide { Answering(node, key, patience_ns) } {
+            try {
+                hako.serve_peer(home, node_identity(node), who)?
+                .None
+            } catch {
+                hako.Problem { code, text } => .Some(hako.Problem { code, text })
+                std.sys.IoError { kind, .. } => .Some(hako.Problem { text: hako.storage_reason(kind) })
+            }
+        }
+        return .Some(Served { who, problem })
+    }
+    .None
+}
+
+/// Takes the first stream on which a new conversation has started. It goes to the back, so that one
+/// busy caller does not keep the others waiting.
+priv fn next_call(mut flows: Vec<Flow>) -> Option<minip2p.StreamKey> {
+    for i in 0..flows.len() {
+        let waiting = !flows[i].ours && !flows[i].active && flows[i].heard_end && !flows[i].inbox.is_empty()
+        if !waiting || flows[i].gone { continue }
+        let .Some(flow) = flows.try_remove(i) else { return .None }
+        begin(mut flow)
+        let key = flow.key
+        flows.push(flow)
+        return .Some(key)
+    }
+    .None
+}
+
+/// Which of `callers` is at the other end of the connection `conn`.
+///
+/// The binding does not say whose key a caller proved, but it answers this. MiniP2P keeps connections by
+/// proved key, and connecting to a key that is already connected gives that very connection, without
+/// using the address. So a key whose connection is `conn` is the caller's. The address is for TCP, which
+/// the binding does not have, so asking for a key that is not connected fails at once and sends nothing.
+///
+/// **This was checked for binding 0.17.0 only.** Check it again before the pin moves.
+priv fn caller_of(node: Shared<Mutex<Node>>, conn: u64, callers: [hako.Identity]) -> Option<hako.Identity>
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    for who in callers {
+        if who.transport != TRANSPORT || !is_key(who.key) { continue }
+        let answer = try {
+            connect(node, "/ip4/127.0.0.1/tcp/9/p2p/${who.key}", ASK_NS)?
+        } catch {
+            // Not a key after all.
+            std.sys.IoError { kind, .. } if kind is .Invalid => continue
+            _ => ?
+        }
+        if answer is .Some(dial) && dial.conn == .Some(conn) { return .Some(who.clone()) }
+    }
+    .None
+}
+
+priv layer Answering(node: view Shared<Mutex<Node>>, key: minip2p.StreamKey, patience_ns: u64): hako.Connection
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } {
+    fn read_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        read_some(node, key, max_bytes, mut into, patience_ns)?
+    }
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        let at: u64 = 0
+        while at < bytes.len() { at += write_some(node, key, bytes[at..], patience_ns)? }
+    }
+}
