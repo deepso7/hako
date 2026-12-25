@@ -156,7 +156,13 @@ priv fn prepare(home: str) -> hako.Identity
     try {
         hakop2p.flush_key(path)?
     } catch {
-        hako.Problem { code, .. } if code == .NotFound => hakop2p.make_key(path)?
+        hako.Problem { code, .. } if code == .NotFound => try {
+            hakop2p.make_key(path)?
+        } catch {
+            // Another setup was faster, and its key is the one to use.
+            hako.Problem { code: found, .. } if found == .Conflict => hakop2p.flush_key(path)?
+            _ => ?
+        }
         _ => ?
     }
     let mine = hakop2p.identity_at(path)?

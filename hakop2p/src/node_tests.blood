@@ -307,15 +307,15 @@ layer Unflushed(folder: bool): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
-test "a key that did not get to the disk is not kept, and one from an earlier try is flushed again" {
+test "a key appears only once it is on the disk, and then stays although its folder could not be flushed" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakop2p") { root =>
             let path = "$root/key"
             for folder in [false, true] {
                 let made: Option<()> = provide { Unflushed(folder) } { try make_key(path) }
-                assert made.is_none() && !std.sys.Fs.exists(path)?
+                // Nothing else is left either way.
+                assert made.is_none() && std.sys.Fs.list(root)?.len() == if folder { 1 } else { 0 }
             }
-            make_key(path)?
             let before = std.sys.Fs.read(path)?
             for folder in [false, true] {
                 let flushed: Option<()> = provide { Unflushed(folder) } { try flush_key(path) }
@@ -323,6 +323,55 @@ test "a key that did not get to the disk is not kept, and one from an earlier tr
             }
             flush_key(path)?
             assert std.sys.Fs.read(path)? == before
+        }?
+    }
+}
+
+/// While the maker of a key flushes the folder, another program flushes and accepts the key. Then the
+/// maker's own flush fails.
+layer AcceptedMeanwhile(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let accepted: Option<()> = try flush_key(path)
+        if accepted.is_some() { let _ = std.sys.Fs.copy_file(path, "$path.accepted")? }
+        fail std.sys.io(.Other(5), "")
+    }
+    ..
+}
+
+/// Just before the maker of a key puts it in place, the key of another program appears there.
+layer FasterRival(rival: str, path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(rival), std.path.OsPath.from_str(path))?
+    }
+    ..
+}
+
+test "a key never takes the place of one that appeared meanwhile" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (rival, path) = ("$root/rival", "$root/key")
+            make_key(rival)?
+            let code: Option<hako.Code> = try {
+                provide { FasterRival(rival, path) } { make_key(path)? }
+                .None
+            } catch {
+                hako.Problem { code, .. } => .Some(code)
+                std.sys.IoError { .. } => .Some(hako.Code.Other)
+            }
+            assert code == .Some(hako.Code.Conflict)
+            assert std.sys.Fs.read(path)? == std.sys.Fs.read(rival)? && std.sys.Fs.list(root)?.len() == 2
+        }?
+    }
+}
+
+test "a key that another program accepted meanwhile is never taken away" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let path = "$root/key"
+            let made: Option<()> = provide { AcceptedMeanwhile(path) } { try make_key(path) }
+            assert made.is_none() && std.sys.Fs.read(path)? == std.sys.Fs.read("$path.accepted")?
+            flush_key(path)?
         }?
     }
 }

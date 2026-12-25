@@ -217,6 +217,40 @@ test "setup does not change the folder before the key is on the disk" {
     }
 }
 
+test "setups at the same time all end with the one key" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            for i in 0..25 {
+                let home = "$root/$i"
+                let _ = hako.init_home(home, "desk")?
+                let others = std.sys.Fs.list(home)?.len()
+                let keys = scope {
+                    let a = fork { try_prepare(home) }
+                    let b = fork { try_prepare(home) }
+                    let c = fork { try_prepare(home) }
+                    let d = try_prepare(home)
+                    [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), d]
+                }
+                let kept = hakop2p.identity_at(key_path(home))?.key.clone()
+                for key in keys { assert key == kept }
+                // The key, and at most the lock that the upgrade takes.
+                assert std.sys.Fs.list(home)?.filter({ e => e.name.starts_with("minip2p.key") }).len() == 1
+                assert std.sys.Fs.list(home)?.len() <= others + 2
+            }
+        }?
+    }
+}
+
+/// The key that this setup ended with, or why it failed.
+priv fn try_prepare(home: str) -> str needs { minip2p.Native, std.sys.Fs, std.sys.Random } {
+    try {
+        prepare(home)?.key.clone()
+    } catch {
+        hako.Problem { text, .. } => text
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+    }
+}
+
 test "a device with the paired key and another ID is trouble, not something to wait for" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakop2p") { root =>
