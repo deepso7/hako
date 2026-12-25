@@ -5,7 +5,8 @@ priv const KEY_MODE: u32 = 384
 priv const KEY_BYTES: u64 = minip2p.SEED_BYTES + 32
 
 /// Makes this device's key: random bytes and their checksum, in a new file at `path` that only its owner may
-/// read. Fails if anything is there, because a new key would end every pairing.
+/// read. Fails if anything is there, because a new key would end every pairing. After any other failure
+/// it takes the file away again, if it can.
 pub fn make_key(path: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
     let seed = try {
         std.sys.Random.bytes(minip2p.SEED_BYTES)?
@@ -21,9 +22,25 @@ pub fn make_key(path: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.
         e => fail e
     }
     defer std.sys.Fs.close_quiet(move fd)
+    // Nobody knows this key yet. It cannot stay, because once a flush has failed, a later one can seem to work
+    // although the file never got to the disk.
+    errdefer { let _removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path) }
     // A crash before the end leaves a file that is too short. That is refused as damaged, never used.
     std.sys.Fs.write_all(fd, seed)?
     std.sys.Fs.write_all(fd, std.crypto.sha256(seed))?
+    flush(fd, path)?
+}
+
+/// Checks the key at `path` and flushes it to the disk. Call it before relying on a key that `make_key` may not
+/// have finished, as when the program was killed. A key that can be read is not always one that would still be
+/// there after a power cut.
+pub fn flush_key(path: str) needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+    let (fd, _) = open_key(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    flush(fd, path)?
+}
+
+priv fn flush(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.sync(fd, .Stable)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
 }

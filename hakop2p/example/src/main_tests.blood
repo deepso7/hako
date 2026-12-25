@@ -189,6 +189,34 @@ test "a failed setup leaves the folder as it was, and a second try uses the same
     }
 }
 
+/// A disk that cannot flush the key, and works for every other file.
+layer KeyUnflushed: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        // The seed and its checksum. No other record is this short.
+        if std.sys.Fs.size(fd)? == 64 { fail std.sys.io(.Other(5), "") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "setup does not change the folder before the key is on the disk" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let home = "$root/desk"
+            let before = hako.init_home(home, "desk")?.v
+            // First with no key, and then with a whole one from a try that was killed before the flush.
+            for killed in [false, true] {
+                if killed { hakop2p.make_key(key_path(home))? }
+                let done: Option<hako.Identity> = provide { KeyUnflushed } { try prepare(home) }
+                assert done.is_none() && hako.open_home(home)?.v == before
+                assert std.sys.Fs.exists(key_path(home))? == killed
+            }
+            let mine = hakop2p.identity_at(key_path(home))?
+            assert prepare(home)?.key == mine.key && hako.open_home(home)?.v == hako.PAIRED_LAYOUT
+        }?
+    }
+}
+
 test "a device with the paired key and another ID is trouble, not something to wait for" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakop2p") { root =>

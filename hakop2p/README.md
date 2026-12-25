@@ -92,6 +92,7 @@ That also gives you `hako` and `minip2p`, at the versions above, and the linker 
 | Call | What it does |
 |---|---|
 | `make_key` | Makes this device's key in a new file that only its owner can read. Never replaces one |
+| `flush_key` | Makes sure that a key from an earlier, interrupted try is on the disk |
 | `identity_at` | What a device with that key proves about itself, for `hako.make_card` and `hako.pair` |
 | `open_node`, `close_node` | Opens this device's end on one private address, and lets go of it. Tasks can share a node |
 | `node_identity`, `node_route` | Who the node is, for `hako.save_paired`, and where others reach it |

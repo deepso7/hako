@@ -294,6 +294,39 @@ test "a key lasts, belongs to one node at a time, and is refused when missing, d
     }
 }
 
+/// A disk that cannot flush the key file, or its folder.
+layer Unflushed(folder: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if !folder { fail std.sys.io(.Other(5), "") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if folder { fail std.sys.io(.Other(5), "") }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "a key that did not get to the disk is not kept, and one from an earlier try is flushed again" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let path = "$root/key"
+            for folder in [false, true] {
+                let made: Option<()> = provide { Unflushed(folder) } { try make_key(path) }
+                assert made.is_none() && !std.sys.Fs.exists(path)?
+            }
+            make_key(path)?
+            let before = std.sys.Fs.read(path)?
+            for folder in [false, true] {
+                let flushed: Option<()> = provide { Unflushed(folder) } { try flush_key(path) }
+                assert flushed.is_none() && std.sys.Fs.read(path)? == before
+            }
+            flush_key(path)?
+            assert std.sys.Fs.read(path)? == before
+        }?
+    }
+}
+
 test "paired devices send a file and collect its reply in both directions, also after a restart" {
     provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
         std.test.with_temp_dir("hakop2p") { root =>

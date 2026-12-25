@@ -110,10 +110,7 @@ priv fn run(command: Paired) -> u8
             if !upgrade_folder && device.v != hako.PAIRED_LAYOUT {
                 fail hako.Problem { text: "older hako programs will refuse $home for good. If that is all right, add --upgrade-folder" }
             }
-            // First, because there is no way back from the upgrade. A key from an earlier try is used again.
-            let mine = make_or_check_key(key_path(home))?
-            hako.upgrade_for_pairing(home)?
-            tell_who(device, mine)
+            tell_who(device, prepare(home)?)
             0
         }
         .Card => {
@@ -151,17 +148,20 @@ priv fn run(command: Paired) -> u8
     }
 }
 
-priv fn make_or_check_key(path: str) -> hako.Identity
+/// Makes the key, or uses the one from an earlier try, and then upgrades the folder. There is no way back from
+/// that, so the key has to be on the disk first.
+priv fn prepare(home: str) -> hako.Identity
     needs { minip2p.Native, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    let path = key_path(home)
     try {
-        hakop2p.identity_at(path)?
+        hakop2p.flush_key(path)?
     } catch {
-        hako.Problem { code, .. } if code == .NotFound => {
-            hakop2p.make_key(path)?
-            hakop2p.identity_at(path)?
-        }
+        hako.Problem { code, .. } if code == .NotFound => hakop2p.make_key(path)?
         _ => ?
     }
+    let mine = hakop2p.identity_at(path)?
+    hako.upgrade_for_pairing(home)?
+    mine
 }
 
 priv fn tell_who(device: hako.Device, mine: hako.Identity) needs { std.sys.Stdio } {
