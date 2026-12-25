@@ -57,7 +57,27 @@ hako-paired send report.pdf --to box --at /ip4/192.168.1.20/udp/4001/quic-v1 --l
 
 `hako back ID FILE` on the box saves a reply, and `hako-paired sync box --at … --listen …` on the desk collects it. `hako peer remove desk` ends a pairing.
 
-It exits `0` when everything is settled, `3` when a later sync has to go on, and `1` for trouble.
+### Leave it running
+
+`run` does both sides in one program, so files and replies travel without another command. Each device names the others and where they run:
+
+```sh
+hako-paired run --listen /ip4/192.168.1.10/udp/4001/quic-v1 --peer box=/ip4/192.168.1.20/udp/4001/quic-v1   # on the desk
+hako-paired run --listen /ip4/192.168.1.20/udp/4001/quic-v1 --peer desk=/ip4/192.168.1.10/udp/4001/quic-v1  # on the box
+```
+
+It has the key to itself, so `send` and `sync` are refused meanwhile. Use `queue`, which only saves a copy in the folder, also while nothing runs:
+
+```sh
+hako-paired queue report.pdf --to box
+```
+
+- **What is saved goes out at once.** `run` looks at the folder once a second. A reply saved with `hako back` makes it call the desk, which then collects the reply. A reply saved within 5 seconds of the last contact may wait for the next one.
+- **Otherwise it makes contact every 30 seconds** (`--every`). While that fails it waits twice as long each time, up to 10 minutes (`--longest`). A device that could not be reached is tried again as soon as it calls, and any device when something is saved.
+- **It stays in the foreground** and installs nothing. Ctrl-C or SIGTERM ends it at once, and the next contact settles what was cut off. If it cannot go on by itself it exits `1`, and does not start again.
+- **`hakod` is separate.** It serves enrolled devices, and `run` only the ones you name.
+
+Without `run`, `send` and `sync` exit `0` when everything is settled, `3` when a later sync has to go on, and `1` for trouble.
 
 ## Use it in a program
 
@@ -85,11 +105,12 @@ That also gives you `hako` and `minip2p`, at the versions this package was teste
 | `identity_at` | What a device with that key proves about itself, for `hako.make_card` and `hako.pair` |
 | `open_node`, `close_node` | Opens this device's end on one private address, and lets go of it. Tasks can share a node |
 | `node_identity`, `node_route` | Who the node is, for `hako.save_paired`, and where others reach it |
+| `queue_file` | Saves a file for a paired device, by the name you gave it. Needs no node, so it works beside a program that has one |
 | `check_route` | Whether an address can be passed to `sync_with`. Ask before `hako.save_paired`, or a mistyped one leaves a file that is sent later |
 | `sync_with` | Contacts one paired device: delivers what is unsettled and collects replies |
 | `serve_next` | Waits for one paired device to call and answers it with `hako.serve_peer` |
 
-Provide `minip2p.Native` beside `std.sys.Host` in `main`. `example/src/main.blood` shows all of it.
+Provide `minip2p.Native` beside `std.sys.Host` in `main`. `example/src/main.blood` shows all of it, and `run.blood` beside it how to keep contact.
 
 - **Only paired devices, by key.** `sync_with` connects to the holder of the paired key or to nobody. A caller whose proved key is not paired is cut off without looking at what it said, also while the node is busy with another device. There is no way to enrol a device here, and `hako.serve` is never used.
 - **The key is the device.** Whoever can read the file can pose as it. A key that is missing, damaged or open to others stops the node, and is never replaced. If it is lost, make a new one and pair again on both sides. Files and replies saved for the old key are not sent to the new one, so save them again.

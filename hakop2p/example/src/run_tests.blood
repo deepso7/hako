@@ -1,0 +1,116 @@
+namespace hakop2p.example
+
+// These run the built program, as those in main_tests.blood do.
+
+/// An address that nothing else uses, because both devices have to know it before either one runs.
+priv fn free_address() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let r = std.sys.Random.bytes(4)?
+    "/ip4/127.${1 + r[0].to_u64() % 250}.${r[1]}.1/udp/${20_000 + r[2].to_u64() * 100 + r[3].to_u64() % 100}/quic-v1"
+}
+
+/// Starts to run `side`. The usual pace is far longer than the test, so what arrives was not found by it.
+priv fn start(side: Side, at: str, other: str, other_at: str) -> std.sys.IoChild
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let args = ["run", "--listen", at.clone(), "--peer", "$other=$other_at", "--every", "300"]
+    std.sys.spawn_io(paired_command(side.home, args), std.sys.SpawnOptions.piped())?
+}
+
+/// Waits for this folder to hold `total` items.
+priv fn holds(home: str, side: hako.Side, total: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..400 {
+        if count(home, side)? >= total { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    count(home, side)? == total
+}
+
+/// Waits until everything `home` sent or answered is known to have arrived.
+priv fn is_settled(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    for _ in 0..400 {
+        let open = false
+        for e in hako.list_entries(home, .Out)?.entries { if !(hako.item_state(home, e.item)? is .Delivered) { open = true } }
+        if !open { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+priv fn queue(home: str, file: str, to: str)
+    needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let r = run_paired(home, ["queue", file.clone(), "--to", to.clone()])?
+    assert r.code == 0 && r.out.starts_with("Saved ")
+}
+
+test "two running devices deliver what is queued and bring back replies, also after one was killed" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+            assert run_paired(box.home, pair_args("${desk.home}.card", "desk", desk.id, desk.key))?.code == 0
+            let file = "$root/file"
+            std.sys.Fs.write(file, std.rand.stream_bytes(1, 2_000_001))?
+            let (at, box_at) = (free_address()?, free_address()?)
+
+            let b = start(box, box_at, "desk", at)?
+            defer std.sys.IoChild.abort(move b)
+            {
+                // The box was first, and tries again because the desk calls.
+                let a = start(desk, at, "box", box_at)?
+                defer std.sys.IoChild.abort(move a)
+                queue(desk.home, file, "box")?
+                assert holds(box.home, .In, 1)? && is_settled(desk.home)?
+                // Queueing needs no key, and everything else still does.
+                assert run_paired(desk.home, send_args("send", file, box_at))?.err.contains("another program is using the key")
+                assert run_paired(desk.home, ["queue", file.clone(), "--to", desk.id.clone()])?.err.contains("is not paired")
+                assert count(desk.home, .Out)? == 1
+
+                // The desk contacts the box because the box calls, and collects the reply.
+                std.sys.Clock.sleep(std.time.nanos(ECHO_NS + SECOND))
+                let arrived = hako.list_entries(box.home, .In)?.entries[0].item.clone()
+                let _ = hako.save_reply(box.home, arrived.id, file)?
+                assert holds(desk.home, .In, 1)? && is_settled(box.home)?
+
+                for _ in 0..3 { queue(desk.home, file, "box")?; queue(box.home, file, "desk")? }
+                assert holds(box.home, .In, 4)? && holds(desk.home, .In, 4)?
+                assert is_settled(desk.home)? && is_settled(box.home)?
+            }
+            queue(desk.home, file, "box")?
+            queue(box.home, file, "desk")?
+            let again = start(desk, at, "box", box_at)?
+            defer std.sys.IoChild.abort(move again)
+            assert holds(box.home, .In, 5)? && holds(desk.home, .In, 5)?
+            assert is_settled(desk.home)? && is_settled(box.home)?
+        }?
+    }
+}
+
+test "running starts only with paired devices at private addresses" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+            let good = "/ip4/127.0.0.1/udp/9/quic-v1"
+            for (peers, why) in [
+                (Vec.new<str>(), "--peer NAME=ADDRESS"), (["box"], "takes NAME=ADDRESS"), (["other=$good"], "is not paired"),
+                (["${box.id}=$good"], "is not paired"), (["box=/ip4/8.8.8.8/udp/9/quic-v1"], "is not a private"),
+                (["box=/ip4/127.0.0.1/udp/0/quic-v1"], "is not a private"), (["box=$good", "box=$good"], "named twice"),
+            ] {
+                let args: Vec<str> = ["run", "--listen", LOOPBACK]
+                for p in peers { args.push("--peer"); args.push(p.clone()) }
+                let r = run_paired(desk.home, args)?
+                assert r.code == 1 && r.out.is_empty() && r.err.contains(why)
+            }
+            for listen in ["/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/8.8.8.8/udp/4001/quic-v1"] {
+                assert run_paired(desk.home, ["run", "--listen", listen.clone(), "--peer", "box=$good"])?.err.contains("is not a private")
+            }
+        }?
+    }
+}
+
+test "contact that keeps failing is tried less and less often, up to the longest wait" {
+    let pace = Pace { every: 30, longest: 200 }
+    assert after(pace, 30, .Unreached) == 60 && after(pace, 60, .Badly) == 120
+    assert after(pace, 120, .Badly) == 200 && after(pace, 200, .Unreached) == 200
+    assert after(pace, 200, .Well) == 30
+}

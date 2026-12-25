@@ -37,6 +37,28 @@ pub enum Paired {
         @cli.Command(value_name: "ADDRESS")
         listen: str
     }
+    /// Answers paired devices, delivers what is saved for the named ones and collects their replies, until you stop it
+    Run {
+        /// This device's own private address
+        @cli.Command(value_name: "ADDRESS")
+        listen: str
+        /// A paired device and where it runs. Repeat it for more devices
+        @cli.Command(value_name: "NAME=ADDRESS")
+        peer: Vec<str>
+        /// Seconds between contacts with a device [default: 30]
+        @cli.Command(value_name: "SECONDS")
+        every: Option<u64>
+        /// The longest wait in seconds while contact keeps failing [default: 600, or --every if longer]
+        @cli.Command(value_name: "SECONDS")
+        longest: Option<u64>
+    }
+    /// Saves a copy of a file for "run" to deliver, also while it is running
+    Queue {
+        @cli.Command(positional: true, complete: "files")
+        file: str
+        /// The paired device
+        to: str
+    }
     /// Saves a copy of a file and delivers it
     Send {
         @cli.Command(positional: true, complete: "files")
@@ -125,9 +147,24 @@ priv fn run(command: Paired) -> u8
             let node = hakop2p.open_node(key_path(home), listen)?
             defer hakop2p.close_node(move node)
             say("serving ${device.name} at ${hakop2p.node_route(node)}")
-            let asked = serve_until_stopped(node, home)?
+            let asked = serve_until_stopped(node, home, [], Pace { every: 0, longest: 0 })?
             say("stopped")
             if asked { 0 } else { 1 }
+        }
+        .Run { listen, peer, every, longest } => {
+            let pace = pace_of(every, longest)?
+            let node = hakop2p.open_node(key_path(home), listen)?
+            defer hakop2p.close_node(move node)
+            let routes = routes_of(home, hakop2p.node_identity(node), peer)?
+            say("running ${device.name} at ${hakop2p.node_route(node)}")
+            let asked = serve_until_stopped(node, home, routes, pace)?
+            say("stopped")
+            if asked { 0 } else { 1 }
+        }
+        .Queue { file, to } => {
+            let item = hakop2p.queue_file(home, hakop2p.identity_at(key_path(home))?, to, file)?.item
+            say("Saved ${item.id}  ${item.name}")
+            0
         }
         .Send { file, to, at, listen } => {
             hakop2p.check_route(at)?
@@ -261,9 +298,9 @@ priv fn contact(node: Shared<Mutex<hakop2p.Node>>, home: str, remote: hako.Ident
     if failed { 1 } else if waiting { 3 } else { 0 }
 }
 
-/// A conversation that is under way when it stops is cut off, and the next sync settles it. Answers whether
-/// it was stopped, and did not end by itself.
-priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str) -> bool
+/// Also keeps contact with the devices in `routes`, if there are any. A conversation that is under way when it
+/// stops is cut off, and the next sync settles it. Answers whether it was stopped, and did not end by itself.
+priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, routes: [Route], pace: Pace) -> bool
     needs {
         minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals,
         std.tasks.Tasks,
@@ -272,10 +309,16 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str) -> boo
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.SignalWatcher.close(move signals)?
     let ended = std.sync.Atomic.new(false)
+    let heard: Mutex<Vec<Heard>> = Mutex.new([])
+    defer { let _ = Mutex.into_inner(move heard) }
     let trouble: Option<std.sys.IoError> = scope {
         let work = fork {
-            serve_for_ever(node, home)
+            serve_for_ever(node, home, heard, !routes.is_empty())
             ended.store(true, .Release)
+        }
+        let contacts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..routes.len() {
+            contacts.push_linear(fork { keep_contact(node, home, routes[i], pace, heard) })
         }
         let trouble: Option<std.sys.IoError> = try {
             while std.sys.Signals.wait(signals, .Some(500_000_000))?.is_none() && !ended.load(.Acquire) {}
@@ -286,6 +329,7 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str) -> boo
         let asked = !ended.load(.Acquire)
         std.tasks.scope_token().cancel()
         std.tasks.Task.join_ok(move work)
+        Vec.drain_with(move contacts) { move c => std.tasks.Task.join_ok(move c) }
         ended.store(!asked, .Release)
         trouble
     }
@@ -293,8 +337,10 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str) -> boo
     !ended.load(.Acquire)
 }
 
-priv fn serve_for_ever(node: Shared<Mutex<hakop2p.Node>>, home: str)
+/// `brief` tells nothing about calls that went well, and other trouble only once in a row.
+priv fn serve_for_ever(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<Vec<Heard>>, brief: bool)
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let last = ""
     while !std.tasks.scope_cancelled() {
         let served = try {
             hakop2p.serve_next(node, home, 1_000_000_000)?
@@ -310,7 +356,15 @@ priv fn serve_for_ever(node: Shared<Mutex<hakop2p.Node>>, home: str)
         }
         let .Some(s) = served else { continue }
         let who = name_of(home, s.who)
-        if s.problem is .Some(p) { complain("$who: ${p.text}") } else { say("$who called") }
+        if s.problem is .Some(p) {
+            let line = "$who: ${p.text}"
+            if !brief || line != last { complain(line) }
+            last = line
+        } else {
+            note_call(heard, s.who.key)
+            if !brief { say("$who called") }
+            last = ""
+        }
     }
 }
 

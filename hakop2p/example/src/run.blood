@@ -1,0 +1,199 @@
+namespace hakop2p.example
+
+// What `run` does beside answering callers: one task for each device it was given, which contacts that
+// device, waits, and starts again.
+
+priv const SECOND: u64 = 1_000_000_000
+priv const DAY: u64 = 86_400
+/// How often a waiting task looks for a reason to go on early.
+priv const LOOK_NS: u64 = SECOND
+/// A device that was just contacted may call back because of it. A call this soon after is no news, and
+/// without this rule two devices would keep each other calling.
+priv const ECHO_NS: u64 = 5 * SECOND
+/// Each device has a task, and so a thread, of its own.
+priv const MAX_ROUTES: u64 = 32
+
+/// A paired device and where its user says it is.
+priv struct Route {
+    name: str
+    at: str
+}
+
+/// Seconds between contacts.
+@derive(Copy)
+priv struct Pace {
+    every: u64
+    /// The longest wait while contact keeps failing.
+    longest: u64
+}
+
+/// When the device with this key last called and was answered to the end.
+priv struct Heard {
+    key: str
+    at: u64
+}
+
+/// How a contact went, which decides when the next one is due.
+@derive(Copy, Eq)
+priv enum Went {
+    Well
+    /// The device was not there. A call from it shows that it is back.
+    Unreached
+    /// Trying again soon may only send the same content again.
+    Badly
+}
+
+priv fn pace_of(every: Option<u64>, longest: Option<u64>) -> Pace fails { hako.Problem } {
+    let pace = Pace { every: every ?? 30, longest: longest ?? std.num.max(600, every ?? 30) }
+    if pace.every == 0 || pace.longest < pace.every || pace.longest > DAY {
+        fail hako.Problem { text: "--every must be at least 1, and --longest from that up to $DAY" }
+    }
+    pace
+}
+
+/// How long to wait if the contact after a wait of `last` seconds fails too.
+priv fn after(pace: Pace, last: u64, went: Went) -> u64 {
+    if went == .Well { pace.every } else { std.num.min(last * 2, pace.longest) }
+}
+
+/// Reads `NAME=ADDRESS` words. Every name has to be paired and every address private before anything starts.
+priv fn routes_of(home: str, mine: hako.Identity, words: [str]) -> Vec<Route>
+    needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+    if words.is_empty() || words.len() > MAX_ROUTES {
+        fail hako.Problem { text: "name 1 to $MAX_ROUTES devices with --peer NAME=ADDRESS" }
+    }
+    let out: Vec<Route> = []
+    for word in words {
+        let parts = word.split("=")
+        if parts.len() != 2 { fail hako.Problem { text: "--peer takes NAME=ADDRESS, not ${hako.printable(word)}" } }
+        let route = Route { name: parts[0].clone(), at: parts[1].clone() }
+        let _ = find_paired(home, mine, route.name)?
+        hakop2p.check_route(route.at)?
+        if out.any({ r => r.name == route.name }) { fail hako.Problem { text: "${route.name} is named twice" } }
+        out.push(route)
+    }
+    out
+}
+
+/// Contacts the device until the task is cancelled.
+priv fn keep_contact(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route, pace: Pace, heard: Mutex<Vec<Heard>>)
+    needs {
+        minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+    } {
+    let before: Vec<str> = []
+    let retry = pace.every
+    while !std.tasks.scope_cancelled() {
+        // Before the contact, so that a file saved while it goes on is noticed after it.
+        let (saved, began) = (outbox_mark(home), std.sys.Clock.now())
+        let (lines, went, key) = contact_once(node, home, route)
+        if std.tasks.scope_cancelled() { return }
+        // Lasting trouble is told once.
+        for line in lines { if !before.contains(line) { say(line) } }
+        before = lines
+        let wait = if went == .Well { pace.every } else { retry }
+        retry = after(pace, wait, went)
+        let news_from: Option<u64> = match went {
+            .Well => .Some(std.sys.Clock.now() + ECHO_NS)
+            .Unreached => .Some(began)
+            .Badly => .None
+        }
+        try {
+            rest(home, key, heard, saved, news_from, wait * SECOND)?
+        } catch {
+            std.tasks.Cancelled { .. } => return
+        }
+    }
+}
+
+/// Waits for `wait_ns`, or until something was saved in the folder or the device called after `news_from`.
+priv fn rest(home: str, key: str, heard: Mutex<Vec<Heard>>, saved: i64, news_from: Option<u64>, wait_ns: u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let left = wait_ns
+    while left > 0 {
+        let nap = std.num.min(left, LOOK_NS)
+        std.tasks.sleep(std.time.nanos(nap))?
+        left -= nap
+        if outbox_mark(home) != saved { return }
+        if news_from is .Some(from) && heard.with({ mut h => h.any({ c => c.key == key && c.at >= from }) }) { return }
+    }
+}
+
+/// Changes when an item or reply is saved in the folder, by any program, and not when one is delivered.
+priv fn outbox_mark(home: str) -> i64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(hako.side_dir(home, .Out))?.modified.ns
+    } catch {
+        std.sys.IoError { .. } => 0
+    }
+}
+
+priv fn note_call(heard: Mutex<Vec<Heard>>, key: str) needs { std.sys.Clock } {
+    let at = std.sys.Clock.now()
+    heard.with { mut h =>
+        h.retain { c => c.key != key }
+        h.push(Heard { key: key.clone(), at })
+    }
+}
+
+/// One contact, what to tell about it, and the key of the device it was for. The pairing is looked up each
+/// time, because it may have ended or been made again.
+priv fn contact_once(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route) -> (Vec<str>, Went, str)
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let remote = find_paired(home, hakop2p.node_identity(node), route.name)?
+        let report = provide { hako.Report.Silent } { hakop2p.sync_with(node, home, remote, route.at)? }
+        let (lines, went) = sum_up(report)
+        (lines, went, remote.key.clone())
+    } catch {
+        hako.Problem { text, .. } => (["${route.name}: $text"], .Badly, "")
+        std.sys.IoError { kind, .. } => (["${route.name}: ${hako.storage_reason(kind)}"], .Badly, "")
+    }
+}
+
+priv fn sum_up(r: hako.SyncReport) -> (Vec<str>, Went) {
+    let (lines, went): (Vec<str>, Went) = ([], .Well)
+    for p in r.peers {
+        match p.outcome {
+            .NoContact(trouble) => {
+                lines.push(trouble.text(p.name))
+                went = if trouble is .Unreachable { .. } { .Unreached } else { .Badly }
+            }
+            _ => lines.push("in contact with ${p.name}")
+        }
+        if p.collect_refused is .Some(why) { lines.push("${p.name} does not let its replies be collected: $why") }
+    }
+    for s in r.sent {
+        let (what, to) = ("${hako.short_id(s.item.id)} ${s.item.name}", s.item.to_name.clone())
+        match s.outcome {
+            .Delivered => lines.push("delivered $what to $to")
+            .Refused(why) => lines.push("$to refused $what: $why")
+            .LocalFailure(why) => {
+                lines.push("trouble with $what on this device: $why")
+                went = .Badly
+            }
+            .Expired { .. } => lines.push("$what to $to expired. Your copy is kept")
+            .Waiting(.NotConfirmed(why)) | .Unknown(.NotConfirmed(why)) => {
+                lines.push("$to did not confirm $what: $why")
+                went = .Badly
+            }
+            .Waiting(.NotAllowed) | .Unknown(.NotAllowed) => lines.push("$what is waiting: sending to $to is not allowed")
+            // The device's own line says why.
+            .Waiting { .. } | .Unknown { .. } => {}
+        }
+    }
+    for reply in r.replies {
+        match reply.outcome {
+            .Received { item, original, path } => {
+                lines.push("received ${hako.short_id(item.id)} ${item.name} from ${reply.peer}, reply to ${original.name}: $path")
+            }
+            .AlreadyHere { .. } => {}
+            .Expired { item, .. } => lines.push("the reply ${item.name} from ${reply.peer} expired")
+            .Failed { id, reason } => {
+                lines.push("did not get reply ${hako.short_id(id)} from ${reply.peer}: $reason")
+                went = .Badly
+            }
+        }
+    }
+    for d in r.damaged { lines.push("damaged item ${hako.short_id(d.id)}: ${d.reason}") }
+    (lines, went)
+}
