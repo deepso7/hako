@@ -440,6 +440,53 @@ priv fn hang_up_and_leave(a: Shared<Mutex<Node>>, home: str)
     hang_up(a, reach_served(a, b, side_of(b, home))?)
 }
 
+/// Calls a device that nobody drives, and is cancelled while it waits.
+priv fn give_up(node: Shared<Mutex<Node>>, address: str)
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let calling = fork { (try reach(node, address)).is_ok() }
+        std.sys.Clock.sleep(std.time.millis(50))
+        std.tasks.Task.cancel(move calling)
+    }
+}
+
+/// Syncs, and answers whether the only device was reached and heard to the end.
+priv fn finishes(node: Shared<Mutex<Node>>, home: str) -> bool
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let report: Option<hako.SyncReport> = try sync(node, home)
+    report is .Some(r) && r.peers.len() == 1 && r.peers[0].outcome is .Finished
+}
+
+test "calls that are cancelled leave nothing behind, and the next one works" {
+    provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let a = open_node()?
+            defer close_node(move a)
+            let b = open_node()?
+            defer close_node(move b)
+            let (desk, box) = (side_of(a, "$root/desk"), side_of(b, "$root/box"))
+            make_homes(desk, box)?
+            // Before there is a connection, and then on one that has a free stream.
+            for _ in 0..3 { give_up(a, box.address) }
+            assert a.with_mutex { mut n => n.dials.is_empty() && n.flows.is_empty() }
+            let ends = run(a, desk, b, box, .Often { times: 1 })
+            assert ends.len() == 1 && ends[0].is_none()
+            for _ in 0..5 { give_up(a, box.address) }
+            assert a.with_mutex { mut n => n.dials.is_empty() && n.flows.len() == 1 && !n.flows[0].active }
+            // The next call is waiting on that stream before the box gets to answer any of them.
+            let (called, served) = scope {
+                let calling = fork { finishes(a, desk.home) }
+                std.sys.Clock.sleep(std.time.millis(50))
+                let served = try serve_next(b, box.home, [desk.who.clone()], 2_000_000_000)
+                (std.tasks.Task.join_ok(move calling), served)
+            }
+            assert served is .Ok(.Some(s)) && s.problem.is_none()
+            assert called
+            assert a.with_mutex { mut n => n.flows.len() == 1 }
+        }?
+    }
+}
+
 /// Finishes one conversation, starts another on the stream it freed, and only then closes the first.
 /// Answers whether the second one is still going, on that same stream.
 priv fn close_late(node: Shared<Mutex<Node>>, peer: hako.Peer) -> bool

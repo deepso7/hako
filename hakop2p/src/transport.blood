@@ -82,6 +82,8 @@ priv fn find_stream(node: Shared<Mutex<Node>>, address: str) -> Option<minip2p.S
         minip2p.Error.Native { reason, .. } if reason == .Gone => return .None
         e => fail native_error(e)
     }
+    // Nobody calls `close` after an `open` that failed, as when the task is cancelled.
+    errdefer hang_up(node, key)
     let since = std.sys.Clock.now()
     while pause(node, since, DIAL_NS)? {
         let answered = try { node.with_mutex { mut n => take_answer(mut n, key)? } } catch { e => fail native_error(e) }
@@ -91,7 +93,6 @@ priv fn find_stream(node: Shared<Mutex<Node>>, address: str) -> Option<minip2p.S
             return .None
         }
     }
-    hang_up(node, key)
     fail hako.Lost { reason: "it did not take a new conversation" }
 }
 
@@ -100,15 +101,22 @@ priv fn find_stream(node: Shared<Mutex<Node>>, address: str) -> Option<minip2p.S
 priv fn start_talk(mut n: Node, conn: u64) -> minip2p.StreamKey
     needs { minip2p.Native } fails { minip2p.Error } {
     for f in mut n.flows {
-        let free = f.ours && f.key.conn == conn && f.ready && !f.gone && !f.active && f.heard_end
-        if free && f.inbox.is_empty() && f.outbox.is_empty() {
+        if !f.ours || f.key.conn != conn || f.gone || f.active { continue }
+        if f.ready && f.heard_end && f.inbox.is_empty() && f.outbox.is_empty() {
             begin(mut f)
+            f.asked = true
             f.outbox.push_u32_be(0)
+            return f.key
+        }
+        // Someone asked and gave up, and the answer is still to come.
+        if f.asked && !(f.ready && f.heard_end) {
+            f.active = true
             return f.key
         }
     }
     let flow = new_flow(n.endpoint.open_stream(conn)?, true)
     flow.active = true
+    flow.asked = true
     let key = flow.key
     n.flows.push(flow)
     key

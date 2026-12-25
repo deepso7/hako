@@ -42,6 +42,8 @@ priv struct Flow {
     gone: bool = false
     /// Whether a conversation on this side is using it.
     active: bool = false
+    /// Whether the peer still has to answer, so that a conversation can begin. Nothing was said since.
+    asked: bool = false
     /// Whether the peer has ended the last conversation.
     heard_end: bool = true
     /// Frames from the peer. The peer gets the room back only as they are read.
@@ -317,6 +319,7 @@ priv fn take_answer(mut n: Node, key: minip2p.StreamKey) -> Option<bool>
     let nothing = std.bytes.Bytes.new()
     match n.read(i, 1, mut nothing)? {
         .End => {
+            n.flows[i].asked = false
             begin(mut n.flows[i])
             .Some(true)
         }
@@ -330,7 +333,9 @@ priv fn Node.hang_up(mut n: Node, key: minip2p.StreamKey) needs { minip2p.Native
     let .Some(i) = find(n.flows, key) else { return }
     if !n.flows[i].active { return }
     n.flows[i].active = false
-    n.flows[i].outbox.push_u32_be(0)
+    // Before the peer has answered there is nothing to end. Saying so would get a second answer, which
+    // would end the next conversation.
+    if !n.flows[i].asked { n.flows[i].outbox.push_u32_be(0) }
     let _ = n.turn()?
 }
 
@@ -382,12 +387,17 @@ priv fn connect(node: Shared<Mutex<Node>>, address: str, timeout_ns: u64) -> Opt
     } catch {
         e => fail native_error(e)
     }
+    errdefer forget_dial(node, id)
     while pause(node, since, timeout_ns)? {
         let settled = node.with_mutex { mut n => take_settled(mut n.dials, id) }
         if settled.is_some() { return settled }
     }
-    node.with_mutex { mut n => n.dials.retain { d => d.id != id } }
+    forget_dial(node, id)
     .None
+}
+
+priv fn forget_dial(node: Shared<Mutex<Node>>, id: minip2p.ConnectId) {
+    node.with_mutex { mut n => n.dials.retain { d => d.id != id } }
 }
 
 priv fn take_settled(mut dials: Vec<Dial>, id: minip2p.ConnectId) -> Option<Dial> {
