@@ -148,7 +148,8 @@ priv fn rest(
         let nap = std.num.min(wait_ns - past, LOOK_NS)
         std.tasks.sleep(std.time.nanos(nap))?
         past += nap
-        if past < how.least_ns { continue }
+        // At the end nothing cuts the wait short any more.
+        if past < how.least_ns || past == wait_ns { continue }
         if outbox_mark(home) != saved || settings_mark(home) != settings { return false }
         if how.news_from is .Some(from) && heard.with({ mut h => h.any({ c => c.key == key && c.at >= from }) }) { return false }
     }

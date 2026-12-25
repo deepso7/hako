@@ -366,6 +366,22 @@ test "a call counts as news only when that cannot go on for ever" {
     }
 }
 
+test "a wait that was over anyway was not cut short" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let heard: Mutex<Vec<Heard>> = Mutex.new([])
+            defer { let _ = Mutex.into_inner(move heard) }
+            // Something was saved since this mark, so the first look finds that.
+            let (saved, settings) = ((-1i64, -1i64), settings_mark(root))
+            let how = Rest { least_ns: 0, news_from: .None }
+            assert rest(root, "", heard, saved, settings, how, SECOND / 1000)?
+            assert !rest(root, "", heard, saved, settings, how, LOOK_NS + 1)?
+            // As after a transfer that was cut off, where the first look that counts is also the last.
+            assert rest(root, "", heard, saved, settings, Rest { least_ns: LOOK_NS + 1, ..how }, LOOK_NS + 1)?
+        }?
+    }
+}
+
 /// Runs a program to its end.
 priv fn shell(script: str, args: [str]) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("/bin/sh")
