@@ -8,8 +8,7 @@ Package {
     test_caps: [.Env, .Scheduler]
     deps: [
         Dep { name: "hako", source: .Git { url: "https://github.com/deepso7/hako.git", rev: "15858806807c79db1b4d4225b76e6c67b3cd6064", path: "core" }, caps: [.Clock, .Fs, .Process, .Random] }
-        // Not released yet, so this is its source, without the native library. The README says how to build that.
-        Dep { name: "minip2p", source: .Git { url: "https://github.com/deepso7/minip2p.git", rev: "c5459adfd56a7e6eead31b6c94f21eb63a1fb7ce", path: "bindings/blood/minip2p" }, allow_ffi: true }
+        Dep { name: "minip2p", source: .Git { url: "https://github.com/deepso7/minip2p-blood.git", tag: "v0.17.1" }, allow_ffi: true }
     ]
     // No C of its own. Blood asks for this where a layer over the binding is provided.
     ffi: Ffi {}

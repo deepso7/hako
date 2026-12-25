@@ -15,7 +15,7 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     env:
       BLOOD_CC: /usr/lib/llvm-21/bin/clang
       # Run the verified download below; never fetch another version.
@@ -76,25 +76,15 @@ jobs:
           HAKO_BIN: ${{ github.workspace }}/build/hako
 
       # The adapter links a native library, so it is a project of its own and nothing above needs it.
-      # Its binding is not released yet, so the library is built here from the commit that it names. It
-      # names a published commit of Hako too, and here it gets the commit under test.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: deepso7/minip2p
-          ref: c5459adfd56a7e6eead31b6c94f21eb63a1fb7ce
-          path: minip2p
-          persist-credentials: false
-      - name: Compare it with the commit the adapter names
-        run: grep -F "$(git -C minip2p rev-parse HEAD)" hakop2p/package.blood
-      - run: rustup toolchain install 1.91.1 --profile minimal
-      - name: Build the native library
-        working-directory: minip2p
-        run: cargo +1.91.1 build --release --locked -p minip2p-blood-cabi
-      - name: Let the linker find it
-        run: echo "LIBRARY_PATH=$GITHUB_WORKSPACE/minip2p/target/release" >> "$GITHUB_ENV"
-
+      # It names a published commit of the library. Here it gets the commit under test.
       - name: Copy the MiniP2P adapter out of the workspace
         run: cp -R hakop2p "$RUNNER_TEMP/hakop2p"
+      # What anyone else gets, so before the library is replaced.
+      - name: Fetch what its lock names
+        working-directory: ${{ runner.temp }}/hakop2p
+        run: blood pkg fetch
+      - name: Check that this left the lock as it is
+        run: cmp hakop2p/package.lock "$RUNNER_TEMP/hakop2p/package.lock"
       - name: Give it the library under test
         working-directory: ${{ runner.temp }}/hakop2p
         run: blood pkg add "file://$GITHUB_WORKSPACE" --tag outside-check --path core --name hako --caps Clock,Fs,Process,Random

@@ -6,22 +6,11 @@
 
 - **Linux on x86-64 only,** with glibc.
 - **Private IPv4 addresses only:** `10.x`, `172.16.x` to `172.31.x`, `192.168.x` and loopback. It listens on one address that you name, never on all of them, and nothing else can be dialed. There is no relay and no discovery, so you also tell each device where the other is.
-- **A native library runs with your program's privileges.** It is built from the commit of MiniP2P that `package.blood` names.
+- **A native library runs with your program's privileges.** It comes prebuilt with the binding, which `package.blood` names. The binding is tested with Blood 0.0.22. This package builds and passes its tests with 0.0.20, like the rest of Hako.
 
 ## Build it
 
-`package.blood` and `package.lock` name the exact commits of Hako and MiniP2P that this was tested with. Blood fetches and checks both, but not the native library, because no release of MiniP2P has it yet. Build that from the same commit with Rust 1.91, in this folder:
-
-```sh
-rev=$(sed -n 's/.*minip2p.git", rev: "\([0-9a-f]*\)".*/\1/p' package.blood)
-git init build/minip2p
-git -C build/minip2p fetch --depth 1 https://github.com/deepso7/minip2p.git "$rev"
-git -C build/minip2p checkout FETCH_HEAD
-(cd build/minip2p && cargo +1.91.1 build --release --locked -p minip2p-blood-cabi)
-export LIBRARY_PATH="$PWD/build/minip2p/target/release"
-```
-
-`LIBRARY_PATH` tells the linker where it is, so set it in every shell that builds. Then, still here:
+`package.blood` names a commit of Hako and a release of the [MiniP2P binding](https://github.com/deepso7/minip2p-blood), and `package.lock` pins the exact content of both. Besides what Hako itself needs, linking takes `ld.lld` and the GCC runtime library (`libgcc_s`). Rust is not needed. In this folder:
 
 ```sh
 blood pkg fetch
@@ -87,7 +76,7 @@ blood pkg add https://github.com/deepso7/hako.git --rev COMMIT --path hakop2p --
 blood pkg fetch
 ```
 
-That also gives you `hako` and `minip2p`, at the versions above, and the linker needs `LIBRARY_PATH` as above. `.Process` is there only because `hako` asks for it. Nothing here starts a program.
+That also gives you `hako` and `minip2p`, at the versions this package was tested with. `.Process` is there only because `hako` asks for it. Nothing here starts a program.
 
 | Call | What it does |
 |---|---|

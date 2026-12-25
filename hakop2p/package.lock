@@ -11,11 +11,11 @@ Lock {
     }
     LockedDep {
       name: "minip2p"
-      url: "https://github.com/deepso7/minip2p.git"
-      version: "0.1.0"
-      commit: "c5459adfd56a7e6eead31b6c94f21eb63a1fb7ce"
-      hash: "blake3:9362c4276033c1803b6112cbcf4b298b28e78dfd80e383445afb7f1fb13bb0c2"
-      path: "bindings/blood/minip2p"
+      url: "https://github.com/deepso7/minip2p-blood.git"
+      version: "0.17.1"
+      ref: "refs/tags/v0.17.1"
+      commit: "b373922c783b9e0e48938a7565f6ab086f161403"
+      hash: "blake3:58fe40e2e5c45f6688b952e92e1f57b00a81512e10c39badb8180cf3791873d8"
       allow_ffi: true
     }
   ]
