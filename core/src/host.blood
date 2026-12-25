@@ -59,7 +59,9 @@ pub fn save_paired(home: str, mine: Identity, remote: Identity, path: str) -> En
 /// stays as it is, and what it does not allow is not done here either.
 ///
 /// Fails before any contact when the two keys are not paired with each other. Once `remove_peer` returns,
-/// a contact under way saves and confirms nothing more, and content stops within 512 KiB.
+/// a contact under way saves no new receipt or reply. At most one message on its way still goes out, even
+/// one that confirms a reply saved before, and content stops within 512 KiB. The lock is never held while
+/// writing to the transport, so that a slow device cannot hold up the folder.
 pub fn sync_paired_over(home: str, mine: Identity, remote: Identity, address: str) -> SyncReport
     needs { std.sys.Fs, Transport, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {

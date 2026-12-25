@@ -692,7 +692,8 @@ priv fn run_errand(e: Errand, device: Device, patience_ns: u64, mut report: Sync
         .None
     } catch {
         Lost { reason } => .Some(try {
-            // After a removal that is the reason, and nothing the device said is kept.
+            // After a removal that is the reason, not what the device said. A removal between this and the
+            // notes below can still leave its words there. They only explain, and settle nothing.
             check_paired(e)?
             reason
         } catch {
