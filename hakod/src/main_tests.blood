@@ -343,18 +343,18 @@ test "the command still tells its user about expired items" {
         std.test.with_temp_dir("hakod") { root =>
             pair(root)?
             // Saved in 1970, so it is long past its week.
-            provide { std.sys.Clock.Fixed } { let _ = save(root, "old")? }
+            provide { std.sys.Clock.Fixed } { let _ = save(root, "long-expired")? }
             let daemon = start(root, "$root/desk", hako_program())?
             defer finish(move daemon)
             assert soon() { log(root)?.contains("in contact with box") }?
             assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
-            assert !log(root)?.contains("old")
+            assert !log(root)?.contains("long-expired")
             assert !std.sys.Fs.exists("$root/desk/notices")?
             let cmd = std.sys.command(hako_program())
             std.sys.arg(mut cmd, "sync")
             cmd.env = .Some(["HAKO_HOME=$root/desk"])
             let told = std.sys.IoChild.close(move std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)?
-            assert told.status is .Code(1) && told.stdout.contains("old expired before box confirmed it")
+            assert told.status is .Code(1) && told.stdout.contains("long-expired expired before box confirmed it")
         }?
     }
 }
