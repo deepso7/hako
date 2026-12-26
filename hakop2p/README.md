@@ -2,7 +2,7 @@
 
 `hakop2p` lets paired devices on a private network send each other Hako files without SSH, over [MiniP2P](https://github.com/deepso7/minip2p), where each device proves its key to the other. It is optional: the `hako` library, `hako` and `hakod` do not use it.
 
-**Experimental.** It has no releases, so you build it from source or add it by commit.
+**Experimental.** Build it from source, or add it to your program by commit.
 
 - **Linux on x86-64** with glibc, **or macOS 15 or later on Apple silicon.** Nothing else.
 - **Between a Mac and a Linux device, or between Linux devices.** Files and replies travel both ways. A Mac may first need [permission to use the local network](#if-a-mac-cannot-reach-the-other-device).

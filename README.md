@@ -145,7 +145,7 @@ presence: box last reached 91 s ago
 - **One regular file per item, up to 100 MiB.** Hako does not send folders.
 - **Nothing happens in the background** unless you leave `hakod` running. Otherwise items move only when you run `send` or `sync`.
 - **Undelivered items expire after 7 days.** Your copy is kept. `hako sync` says so once, after everything else it prints, and exits `1` that time. For a device that is not enrolled, it says so once the device is back. If Hako cannot save that it told you, `hako sync` still delivers and collects first, then prints the storage error and exits `1`. A later sync tells you.
-- **Nothing is cleaned up.** Each side keeps its own copy of every item, so disk use only grows.
+- **Hako keeps saved items after delivery or expiry.** Each side keeps its own copy. A sync clears unfinished transfers from `tmp/` in the Hako folder it runs on, once they are more than a day old.
 - **Slow links need patience.** Over SSH, Hako waits up to 5 minutes for the box to confirm a file after sending its last byte.
 - **Both machines must be awake together** at some point. An unreachable box means "waiting".
 - **On a Mac, received files may not be marked as downloaded,** so macOS might not warn you before you open one.
@@ -218,7 +218,7 @@ HAKO_BIN=$hako/build/hako blood test
 git -C "$hako" tag -d outside-check
 ```
 
-The library has no releases, so name a commit when you add it. Its names can change between commits. These are the calls a program starts with:
+Add the library by commit, because its names can change from one commit to the next. These are the calls a program starts with:
 
 | Call | What it does |
 |---|---|
