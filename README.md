@@ -2,11 +2,17 @@
 
 Send a file to another of your machines, and get the result back tied to the file it answers. Hako says "delivered" only when the other side has confirmed that it saved the file.
 
-**Status: early.** Hako works between machines over SSH, and between two folders on one machine. It is written in [Blood](https://github.com/anomalyco/blood) 0.0.20, which is pre-alpha, so use it with files you can afford to lose.
+Hako works in three ways:
+
+- **Between machines over SSH,** with the `hako` command, and with `hakod` to sync by itself.
+- **Between paired devices on a private network, without SSH,** with the optional, experimental [`hakop2p`](hakop2p/README.md) package.
+- **Between two folders on one machine,** which is an easy way to try it.
+
+It is written in [Blood](https://github.com/anomalyco/blood) 0.0.20, which is pre-alpha, so use it with files you can afford to lose.
 
 ## Build
 
-You need Blood 0.0.20 and Clang 16 or later. Hako is tested on x86-64 Linux and on Apple silicon with macOS 15 or later. Build on each machine: a program built for one system does not run on the other.
+You need Blood 0.0.20 and Clang 16 or later. Hako runs on x86-64 Linux and on Apple silicon with macOS 15 or later. Build on each machine: a program built for one system does not run on the other.
 
 ```sh
 blood build hako.main -o build/hako
@@ -136,10 +142,10 @@ presence: box last reached 91 s ago
 - **One damaged item does not stop the others.** `hako` and `hako sync` name it and exit `1`. `hako peer add` still stops if the damaged item is for the device being enrolled.
 - **The desk is not told about a reply the box cannot read.** If the box's record or receipt for a reply is damaged, the box leaves that reply out and `hako sync` can still exit `0`. Run `hako` on the box to see it.
 - **Received files are inert.** They are never opened or run, and are saved without execute permission.
-- **One regular file per item, up to 100 MiB.** No folders yet.
+- **One regular file per item, up to 100 MiB.** Hako does not send folders.
 - **Nothing happens in the background** unless you leave `hakod` running. Otherwise items move only when you run `send` or `sync`.
 - **Undelivered items expire after 7 days.** Your copy is kept. `hako sync` says so once, after everything else it prints, and exits `1` that time. For a device that is not enrolled, it says so once the device is back. If Hako cannot save that it told you, `hako sync` still delivers and collects first, then prints the storage error and exits `1`. A later sync tells you.
-- **Nothing is cleaned up yet.** Each side keeps its own copy of every item, so disk use only grows.
+- **Nothing is cleaned up.** Each side keeps its own copy of every item, so disk use only grows.
 - **Slow links need patience.** Over SSH, Hako waits up to 5 minutes for the box to confirm a file after sending its last byte.
 - **Both machines must be awake together** at some point. An unreachable box means "waiting".
 - **On a Mac, received files may not be marked as downloaded,** so macOS might not warn you before you open one.
@@ -212,7 +218,7 @@ HAKO_BIN=$hako/build/hako blood test
 git -C "$hako" tag -d outside-check
 ```
 
-The library has no release yet, and its names can still change. These are the calls a program starts with:
+The library has no releases, so name a commit when you add it. Its names can change between commits. These are the calls a program starts with:
 
 | Call | What it does |
 |---|---|
@@ -243,7 +249,7 @@ Every report lists the expired items it met, again each time, so your program ke
 
 ### Letting paired devices in
 
-A program with its own way of connecting can let other devices in, and contact them, without SSH. **Hako has no such connection itself.** It opens no port and proves no key, and no `hako` command pairs devices or sends to one that is only paired. [`hakop2p/`](hakop2p/README.md) is a separate, experimental package that does this over MiniP2P. It is tested between Linux devices on a private network, but on macOS only within one Mac.
+A program with its own way of connecting can let other devices in, and contact them, without SSH. **Hako has no such connection itself.** It opens no port and proves no key, and no `hako` command pairs devices or sends to one that is only paired. [`hakop2p/`](hakop2p/README.md) is a separate, experimental package that does this over MiniP2P, between a Mac and a Linux device or between Linux devices on a private network.
 
 | Call | What it does |
 |---|---|
