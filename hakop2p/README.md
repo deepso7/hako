@@ -2,12 +2,12 @@
 
 `hakop2p` lets paired devices on a private network send each other Hako files without SSH, over [MiniP2P](https://github.com/deepso7/minip2p), where each device proves its key to the other. It is optional: the `hako` library, `hako` and `hakod` do not use it.
 
-**Experimental, and there is no release yet.**
+**Experimental.** Build it from source, or add it to your program by commit.
 
 - **Linux on x86-64** with glibc, **or macOS 15 or later on Apple silicon.** Nothing else.
-- **On a Mac, only tested within that Mac.** It builds there and passes its tests over loopback. Between Linux devices it is tested on a private network, but between a Mac and a Linux device it is not yet.
+- **Between a Mac and a Linux device, or between Linux devices.** Files and replies travel both ways. A Mac may first need [permission to use the local network](#if-a-mac-cannot-reach-the-other-device).
 - **Private IPv4 addresses only:** `10.x`, `172.16.x` to `172.31.x`, `192.168.x` and loopback. It listens on one address that you name, never on all of them, and nothing else can be dialed. There is no relay and no discovery, so you also tell each device where the other is.
-- **A native library runs with your program's privileges.** It comes prebuilt with the binding, which `package.blood` names. The binding is tested with Blood 0.0.22. This package builds and passes its tests with 0.0.20, like the rest of Hako.
+- **A native library runs with your program's privileges.** It comes prebuilt with the binding, which `package.blood` names. The binding's own README asks for Blood 0.0.22, but build this package with 0.0.20, like the rest of Hako.
 
 ## Build it
 
@@ -112,7 +112,7 @@ blood pkg add https://github.com/deepso7/hako.git --rev COMMIT --path hakop2p --
 blood pkg fetch
 ```
 
-That also gives you `hako` and `minip2p`, at the versions this package was tested with. `.Process` is there only because `hako` asks for it. Nothing here starts a program.
+That also gives you `hako` and `minip2p`, at the versions this package names. `.Process` is there only because `hako` asks for it. Nothing here starts a program.
 
 | Call | What it does |
 |---|---|
