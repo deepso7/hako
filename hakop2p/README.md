@@ -4,13 +4,13 @@
 
 **Experimental, and there is no release yet.**
 
-- **Linux on x86-64 only,** with glibc.
+- **Linux on x86-64** with glibc, **or macOS 15 or later on Apple silicon.** Nothing else.
 - **Private IPv4 addresses only:** `10.x`, `172.16.x` to `172.31.x`, `192.168.x` and loopback. It listens on one address that you name, never on all of them, and nothing else can be dialed. There is no relay and no discovery, so you also tell each device where the other is.
 - **A native library runs with your program's privileges.** It comes prebuilt with the binding, which `package.blood` names. The binding is tested with Blood 0.0.22. This package builds and passes its tests with 0.0.20, like the rest of Hako.
 
 ## Build it
 
-`package.blood` names a commit of Hako and a release of the [MiniP2P binding](https://github.com/deepso7/minip2p-blood), and `package.lock` pins the exact content of both. Besides what Hako itself needs, linking takes `ld.lld` and the GCC runtime library (`libgcc_s`). Rust is not needed. In this folder:
+`package.blood` names a commit of Hako and a release of the [MiniP2P binding](https://github.com/deepso7/minip2p-blood), and `package.lock` pins the exact content of both. Besides what Hako itself needs, linking on Linux takes `ld.lld` and the GCC runtime library (`libgcc_s`), and on a Mac Apple's command line tools (`xcode-select --install`). Rust is not needed. In this folder:
 
 ```sh
 blood pkg fetch

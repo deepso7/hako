@@ -1,5 +1,5 @@
-/// `hakop2p`: Hako over MiniP2P, between paired Linux devices on a private network. Experimental and
-/// optional: nothing in Hako uses it.
+/// `hakop2p`: Hako over MiniP2P, between paired devices on a private network. Experimental and optional:
+/// nothing in Hako uses it.
 Package {
     name: "hakop2p"
     version: "0.1.0"
