@@ -5,6 +5,7 @@
 **Experimental, and there is no release yet.**
 
 - **Linux on x86-64** with glibc, **or macOS 15 or later on Apple silicon.** Nothing else.
+- **On a Mac, only tested within that Mac.** It builds there and passes its tests over loopback. Between Linux devices it is tested on a private network, but between a Mac and a Linux device it is not yet.
 - **Private IPv4 addresses only:** `10.x`, `172.16.x` to `172.31.x`, `192.168.x` and loopback. It listens on one address that you name, never on all of them, and nothing else can be dialed. There is no relay and no discovery, so you also tell each device where the other is.
 - **A native library runs with your program's privileges.** It comes prebuilt with the binding, which `package.blood` names. The binding is tested with Blood 0.0.22. This package builds and passes its tests with 0.0.20, like the rest of Hako.
 
@@ -89,6 +90,10 @@ hako-paired queue report.pdf --to box
 - **`hakod` is separate.** It serves enrolled devices, and `run` only the ones you name.
 
 Without `run`, `send` and `sync` exit `0` when everything is settled, `3` when a later sync has to go on, and `1` for trouble.
+
+### If a Mac cannot reach the other device
+
+macOS may block the app that starts `hako-paired`, such as a code editor or another third-party launcher, from the local network, even if `ping` works. Look for that app in **System Settings > Privacy & Security > Local Network**. Allow only apps you trust, because the permission is for the app and not just for Hako.
 
 ## Use it in a program
 
