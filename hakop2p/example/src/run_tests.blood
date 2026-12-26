@@ -2,10 +2,22 @@ namespace hakop2p.example
 
 // These run the built program, as those in main_tests.blood do.
 
-/// An address that nothing else uses, because both devices have to know it before either one runs.
-priv fn free_address() -> str needs { std.sys.Random } fails { std.os.Errno } {
-    let r = std.sys.Random.bytes(4)?
-    "/ip4/127.${1 + r[0].to_u64() % 250}.${r[1]}.1/udp/${20_000 + r[2].to_u64() * 100 + r[3].to_u64() % 100}/quic-v1"
+/// An address that nothing else uses, because both devices have to know it before either one runs. Its port is
+/// below those that Linux and macOS pick for port 0, and macOS has no loopback address but this one.
+priv fn free_address() -> str
+    needs { std.sys.Net, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    for _ in 0..100 {
+        let r = std.sys.Random.bytes(2)?
+        let port = 10_000 + (r[0].to_u64() * 256 + r[1].to_u64()) % 20_000
+        try {
+            std.sys.Net.close_quiet(std.sys.bind_udp(std.sys.SocketAddr.localhost(port.to_u16()))?)
+            return "/ip4/127.0.0.1/udp/$port/quic-v1"
+        } catch {
+            std.sys.IoError { kind, .. } if kind is .Other(code) && code == std.os.EADDRINUSE => continue
+            e => fail e
+        }
+    }
+    fail std.sys.io(.NotFound, "a free port")
 }
 
 /// Starts to run `side`. The usual pace is far longer than the test, so what arrives was not found by it.
@@ -385,13 +397,15 @@ test "a wait that was over anyway was not cut short" {
     }
 }
 
-/// Runs a program to its end.
-priv fn shell(script: str, args: [str]) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("/bin/sh")
-    for a in ["-c", script.clone(), "sh"] { std.sys.arg(mut cmd, a) }
-    for a in args { std.sys.arg(mut cmd, a) }
-    let out = std.sys.IoChild.close(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)?
-    if out.status is .Code(n) { n.to_u64() } else { 999 }
+/// Writes to the pipe at `path` until not one more byte fits. A writer that has to wait is killed.
+priv fn fill(path: str) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    for size in ["4096", "1"] {
+        let cmd = std.sys.command("dd")
+        for a in ["if=/dev/zero", "of=$path", "bs=$size"] { std.sys.arg(mut cmd, a) }
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move c)
+        assert c.wait_within(SECOND)?.is_none()
+    }
 }
 
 test "a program whose output nobody reads any more still stops" {
@@ -417,7 +431,7 @@ test "a program whose output nobody reads any more still stops" {
                 queue(desk.home, file, "box")?
                 assert holds(box.home, if stuck { 2 } else { 1 })?
                 std.sys.Clock.sleep(std.time.nanos(2 * SECOND))
-                let _ = shell("dd if=/dev/zero of=\"$$1\" oflag=nonblock bs=4096; dd if=/dev/zero of=\"$$1\" oflag=nonblock bs=1", [log])?
+                fill(log)?
                 if stuck {
                     queue(desk.home, file, "box")?
                     assert holds(box.home, 3)?

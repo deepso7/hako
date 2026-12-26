@@ -99,3 +99,91 @@ jobs:
         working-directory: ${{ runner.temp }}/hakop2p
         env:
           HAKOD_TESTKIT_BIN: ${{ github.workspace }}/build/hakod-testkit
+
+  # The same steps as above, on the oldest macOS that Blood supports.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      BLOOD_CC: /usr/bin/clang
+      # Run the verified download below; never fetch another version.
+      BLOOD_TOOLCHAIN: local
+      BLOOD_TOOLCHAIN_AUTO: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No caches: Blood 0.0.x can reuse stale objects and test results.
+      - name: Download Blood
+        working-directory: ${{ runner.temp }}
+        run: curl -fsSLO --proto '=https' --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-macos-arm64.tar.gz
+      - name: Verify Blood checksum
+        working-directory: ${{ runner.temp }}
+        run: shasum -a 256 --check "$GITHUB_WORKSPACE/.github/blood-macos.sha256"
+      - name: Verify Blood release attestation
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release verify-asset v0.0.20 blood-0.0.20-macos-arm64.tar.gz -R anomalyco/blood
+      - name: Create Blood folder
+        run: mkdir "$RUNNER_TEMP/blood"
+      - name: Unpack Blood
+        run: tar -xzf "$RUNNER_TEMP/blood-0.0.20-macos-arm64.tar.gz" -C "$RUNNER_TEMP/blood"
+      - name: Add Blood to PATH
+        run: echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - run: '"$BLOOD_CC" --version'
+      - run: blood check
+      - run: blood lint
+      # Some tests run these three programs, so build first.
+      - run: blood build hako.main -o build/hako
+      - run: blood build hakod.main -o build/hakod
+      - run: blood build hakod.testkit.main -o build/hakod-testkit
+      - run: blood test --timeout 240 --slowest 10
+
+      # A program outside this workspace fetches the library from the commit under test. Only then
+      # does Blood hold the library to its own list of permissions, which has no `.Stdio`.
+      - name: Tag this commit in the local checkout only
+        run: git tag outside-check
+      - name: Copy the outside program out of the workspace
+        run: cp -R outside "$RUNNER_TEMP/outside"
+      - name: Fetch the library as another project would
+        working-directory: ${{ runner.temp }}/outside
+        run: blood pkg add "file://$GITHUB_WORKSPACE" --tag outside-check --path core --name hako --caps Clock,Fs,Process,Random
+      - run: blood check
+        working-directory: ${{ runner.temp }}/outside
+      - run: blood lint
+        working-directory: ${{ runner.temp }}/outside
+      - run: blood build outside.main -o build/outside
+        working-directory: ${{ runner.temp }}/outside
+      - run: blood test
+        working-directory: ${{ runner.temp }}/outside
+        env:
+          HAKO_BIN: ${{ github.workspace }}/build/hako
+
+      # The adapter links a native library, so it is a project of its own and nothing above needs it.
+      # It names a published commit of the library. Here it gets the commit under test.
+      - name: Copy the MiniP2P adapter out of the workspace
+        run: cp -R hakop2p "$RUNNER_TEMP/hakop2p"
+      # What anyone else gets, so before the library is replaced.
+      - name: Fetch what its lock names
+        working-directory: ${{ runner.temp }}/hakop2p
+        run: blood pkg fetch
+      - name: Check that this left the lock as it is
+        run: cmp hakop2p/package.lock "$RUNNER_TEMP/hakop2p/package.lock"
+      - name: Give it the library under test
+        working-directory: ${{ runner.temp }}/hakop2p
+        run: blood pkg add "file://$GITHUB_WORKSPACE" --tag outside-check --path core --name hako --caps Clock,Fs,Process,Random
+      - run: blood check
+        working-directory: ${{ runner.temp }}/hakop2p
+      - run: blood lint
+        working-directory: ${{ runner.temp }}/hakop2p
+      # Its tests run this program.
+      - run: blood build hakop2p.example.main -o build/hako-paired
+        working-directory: ${{ runner.temp }}/hakop2p
+      - run: blood test --timeout 240 --slowest 10
+        working-directory: ${{ runner.temp }}/hakop2p
+        env:
+          HAKOD_TESTKIT_BIN: ${{ github.workspace }}/build/hakod-testkit
