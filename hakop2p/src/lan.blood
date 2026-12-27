@@ -55,13 +55,15 @@ priv struct Verified {
 
 /// Opens this device's end on the local network, on an address and port that it picks itself, and finds other
 /// devices there. Its connections use one address, the main one of a wired or Wi-Fi network. `listen` chooses that
-/// address instead, as in `open_node`, but not loopback. An address that several networks have is not used.
+/// address instead, as in `open_node`, but not loopback. An address that is seen on several networks is not used.
 ///
 /// This works without a network too: `follow_lan` moves the node to one, and has to be called again and again.
 /// `lan_state` says where it is. Fails as `open_node` does.
 ///
-/// **Everyone on that network sees this device's key and address.** mDNS is told to use no other network. The key is
-/// public, and only paired devices are served.
+/// **Everyone on that network sees this device's key and address.** The key is public, and only paired devices are
+/// served. mDNS goes by the address and not by the hardware, so it runs on every network that has the address. Not
+/// all of those are seen: a labelled address on Linux and a further one on macOS are missed. Do not use this where
+/// another network of this device may have the same address.
 pub fn open_lan_node(key_path: str, listen: Option<str>) -> Shared<Mutex<Node>>
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock, Links } fails { std.sys.IoError, hako.Problem } {
     let lan = Lan { key_path: key_path.clone(), ip: .None, port: 0, link: .None, stale: true }
