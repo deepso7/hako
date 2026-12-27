@@ -1,0 +1,31 @@
+namespace hakod
+
+// What the daemon says goes through a channel, and one task writes it. So nothing else ever waits for
+// whoever reads the log.
+
+/// How many lines wait for a reader before new ones are left out.
+priv const MAX_WAITING: u64 = 1000
+/// How long the last lines may take. Nobody may be reading them any more.
+priv const LAST_LINES_NS: u64 = 1_000_000_000
+
+/// Never waits.
+priv fn say(log: std.sync.Channel<str>, line: str) { let _ = log.try_send(line.clone()) }
+
+/// Writes the lines as they come, until the channel is closed.
+priv fn write_log(log: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    while true {
+        let line = try { log.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let was_full = log.len() + 1 >= MAX_WAITING
+        write_line(line)
+        if was_full { write_line("the log was not read for a while, so later lines may be missing") }
+    }
+}
+
+/// Syncing matters more than the log when its reader has gone away.
+priv fn write_line(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$line\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => complain("could not write to the log: ${kind.message()}")
+    }
+}

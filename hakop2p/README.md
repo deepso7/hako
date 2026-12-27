@@ -1,6 +1,6 @@
 # Hako over MiniP2P
 
-`hakop2p` lets paired devices on a private network send each other Hako files without SSH, over [MiniP2P](https://github.com/deepso7/minip2p), where each device proves its key to the other. It is optional: the `hako` library, `hako` and `hakod` do not use it.
+`hakop2p` lets paired devices on a private network send each other Hako files without SSH, over [MiniP2P](https://github.com/deepso7/minip2p), where each device proves its key to the other. It is optional: the `hako` library, `hako` and `hakod` are built without it, and only `hakod --lan` starts its example program.
 
 **Experimental.** Build it from source, or add it to your program by commit.
 
@@ -111,7 +111,7 @@ Run this on both devices. Each picks its own address and port, finds every devic
 - **A damaged file or reply does not hold up the rest** as long as none of it is sent. A reply that arrives damaged, or that cannot be saved here, comes again with each contact, so those are at least `--every` apart.
 - **Strangers get nothing.** A device that is not paired is cut off, and `run` tells of at most one a minute.
 - **It stays in the foreground** and installs nothing. Ctrl-C or SIGTERM stops it, as it does `serve`, and the next contact settles what was cut off. If something holds that up, such as another program that keeps the folder locked or a log that nobody reads, it exits after 10 seconds anyway. If it cannot go on by itself it exits `1`, and does not start again.
-- **`hakod` is separate.** It serves enrolled devices, and `run` only paired ones.
+- **`hakod --lan` can run it for you,** beside the enrolled devices that `hakod` syncs with. Then do not start `run` yourself.
 - **Another program can own it.** With `--until-eof` it also stops when its standard input, which has to be a pipe, is closed. The system does that however the program at the other end ends.
 
 Without `run`, `send` and `sync` exit `0` when everything is settled, `3` when a later sync has to go on, and `1` for trouble.

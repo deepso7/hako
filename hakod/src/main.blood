@@ -21,8 +21,13 @@ pub struct Hakod {
     /// The hako program to use [default: the one beside hakod]
     @cli.Command(value_name: "PATH", complete: "files")
     hako: Option<str>
-    /// Also log when each device was last reached
+    /// Also log when each enrolled device was last reached
     presence: bool
+    /// Also sync with paired devices on the local network, with the hako-paired program
+    lan: bool
+    /// The hako-paired program to use, as an absolute path [default: the one beside hakod]
+    @cli.Command(value_name: "PATH", complete: "files")
+    hako_paired: Option<str>
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
@@ -34,9 +39,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.St
             complain("--every must be at least 1, and --longest from that up to $DAY")
             return 2
         }
+        if args.hako_paired is .Some(path) && !(args.lan && path.starts_with("/")) {
+            complain("--hako-paired takes an absolute path, and only with --lan")
+            return 2
+        }
         try {
-            let (home, program) = (home_path()?, args.hako ?? program_beside()?)
-            provide { std.sys.Signals.Live, std.tasks.PoolTasks } { run(home, program, Pace { every, longest }, args.presence)? }
+            let (home, program) = (home_path()?, args.hako ?? program_beside("hako")?)
+            let paired: Option<str> = if args.lan { .Some(paired_program(args.hako_paired)?) } else { .None }
+            provide { std.sys.Signals.Live, std.tasks.PoolTasks } {
+                run(home, program, paired, Pace { every, longest }, args.presence)?
+            }
             0
         } catch {
             hako.Problem { text, .. } => {
@@ -57,13 +69,13 @@ priv fn home_path() -> str needs { std.sys.Env } fails { hako.Problem } {
     "$user/.local/share/hako"
 }
 
-priv fn program_beside() -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    std.path.join(std.path.parent(std.sys.Process.self_path()?) ?? "", "hako")
+priv fn program_beside(name: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    std.path.join(std.path.parent(std.sys.Process.self_path()?) ?? "", name)
 }
 
 /// Holds the folder's daemon lock for as long as it runs. The system frees it however the process
 /// ends. It is not the library's own `lock`, which is only for short changes.
-priv fn run(home: str, program: str, pace: Pace, presence: bool)
+priv fn run(home: str, program: str, paired: Option<str>, pace: Pace, presence: bool)
     needs {
         std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
     }
@@ -84,44 +96,72 @@ priv fn run(home: str, program: str, pace: Pace, presence: bool)
     // Opened before any other thread starts, so that no thread is ended by these signals.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.SignalWatcher.close(move signals)?
-    say("syncing ${device.name} at $home every ${pace.every} s")
-    if presence { say("presence: a device counts as recently reached for ${recent_ns(pace) / 1_000_000_000} s") }
-    sync_until_stopped(home, program, pace, presence, signals)?
-    say("stopped")
+    let log = std.sync.Channel.new<str>(MAX_WAITING)
+    defer std.sync.Channel.release(move log)
+    say(log, "syncing ${device.name} at $home every ${pace.every} s")
+    if presence { say(log, "presence: a device counts as recently reached for ${recent_ns(pace) / 1_000_000_000} s") }
+    sync_until_stopped(home, program, paired, pace, presence, signals, log)?
 }
 
-priv fn sync_until_stopped(home: str, program: str, pace: Pace, presence: bool, signals: std.sys.SignalWatcher)
+priv fn sync_until_stopped(
+    home: str, program: str, paired: Option<str>, pace: Pace, presence: bool, signals: std.sys.SignalWatcher,
+    log: std.sync.Channel<str>,
+)
     needs {
         std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
     }
     fails { std.sys.IoError } {
-    let ended = std.sync.WaitFlag.new()
+    let running = std.sync.Atomic.new(2u64)
+    let (stopping, ended, written) = (std.sync.WaitFlag.new(), std.sync.WaitFlag.new(), std.sync.WaitFlag.new())
+    defer std.sync.WaitFlag.close(move stopping)
     defer std.sync.WaitFlag.close(move ended)
-    scope {
-        let work = fork {
-            sync_for_ever(home, program, pace, presence)
-            ended.notify_all()
+    defer std.sync.WaitFlag.close(move written)
+    let trouble: Option<std.sys.IoError> = scope {
+        // These two are outside the scope that a stop cancels, because they still have work to do then.
+        let writing = fork {
+            write_log(log)
+            written.notify_all()
         }
-        let trouble: Option<std.sys.IoError> = try {
-            while std.sys.Signals.wait(signals, .None)?.is_none() {}
-            .None
-        } catch {
-            e => .Some(e)
+        let lan = fork {
+            if paired is .Some(path) { keep_lan(path, pace, stopping, log) }
+            if running.fetch_sub(1, .AcqRel) == 1 { ended.notify_all() }
         }
-        // Wakes a wait between syncs, and cuts short a contact that is under way.
-        std.tasks.scope_token().cancel()
-        if !ended.wait_timeout(GRACE_NS) {
-            say("stopped during a sync; the next one settles it")
-            std.sys.Process.exit(if trouble.is_some() { 1 } else { 0 })
+        let trouble: Option<std.sys.IoError> = scope {
+            let work = fork {
+                sync_for_ever(home, program, pace, presence, log)
+                if running.fetch_sub(1, .AcqRel) == 1 { ended.notify_all() }
+            }
+            let trouble: Option<std.sys.IoError> = try {
+                while std.sys.Signals.wait(signals, .None)?.is_none() {}
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            stopping.notify_all()
+            // Wakes a wait between syncs, and cuts short a contact that is under way.
+            std.tasks.scope_token().cancel()
+            if !ended.wait_timeout(GRACE_NS) {
+                say(log, "stopped during a sync; the next one settles it")
+                log.close()
+                let _ = written.wait_timeout(LAST_LINES_NS)
+                std.sys.Process.exit(if trouble.is_some() { 1 } else { 0 })
+            }
+            std.tasks.Task.join_ok(move work)
+            trouble
         }
-        std.tasks.Task.join_ok(move work)
-        if trouble is .Some(e) { fail e.clone() }
+        std.tasks.Task.join_ok(move lan)
+        if trouble.is_none() { say(log, "stopped") }
+        log.close()
+        if !written.wait_timeout(LAST_LINES_NS) { std.sys.Process.exit(if trouble.is_some() { 1 } else { 0 }) }
+        std.tasks.Task.join_ok(move writing)
+        trouble
     }
+    if trouble is .Some(e) { fail e.clone() }
 }
 
 /// One sync at a time, until the task is cancelled.
-priv fn sync_for_ever(home: str, program: str, pace: Pace, presence: bool)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn sync_for_ever(home: str, program: str, pace: Pace, presence: bool, log: std.sync.Channel<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let before: Vec<str> = []
     let wait = pace.every
     // Stays empty without `presence`.
@@ -129,12 +169,12 @@ priv fn sync_for_ever(home: str, program: str, pace: Pace, presence: bool)
     while true {
         let (lines, troubled) = sync_once(home, program, presence, mut seen)
         if std.tasks.scope_cancelled() { return }
-        for line in news(before, lines) { say(line) }
+        for line in news(before, lines) { say(log, line) }
         before = lines
         wait = pace.next(wait, troubled)
-        say_changes(home, pace, mut seen)
+        say_changes(home, pace, mut seen, log)
         try {
-            rest(home, pace, wait * 1_000_000_000, mut seen)?
+            rest(home, pace, wait * 1_000_000_000, mut seen, log)?
         } catch {
             std.tasks.Cancelled { .. } => return
         }
@@ -142,26 +182,26 @@ priv fn sync_for_ever(home: str, program: str, pace: Pace, presence: bool)
 }
 
 /// Waits for `wait` nanoseconds. Wakes in between only to log a device that is no longer recent.
-priv fn rest(home: str, pace: Pace, wait: u64, mut seen: Vec<Seen>)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+priv fn rest(home: str, pace: Pace, wait: u64, mut seen: Vec<Seen>, log: std.sync.Channel<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     let left = wait
     while next_lapse(seen, recent_ns(pace), Moment.now()) is .Some(lapse) && lapse < left {
         // Never zero, so that this cannot spin.
         let nap = std.num.max(lapse, 1_000_000)
         std.tasks.sleep(std.time.nanos(nap))?
-        say_changes(home, pace, mut seen)
+        say_changes(home, pace, mut seen, log)
         if nap >= left { return }
         left -= nap
     }
     std.tasks.sleep(std.time.nanos(left))?
 }
 
-priv fn say_changes(home: str, pace: Pace, mut seen: Vec<Seen>)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn say_changes(home: str, pace: Pace, mut seen: Vec<Seen>, log: std.sync.Channel<str>)
+    needs { std.sys.Fs, std.sys.Clock } {
     if seen.is_empty() { return }
     // When the folder cannot be read, nothing says that a device was removed.
     if readable_peers(home) is .Some(enrolled) { keep_enrolled(mut seen, enrolled) }
-    for line in changes(mut seen, recent_ns(pace), Moment.now()) { say(line) }
+    for line in changes(mut seen, recent_ns(pace), Moment.now()) { say(log, line) }
 }
 
 priv fn readable_peers(home: str) -> Option<Vec<hako.Peer>> needs { std.sys.Fs } {
@@ -232,15 +272,6 @@ priv fn reached_otherwise(home: str, r: hako.SyncReport) -> Vec<hako.Peer> needs
         if readable_peer(home, p.name) is .Some(peer) && is_foreign(peer.transport) { out.push(peer.clone()) }
     }
     out
-}
-
-/// Syncing matters more than the log when its reader has gone away.
-priv fn say(line: str) needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out("$line\n")?
-    } catch {
-        std.sys.IoError { kind, .. } => complain("could not write to the log: ${kind.message()}")
-    }
 }
 
 priv fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("hakod: $line") }
