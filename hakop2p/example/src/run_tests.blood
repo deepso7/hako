@@ -89,7 +89,7 @@ test "two running devices deliver what is queued and bring back replies, also af
                 assert sent_ids(desk.home)?.len() == 1
 
                 // The desk contacts the box because the box calls, and collects the reply.
-                std.sys.Clock.sleep(std.time.nanos(ECHO_NS + SECOND))
+                assert a.wait_within(ECHO_NS + SECOND)?.is_none()
                 let arrived = hako.list_entries(box.home, .In)?.entries[0].item.clone()
                 let _ = hako.save_reply(box.home, arrived.id, file)?
                 assert holds(desk.home, 1)? && is_settled(box.home, 1)?
@@ -134,7 +134,7 @@ test "a stranger that keeps calling gets nothing, does not hold up two running d
             let theirs = sent_ids(thief.home)?
             assert theirs.len() == 1 && hako.read_receipt(thief.home, theirs[0])?.is_none()
             let said = std.bytes.Bytes.new()
-            while c.wait_within(1_000_000)?.is_none() { std.sys.Clock.sleep(std.time.millis(50)) }
+            assert c.wait_within(60 * SECOND)?.is_some()
             let _ = b.read_stderr_within(mut said, 5_000_000_000)?
             assert std.text.from_utf8_lossy(said).lines().filter({ l => l.contains("is not paired") }).len() == 1
         }?
@@ -191,7 +191,7 @@ test "a program that waits for the folder's lock still stops, whether it sends o
                 defer finish(move a)
                 // The box has said that it is ready, and the desk may not note that it offers the file.
                 assert has_stage(box.home)?
-                std.sys.Clock.sleep(std.time.millis(500))
+                assert a.wait_within(SECOND / 2)?.is_none()
                 let (code, took) = stop(mut a)?
                 assert code == 0 && took > 5 * SECOND && took < 15 * SECOND
             }?
@@ -206,7 +206,7 @@ test "a program that waits for the folder's lock still stops, whether it sends o
                 queue(desk.home, file, "box")?
                 // The box needs its lock only once it has the whole file, a moment after this.
                 assert has_stage(box.home)?
-                std.sys.Clock.sleep(std.time.millis(500))
+                assert b.wait_within(SECOND / 2)?.is_none()
                 let (code, took) = stop(mut b)?
                 assert code == 0 && took > 5 * SECOND && took < 15 * SECOND
             }?
@@ -245,9 +245,9 @@ test "pairing again and new settings count at once, however long the wait was" {
             let id = deliver_one(desk, box, file)?
 
             hako.remove_peer(desk.home, "box")?
-            std.sys.Clock.sleep(std.time.nanos(3 * SECOND))
+            assert a.wait_within(3 * SECOND)?.is_none()
             let _ = hako.save_reply(box.home, id, file)?
-            std.sys.Clock.sleep(std.time.nanos(3 * SECOND))
+            assert a.wait_within(3 * SECOND)?.is_none()
             assert count(desk.home, .In)? == 0
             assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
             assert holds(desk.home, 1)?
@@ -257,9 +257,9 @@ test "pairing again and new settings count at once, however long the wait was" {
                 v: hako.LAYOUT, name: "box", id: box.id.clone(), transport: "local", address: "$root/none", send: true, back: false,
             }
             hako.save_peer(desk.home, peer)?
-            std.sys.Clock.sleep(std.time.nanos(ECHO_NS + 2 * SECOND))
+            assert a.wait_within(ECHO_NS + 2 * SECOND)?.is_none()
             let _ = hako.save_reply(box.home, id, file)?
-            std.sys.Clock.sleep(std.time.nanos(3 * SECOND))
+            assert a.wait_within(3 * SECOND)?.is_none()
             assert count(desk.home, .In)? == 1
             hako.save_peer(desk.home, hako.Peer { back: true, ..peer.clone() })?
             assert holds(desk.home, 2)?
@@ -430,12 +430,12 @@ test "a program whose output nobody reads any more still stops" {
                 defer finish(move a)
                 queue(desk.home, file, "box")?
                 assert holds(box.home, if stuck { 2 } else { 1 })?
-                std.sys.Clock.sleep(std.time.nanos(2 * SECOND))
+                assert a.wait_within(2 * SECOND)?.is_none()
                 fill(log)?
                 if stuck {
                     queue(desk.home, file, "box")?
                     assert holds(box.home, 3)?
-                    std.sys.Clock.sleep(std.time.nanos(2 * SECOND))
+                    assert a.wait_within(2 * SECOND)?.is_none()
                 }
                 let (code, took) = stop(mut a)?
                 assert code == 0 && took < 15 * SECOND && (took > 5 * SECOND) == stuck
@@ -512,7 +512,7 @@ test "saving files does not send cut-off content again early, and another device
             for i in 1..=4 {
                 queue(desk.home, file, "other")?
                 assert holds(other.home, i)?
-                std.sys.Clock.sleep(std.time.nanos(SECOND))
+                assert a.wait_within(SECOND)?.is_none()
             }
             assert std.sys.Clock.now() - since < 11 * SECOND
             let said = std.bytes.Bytes.new()
@@ -547,7 +547,7 @@ test "a damaged reply that is not handed over does not hold up a good one" {
             while !std.text.from_utf8_lossy(said).contains("did not get reply") {
                 assert a.read_stdout_within(mut said, 40 * SECOND)? > 0
             }
-            std.sys.Clock.sleep(std.time.nanos(ECHO_NS + 2 * SECOND))
+            assert a.wait_within(ECHO_NS + 2 * SECOND)?.is_none()
             assert count(desk.home, .In)? == 0
             // The bad one is asked for again each time, also together with a good one.
             for i in 1..=3 {
@@ -557,6 +557,16 @@ test "a damaged reply that is not handed over does not hold up a good one" {
             assert hako.read_receipt(box.home, bad.id)?.is_none()
         }?
     }
+}
+
+/// Waits until something made now gets a later time than the last change in `dir` has.
+priv fn pass_change(root: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..1000 {
+        std.sys.Fs.write("$root/now", b"now")?
+        if changed_at("$root/now") > changed_at(dir) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
 }
 
 test "only a reply whose content came for nothing slows contact down" {
@@ -569,10 +579,10 @@ test "only a reply whose content came for nothing slows contact down" {
                 defer { let _ = Mutex.into_inner(move stages) }
                 provide { Watched(root, stages) } {
                     // One that is kept has a stage too, and says nothing about the next.
-                    std.sys.Clock.sleep(std.time.millis(20))
+                    assert pass_change(root, dir)?
                     std.sys.Fs.make_dir_all("$dir/kept$stage")?
                     hako.Report.tell(.StillWaiting(sample_item()))
-                    std.sys.Clock.sleep(std.time.millis(20))
+                    assert pass_change(root, dir)?
                     if stage { std.sys.Fs.make_dir_all("$dir/cut")? }
                     hako.Report.tell(.ReplyIgnored { id: "", peer: "box", reason: "" })
                 }
@@ -603,7 +613,7 @@ test "a reply that is saved while another one is collected is not left waiting" 
                 // The desk has the list of replies by now, and cannot finish.
                 assert has_stage(desk.home)?
                 let _ = hako.save_reply(box.home, id, file)?
-                std.sys.Clock.sleep(std.time.nanos(4 * SECOND))
+                assert a.wait_within(4 * SECOND)?.is_none()
             }?
             assert holds(desk.home, 2)? && is_settled(box.home, 2)?
         }?

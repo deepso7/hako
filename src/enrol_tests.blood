@@ -49,7 +49,7 @@ test "peer add names the device before it stops at a damaged item" {
                 let before = std.sys.Fs.read("$home/peers/box.json")?
                 let r = run_hako(home, ["peer", "add", "box", "--local", "$root/box", "--allow", "return"], "y\n")?
                 assert r.code == 1 && r.out == "box answered with ID ${entry.item.to}\n"
-                assert r.err.starts_with("hako: $attempt")
+                assert r.err.starts_with("hako: ") && names_path(r.err, "hako: ", attempt)
                 assert std.sys.Fs.read("$home/peers/box.json")? == before
                 std.sys.Fs.remove_tree(item_dir(home, .Out, entry.item.id))?
             }

@@ -69,7 +69,7 @@ test "another program's syncs do not use up the command's notices" {
             assert told.code == 1 && told.err == "" && told.out == std.text.join([
                 "old expired before box confirmed it. Your copy is kept",
                 "box: answer, reply to question, expired before it was collected",
-                "  it is still on box at $kept", "",
+                "  it is still on box at ${printable(kept)}", "",
             ], "\n")
             let after = run_hako(home, ["sync"], "")?
             assert after.code == 0 && after.out == ""
@@ -105,11 +105,11 @@ test "a notice that cannot be saved does not hold back the sync and is told late
             pair(root, "send")?
             let home = "$root/desk"
             let box = find_peer(home, "box")?.id
-            let _ = put_expired(root, "old", box)?
+            let old = put_expired(root, "old", box)?
             let _ = put_out(root, "f", box)?
             std.sys.Fs.write("$home/notices", b"")?
             let r = run_hako(home, ["sync"], "")?
-            assert r.code == 1 && r.out == "Delivered f to box\n" && r.err.contains("$home/notices")
+            assert r.code == 1 && r.out == "Delivered f to box\n" && names_path(r.err, "hako: ", "$home/notices/${old.id}")
 
             std.sys.Fs.remove("$home/notices")?
             let told = run_hako(home, ["sync"], "")?

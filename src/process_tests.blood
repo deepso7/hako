@@ -72,6 +72,11 @@ priv fn check_side(home: str, side: Side) -> u64
     found.entries.len()
 }
 
+/// Whether `text` has `path` right after `before`. Some messages cut a long path off, and others do not.
+priv fn names_path(text: str, before: str, path: str) -> bool {
+    text.contains("$before$path") || text.contains("$before${printable(path)}")
+}
+
 test "files of every size and name make the round trip" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hako") { root =>
@@ -317,8 +322,8 @@ test "killing the desk at any moment loses and repeats nothing" {
                     stdout: .File { path: "$root/log", append: true }, ..std.sys.SpawnOptions.piped()
                 }
                 let c = std.sys.spawn_io(hako_command("$root/desk", ["send", "$root/f", "--to", "box"]), options)?
-                std.sys.Clock.sleep(std.time.millis((i % 50).to_i64()))
-                std.sys.IoChild.abort(move c)
+                defer std.sys.IoChild.abort(move c)
+                let _ = c.wait_within((i % 50) * 1_000_000)?
             }
             check_receipts("$root/desk", "$root/box")?
             let saved: u64 = 0
@@ -339,8 +344,8 @@ test "killing the desk at any moment loses and repeats nothing" {
             }
             for i in 0..100 {
                 let c = std.sys.spawn_io(hako_command("$root/desk", ["sync"]), std.sys.SpawnOptions.piped())?
-                std.sys.Clock.sleep(std.time.millis((i % 50).to_i64()))
-                std.sys.IoChild.abort(move c)
+                defer std.sys.IoChild.abort(move c)
+                let _ = c.wait_within((i % 50) * 1_000_000)?
             }
             check_receipts("$root/box", "$root/desk")?
             assert run_hako("$root/desk", ["sync"], "")?.code == 0
@@ -619,17 +624,18 @@ test "expired items stay put and are mentioned once" {
             std.sys.Fs.write("$root/f", b"content")?
             let original = saved_id(run_hako("$root/desk", ["send", "$root/f", "--to", "box"], "")?)
             // Saved in 1970, so both are long past their week.
-            provide { std.sys.Clock.Fixed } {
+            let reply = provide { std.sys.Clock.Fixed } {
                 let desk = open_home("$root/desk")?
                 let box = open_home("$root/box")?
                 let full = find_received("$root/box", original)?.item.id
                 let _ = save_outgoing("$root/desk", desk, "$root/f", box.id, "box", .None)?
-                let _ = save_outgoing("$root/box", box, "$root/f", desk.id, "desk", .Some(full))?
+                save_outgoing("$root/box", box, "$root/f", desk.id, "desk", .Some(full))?.item
             }
             let first = run_hako("$root/desk", ["sync"], "")?
             assert first.code == 1
             assert first.out.contains("f expired before box confirmed it")
-            assert first.out.contains("expired before it was collected") && first.out.contains("$root/box/out/")
+            assert first.out.contains("expired before it was collected")
+            assert names_path(first.out, "it is still on box at ", item_file("$root/box", .Out, reply))
             let second = run_hako("$root/desk", ["sync"], "")?
             assert second.code == 0 && second.out == ""
             assert check_side("$root/box", .In)? == 1 && check_side("$root/desk", .In)? == 0

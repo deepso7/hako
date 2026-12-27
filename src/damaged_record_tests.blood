@@ -41,7 +41,7 @@ test "a damaged receipt on the box does not hold back its other replies" {
                 assert sync.code == 0 && sync.err == "" && sync.out.contains("received f, reply to f") && !sync.out.contains("bad")
                 // The desk hears nothing about it, so the box has to say so itself.
                 let status = run_hako("$root/box", [], "")?
-                assert status.code == 1 && status.err.contains("hako: bad: $receipt")
+                assert status.code == 1 && names_path(status.err, "hako: bad: ", receipt)
 
                 std.sys.Fs.remove_tree(receipt)?
                 assert run_hako("$root/desk", ["sync"], "")?.out.contains("received bad, reply to f")
@@ -87,7 +87,7 @@ test "after the greeting the box never names its own paths" {
 
             // Before the greeting, the path helps with setting the box up.
             std.sys.Fs.rename(home, "$root/moved")?
-            assert run_hako("$root/desk", ["sync"], "")?.out.contains("there is no Hako folder at $home")
+            assert run_hako("$root/desk", ["sync"], "")?.out.contains(printable("there is no Hako folder at $home"))
         }?
     }
 }
