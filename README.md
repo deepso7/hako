@@ -8,11 +8,11 @@ Hako works in three ways:
 - **Between paired devices on a private network, without SSH,** with the optional, experimental [`hakop2p`](hakop2p/README.md) package.
 - **Between two folders on one machine,** which is an easy way to try it.
 
-It is written in [Blood](https://github.com/anomalyco/blood) 0.0.20, which is pre-alpha, so use it with files you can afford to lose.
+It is written in [Blood](https://github.com/anomalyco/blood) 0.0.25, which is pre-alpha, so use it with files you can afford to lose.
 
 ## Build
 
-You need Blood 0.0.20 and Clang 16 or later. Hako runs on x86-64 Linux and on Apple silicon with macOS 15 or later. Build on each machine: a program built for one system does not run on the other.
+You need Blood 0.0.25 and Clang 16 or later. Hako runs on x86-64 Linux and on Apple silicon with macOS 15 or later. Build on each machine: a program built for one system does not run on the other.
 
 ```sh
 blood build hako.main -o build/hako

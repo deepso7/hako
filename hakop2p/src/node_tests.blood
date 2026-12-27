@@ -815,6 +815,15 @@ test "only so many calls of paired devices may wait, and a new device always fin
     }
 }
 
+/// Tries `ready` for up to ten seconds, while other tasks keep the nodes going.
+priv fn soon(ready: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if ready() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
 test "calls that wait while the box is busy are all answered" {
     provide { std.sys.Host, minip2p.Native, std.tasks.PoolTasks } {
         std.test.with_temp_dir("hakop2p") { root =>
@@ -825,23 +834,22 @@ test "calls that wait while the box is busy are all answered" {
             let (desk, box) = (side_of(a, root, "desk")?, side_of(b, root, "box")?)
             make_pair(desk, box)?
             let stop = std.sync.Atomic.new(false)
-            let (stalled, done, at_once) = scope {
+            let (stalled, done, busy, at_once) = scope {
                 let serving = fork { serve_all(b, box.home, stop) }
                 let stalling = fork { stall(a, "${box.at}/p2p/${box.who.key}", 1_500_000_000) }
-                std.sys.Clock.sleep(std.time.millis(300))
+                let busy = soon() { talks_of(b) == 1 && waiting_at(b).0 == 0 }
                 let c1 = fork { finishes(a, desk.home, box) }
                 let c2 = fork { finishes(a, desk.home, box) }
                 let c3 = fork { finishes(a, desk.home, box) }
-                std.sys.Clock.sleep(std.time.millis(500))
-                let at_once = waiting_at(b).0
+                let at_once = soon() { waiting_at(b).0 == 3 }
                 let done = finishes(a, desk.home, box)
                 for last in [std.tasks.Task.join_ok(move c1), std.tasks.Task.join_ok(move c2), std.tasks.Task.join_ok(move c3)] { done = done && last }
                 let stalled = std.tasks.Task.join_ok(move stalling)
                 stop.store(true, .Release)
                 let _ = std.tasks.Task.join_ok(move serving)
-                (stalled, done, at_once)
+                (stalled, done, busy, at_once)
             }
-            assert stalled && done && at_once == 3
+            assert stalled && done && busy && at_once
         }?
     }
 }
@@ -860,13 +868,11 @@ test "a stranger is cut off while this side only syncs" {
             let stop = std.sync.Atomic.new(false)
             // The box takes the conversation and does not answer, so the desk waits for its greeting.
             let (seen, reached) = scope {
-                let holding = fork { hold(b, stop) }
                 let flooding = fork { flood(c, "${desk.at}/p2p/${desk.who.key}", a, stop) }
                 let syncing = fork { finishes(a, desk.home, box) }
-                std.sys.Clock.sleep(std.time.millis(4_000))
+                hold(b, 4_000_000_000)
                 stop.store(true, .Release)
                 let seen = std.tasks.Task.join_ok(move flooding)
-                std.tasks.Task.join_ok(move holding)
                 (seen, std.tasks.Task.join_ok(move syncing))
             }
             assert !reached && seen.connections > 1 && seen.longest_ns < 2_000_000_000
@@ -875,13 +881,11 @@ test "a stranger is cut off while this side only syncs" {
     }
 }
 
-/// Keeps the node going until `stop` and answers nobody. Then it cuts every call off.
-priv fn hold(node: Shared<Mutex<Node>>, stop: std.sync.Atomic<bool>)
+/// Keeps the node going for this long and answers nobody. Then it cuts every call off.
+priv fn hold(node: Shared<Mutex<Node>>, time_ns: u64)
     needs { minip2p.Native, std.sys.Poll, std.sys.Clock } {
     let since = std.sys.Clock.now()
-    while !stop.load(.Acquire) {
-        if !(try { pause(node, since, 60_000_000_000)? } catch { std.sys.IoError { .. } => false }) { return }
-    }
+    while try { pause(node, since, time_ns)? } catch { std.sys.IoError { .. } => return } {}
     hang_up_all(node)
 }
 
@@ -977,7 +981,7 @@ test "calls that are cancelled leave nothing behind, and the next one works" {
             // The next call is waiting before the box hears of any of them, and the box answers only once.
             let (called, served) = scope {
                 let calling = fork { finishes(a, desk.home, box) }
-                std.sys.Clock.sleep(std.time.millis(50))
+                let _ = try rest(a, 50_000_000)
                 let served: Option<Option<Served>> = try serve_next(b, box.home, 2_000_000_000)
                 (std.tasks.Task.join_ok(move calling), served)
             }

@@ -36,7 +36,7 @@ test "a record the box cannot read is a failure to retry, not a refusal" {
             assert session()? == "ready stored"
 
             let record = "${item_dir("/box", .In, ITEM)}/item.json"
-            if bytes is .Some(b) { std.sys.Fs.write(record, b.clone())? } else { std.sys.Fs.remove(record)? }
+            if bytes is .Some(b) { std.sys.Fs.write(record, b)? } else { std.sys.Fs.remove(record)? }
             let a = offer(item)?
             assert a.op == "failed" && a.id == ITEM
             assert !a.reason.is_empty() && !a.reason.contains("/box")

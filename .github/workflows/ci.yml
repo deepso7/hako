@@ -29,7 +29,7 @@ jobs:
       # No caches: Blood 0.0.x can reuse stale objects and test results.
       - name: Download Blood
         working-directory: ${{ runner.temp }}
-        run: curl -fsSLO --proto '=https' --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-x86_64.tar.gz
+        run: curl -fsSLO --proto '=https' --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
       - name: Verify Blood checksum
         working-directory: ${{ runner.temp }}
         run: sha256sum --check "$GITHUB_WORKSPACE/.github/blood.sha256"
@@ -37,11 +37,11 @@ jobs:
         working-directory: ${{ runner.temp }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release verify-asset v0.0.20 blood-0.0.20-linux-x86_64.tar.gz -R anomalyco/blood
+        run: gh release verify-asset v0.0.25 blood-0.0.25-linux-x86_64.tar.gz -R anomalyco/blood
       - name: Create Blood folder
         run: mkdir "$RUNNER_TEMP/blood"
       - name: Unpack Blood
-        run: tar -xzf "$RUNNER_TEMP/blood-0.0.20-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/blood"
+        run: tar -xzf "$RUNNER_TEMP/blood-0.0.25-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/blood"
       - name: Add Blood to PATH
         run: echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
 
@@ -117,7 +117,7 @@ jobs:
       # No caches: Blood 0.0.x can reuse stale objects and test results.
       - name: Download Blood
         working-directory: ${{ runner.temp }}
-        run: curl -fsSLO --proto '=https' --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-macos-arm64.tar.gz
+        run: curl -fsSLO --proto '=https' --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz
       - name: Verify Blood checksum
         working-directory: ${{ runner.temp }}
         run: shasum -a 256 --check "$GITHUB_WORKSPACE/.github/blood-macos.sha256"
@@ -125,11 +125,11 @@ jobs:
         working-directory: ${{ runner.temp }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release verify-asset v0.0.20 blood-0.0.20-macos-arm64.tar.gz -R anomalyco/blood
+        run: gh release verify-asset v0.0.25 blood-0.0.25-macos-arm64.tar.gz -R anomalyco/blood
       - name: Create Blood folder
         run: mkdir "$RUNNER_TEMP/blood"
       - name: Unpack Blood
-        run: tar -xzf "$RUNNER_TEMP/blood-0.0.20-macos-arm64.tar.gz" -C "$RUNNER_TEMP/blood"
+        run: tar -xzf "$RUNNER_TEMP/blood-0.0.25-macos-arm64.tar.gz" -C "$RUNNER_TEMP/blood"
       - name: Add Blood to PATH
         run: echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
 

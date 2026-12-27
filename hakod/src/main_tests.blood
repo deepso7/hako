@@ -138,7 +138,7 @@ test "a box that was away gets its item once it is back" {
             defer finish(move daemon)
             assert soon() { log(root)?.contains("could not reach box") }?
             // Long enough for more tries, which say nothing new.
-            std.sys.Clock.sleep(std.time.seconds(4))
+            assert daemon.wait_within(4_000_000_000)?.is_none()
             assert log(root)?.split("could not reach box").len() == 2
             assert hako.item_state("$root/desk", item)? is .Waiting { .. }
             assert !std.sys.Fs.exists("$root/box")?
@@ -213,7 +213,7 @@ test "presence follows a box that goes away, comes back, is replaced and is remo
             assert soon() { is_now(root, reached)? }?
             hako.remove_peer(desk, "box")?
             // Longer than it would have stayed recent.
-            std.sys.Clock.sleep(std.time.seconds(4))
+            assert daemon.wait_within(4_000_000_000)?.is_none()
             assert is_now(root, reached)?
             assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
         }?
@@ -229,7 +229,7 @@ test "presence contacts no device that a sync leaves alone" {
             hako.save_peer("$root/desk", hako.Peer { back: false, ..box })?
             let daemon = start_with(root, "$root/desk", hako_program(), ["--presence", "--every", "1", "--longest", "2"])?
             defer finish(move daemon)
-            std.sys.Clock.sleep(std.time.seconds(2))
+            assert daemon.wait_within(2_000_000_000)?.is_none()
             let start = "a device counts as recently reached for N s"
             assert presence_lines(root)? == [start.clone()]
             let item = save(root, "f")?
@@ -325,7 +325,7 @@ test "stopping has a time limit when a sync cannot be cut short" {
             let daemon = start(root, "$root/desk", testkit())?
             defer finish(move daemon)
             assert soon() { std.sys.Fs.exists("$root/box.pid")? }?
-            std.sys.Clock.sleep(std.time.millis(500))
+            assert daemon.wait_within(500_000_000)?.is_none()
             assert stop(mut daemon, TERM, 20)? is .Some(.Code(0))
             assert log(root)?.ends_with("\nstopped during a sync; the next one settles it\n")
             assert hako.item_state("$root/desk", item)? is .Waiting { .. }
@@ -375,7 +375,7 @@ test "a peer that needs another program is left alone, and the others are synced
             defer finish(move daemon)
             assert soon() { is_delivered("$root/desk", item)? }?
             // Long enough for more syncs, which say nothing new.
-            std.sys.Clock.sleep(std.time.seconds(3))
+            assert daemon.wait_within(3_000_000_000)?.is_none()
             assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
             let text = log(root)?
             assert text.split("leaving far to the program that connects to it").len() == 2

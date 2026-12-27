@@ -7,7 +7,7 @@
 - **Linux on x86-64** with glibc, **or macOS 15 or later on Apple silicon.** Nothing else.
 - **Between a Mac and a Linux device, or between Linux devices.** Files and replies travel both ways. A Mac may first need [permission to use the local network](#if-a-mac-cannot-reach-the-other-device).
 - **Private IPv4 addresses only:** `10.x`, `172.16.x` to `172.31.x`, `192.168.x` and loopback. It listens on one address that you name, never on all of them, and nothing else can be dialed. There is no relay and no discovery, so you also tell each device where the other is.
-- **A native library runs with your program's privileges.** It comes prebuilt with the binding, which `package.blood` names. The binding's own README asks for Blood 0.0.22, but build this package with 0.0.20, like the rest of Hako.
+- **A native library runs with your program's privileges.** It comes prebuilt with the binding, which `package.blood` names. The binding's own README asks for Blood 0.0.22, but build this package with 0.0.25, like the rest of Hako.
 
 ## Build it
 

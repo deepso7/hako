@@ -120,7 +120,7 @@ test "an item whose state cannot be read does not hide or hold back the others" 
                     assert sync.out.contains("Waiting: gone is not enrolled, so f was not sent")
                     for r in [status, sync] {
                         assert r.err.lines().len() == 2
-                        for path in paths { assert r.err.contains("hako: bad: $path") }
+                        for path in paths { assert names_path(r.err, "hako: bad: ", path) }
                     }
                     assert item_state("$root/desk", good)? is .Delivered
                     for id in [known, other, stuck] { std.sys.Fs.remove_tree(item_dir("$root/desk", .Out, id))? }

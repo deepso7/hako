@@ -72,6 +72,11 @@ priv fn check_side(home: str, side: Side) -> u64
     found.entries.len()
 }
 
+/// Whether `text` has `path` right after `before`. Some messages cut a long path off, and others do not.
+priv fn names_path(text: str, before: str, path: str) -> bool {
+    text.contains("$before$path") || text.contains("$before${printable(path)}")
+}
+
 test "files of every size and name make the round trip" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hako") { root =>
@@ -306,19 +311,55 @@ priv fn check_receipts(from: str, to: str) needs { std.sys.Fs, std.test.Asserts 
     }
 }
 
+/// How many whole items wait at `home` to be put in their place.
+priv fn count_staged(home: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for stage in std.sys.Fs.list("$home/tmp")? {
+        if std.sys.Fs.exists("$home/tmp/${stage.name}/item.json")? { n += 1 }
+    }
+    n
+}
+
+/// Runs the desk while the lock of `to` is taken, so that what arrives there cannot be put in its place. Kills
+/// the desk once a whole item waits for that, however fast the machine is.
+priv fn kill_before_placing(root: str, args: [str], to: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$to/lock", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    let (placed, staged) = (check_side(to, .In)?, count_staged(to)?)
+    let c = std.sys.spawn_io(hako_command("$root/desk", args), logged(root))?
+    defer std.sys.IoChild.abort(move c)
+    for _ in 0..1000 {
+        if count_staged(to)? > staged { break }
+        assert c.wait_within(20_000_000)?.is_none()
+    }
+    assert count_staged(to)? == staged + 1 && check_side(to, .In)? == placed
+}
+
+priv fn logged(root: str) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdout: .File { path: "$root/log", append: true }, ..std.sys.SpawnOptions.piped() }
+}
+
+/// When to kill the desk in try `i` of 100: at each of the first 50 milliseconds, and then further apart,
+/// because a slow disk takes longer than that to save a file.
+priv fn kill_after(i: u64) -> u64 { (if i < 50 { i } else { (i - 50) * 4 }) * 1_000_000 }
+
 test "killing the desk at any moment loses and repeats nothing" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hako") { root =>
             pair(root, "send,return")?
             std.sys.Fs.write("$root/f", noise(1, 2_000_000))?
             std.sys.Fs.write("$root/log", b"")?
+            let send = ["send", "$root/f", "--to", "box"]
+            kill_before_placing(root, send, "$root/box")?
+            assert std.sys.Fs.read_text("$root/log")?.starts_with("Saved ")
+            let first = list_entries("$root/desk", .Out)?.entries[0].item.clone()
+            assert item_state("$root/desk", first)? is .Unknown { .. }
             for i in 0..100 {
-                let options = std.sys.SpawnOptions {
-                    stdout: .File { path: "$root/log", append: true }, ..std.sys.SpawnOptions.piped()
-                }
-                let c = std.sys.spawn_io(hako_command("$root/desk", ["send", "$root/f", "--to", "box"]), options)?
-                std.sys.Clock.sleep(std.time.millis((i % 50).to_i64()))
-                std.sys.IoChild.abort(move c)
+                let c = std.sys.spawn_io(hako_command("$root/desk", send), logged(root))?
+                defer std.sys.IoChild.abort(move c)
+                let _ = c.wait_within(kill_after(i))?
             }
             check_receipts("$root/desk", "$root/box")?
             let saved: u64 = 0
@@ -337,10 +378,12 @@ test "killing the desk at any moment loses and repeats nothing" {
             for e in list_entries("$root/box", .In)?.entries {
                 assert run_hako("$root/box", ["back", e.item.id.clone(), "$root/f"], "")?.code == 0
             }
+            kill_before_placing(root, ["sync"], "$root/desk")?
+            for e in list_entries("$root/box", .Out)?.entries { assert read_receipt("$root/box", e.item.id)?.is_none() }
             for i in 0..100 {
                 let c = std.sys.spawn_io(hako_command("$root/desk", ["sync"]), std.sys.SpawnOptions.piped())?
-                std.sys.Clock.sleep(std.time.millis((i % 50).to_i64()))
-                std.sys.IoChild.abort(move c)
+                defer std.sys.IoChild.abort(move c)
+                let _ = c.wait_within(kill_after(i))?
             }
             check_receipts("$root/box", "$root/desk")?
             assert run_hako("$root/desk", ["sync"], "")?.code == 0
@@ -619,17 +662,18 @@ test "expired items stay put and are mentioned once" {
             std.sys.Fs.write("$root/f", b"content")?
             let original = saved_id(run_hako("$root/desk", ["send", "$root/f", "--to", "box"], "")?)
             // Saved in 1970, so both are long past their week.
-            provide { std.sys.Clock.Fixed } {
+            let reply = provide { std.sys.Clock.Fixed } {
                 let desk = open_home("$root/desk")?
                 let box = open_home("$root/box")?
                 let full = find_received("$root/box", original)?.item.id
                 let _ = save_outgoing("$root/desk", desk, "$root/f", box.id, "box", .None)?
-                let _ = save_outgoing("$root/box", box, "$root/f", desk.id, "desk", .Some(full))?
+                save_outgoing("$root/box", box, "$root/f", desk.id, "desk", .Some(full))?.item
             }
             let first = run_hako("$root/desk", ["sync"], "")?
             assert first.code == 1
             assert first.out.contains("f expired before box confirmed it")
-            assert first.out.contains("expired before it was collected") && first.out.contains("$root/box/out/")
+            assert first.out.contains("expired before it was collected")
+            assert names_path(first.out, "it is still on box at ", item_file("$root/box", .Out, reply))
             let second = run_hako("$root/desk", ["sync"], "")?
             assert second.code == 0 && second.out == ""
             assert check_side("$root/box", .In)? == 1 && check_side("$root/desk", .In)? == 0
