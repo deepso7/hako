@@ -13,11 +13,11 @@ pub fn sync_with(node: Shared<Mutex<Node>>, home: str, remote: hako.Identity, at
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, hako.Report }
     fails { std.sys.IoError, hako.Problem } {
     check_route(at)?
-    sync_at(node, home, remote, at)?
+    provide { AnyWay } { sync_at(node, home, remote, at)? }
 }
 
 priv fn sync_at(node: Shared<Mutex<Node>>, home: str, remote: hako.Identity, at: str) -> hako.SyncReport
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, hako.Report }
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, hako.Report, Way }
     fails { std.sys.IoError, hako.Problem } {
     if remote.transport != TRANSPORT || !is_key(remote.key) {
         fail hako.Problem { text: "that device is not reached over MiniP2P" }
@@ -35,7 +35,7 @@ pub fn check_route(at: str) fails { hako.Problem } {
 
 /// The connecting side. Private, because a device that is only enrolled has no key to compare.
 priv layer Dialed(node: view Shared<Mutex<Node>>, home: str): hako.Transport
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, Way } {
     // The stream of the open conversation, if there is one.
     let line: Shared<Mutex<Option<minip2p.StreamKey>>> = std.sync.Shared.new_mutex(Option<minip2p.StreamKey>.None)
 
@@ -75,7 +75,7 @@ priv layer Dialed(node: view Shared<Mutex<Node>>, home: str): hako.Transport
 
 /// Opens a conversation with the holder of the key in `address`, there or where it is found.
 priv fn reach(node: Shared<Mutex<Node>>, address: str, patience_ns: u64) -> minip2p.StreamKey
-    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { hako.Lost } {
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock, Way } fails { hako.Lost } {
     // MiniP2P answers with a connection it already has, and that may be one the other side has dropped,
     // as when it was restarted. Nothing was said on it yet, so trying another is safe.
     let addresses = dialable(node, address)?

@@ -123,32 +123,20 @@ priv struct Crew {
     active: Vec<str>
     /// Those whose task has not taken them yet.
     waiting: Vec<Route>
+    /// How many tasks are still to be started.
+    missing: u64
 }
 
-/// Adds the devices of `whom` that have no task yet. Answers how many tasks to start.
-priv fn add_to_crew(node: Shared<Mutex<hakop2p.Node>>, home: str, whom: Whom, crew: Mutex<Crew>) -> u64
-    needs { std.sys.Fs } {
-    let all: Vec<Route> = match whom {
-        .Nobody => []
-        .Named(routes) => routes.clone()
-        .Found => {
-            let found: Vec<Route> = []
-            // Whoever has a task keeps it, whatever happens to the folder.
-            if paired_now(node, home) is .Paired(paired) {
-                for p in paired { found.push(Route { name: p.name.clone(), at: .None }) }
-            }
-            found
-        }
-    }
+/// Adds the devices that have no task yet. Whoever waits for signals starts the tasks, and never reads the folder
+/// itself, because that could keep it from stopping the program.
+priv fn add_to_crew(crew: Mutex<Crew>, routes: [Route]) {
     crew.with { mut c =>
-        let count: u64 = 0
-        for r in all {
+        for r in routes {
             if c.active.len() >= MAX_ROUTES || c.active.contains(r.name) { continue }
             c.active.push(r.name.clone())
             c.waiting.push(r.clone())
-            count += 1
+            c.missing += 1
         }
-        count
     }
 }
 
@@ -187,11 +175,11 @@ priv struct Seen {
 
 /// Keeps the node on this device's network until the task is cancelled, and tells when that or a paired device's
 /// address changes. Answers false if it cannot go on.
-priv fn keep_on_lan(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<Vec<Heard>>) -> bool
+priv fn keep_on_lan(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<Vec<Heard>>, crew: Mutex<Crew>) -> bool
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, hakop2p.Links } {
     let (told, unreadable) = ("", "")
     let said: Vec<u64> = []
-    let seen: Vec<Seen> = []
+    let (seen, place): (Vec<Seen>, Option<str>) = ([], .None)
     while !std.tasks.scope_cancelled() {
         try {
             hakop2p.follow_lan(node)?
@@ -211,8 +199,14 @@ priv fn keep_on_lan(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<V
             say(line)
             told = line
         }
+        // From a new address a device may be reached that was not before, although it is where it was.
+        if now.route != place { seen = [] }
+        place = now.route.clone()
         match paired_now(node, home) {
             .Paired(paired) => {
+                let found: Vec<Route> = []
+                for p in paired { found.push(Route { name: p.name.clone(), at: .None }) }
+                add_to_crew(crew, found)
                 if !unreadable.is_empty() { say("the pairings can be read again") }
                 unreadable = ""
                 note_found(node, paired, mut seen, heard)
@@ -253,7 +247,7 @@ priv fn note_found(node: Shared<Mutex<hakop2p.Node>>, paired: [hako.Pairing], mu
 /// Contacts the device until the task is cancelled, or, if the device is one that is found, until its pairing ends.
 priv fn keep_contact(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route, pace: Pace, heard: Mutex<Vec<Heard>>)
     needs {
-        minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+        minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, hakop2p.Links,
     } {
     let before: Vec<str> = []
     let retry = pace.every
@@ -344,7 +338,7 @@ priv layer Watched(home: str, stages: view Mutex<Stages>): hako.Report needs { s
 
 /// One contact. The pairing is looked up each time, because it may have ended or been made again.
 priv fn contact_once(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route) -> Contacted
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, hakop2p.Links } {
     let remote = try {
         find_paired(home, hakop2p.node_identity(node), route.name)?
     } catch {

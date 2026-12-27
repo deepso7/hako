@@ -337,8 +337,9 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, whom: 
     defer std.sync.WaitFlag.close(move quiet)
     let heard: Mutex<Vec<Heard>> = Mutex.new([])
     defer { let _ = Mutex.into_inner(move heard) }
-    let crew = Mutex.new(Crew { active: [], waiting: [] })
+    let crew = Mutex.new(Crew { active: [], waiting: [], missing: 0 })
     defer { let _ = Mutex.into_inner(move crew) }
+    if whom is .Named(routes) { add_to_crew(crew, routes) }
     let trouble: Option<std.sys.IoError> = scope {
         let work = fork {
             serve_for_ever(node, home, heard, whom)
@@ -350,13 +351,13 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, whom: 
             let _ = running.fetch_add(1, .AcqRel)
             contacts.push_linear(fork {
                 // Without it the node would be left behind on an old address.
-                if !keep_on_lan(node, home, heard) { ended.store(true, .Release) }
+                if !keep_on_lan(node, home, heard, crew) { ended.store(true, .Release) }
                 if running.fetch_sub(1, .AcqRel) == 1 { quiet.notify_all() }
             })
         }
         let trouble: Option<std.sys.IoError> = try {
             while !ended.load(.Acquire) {
-                for _ in 0..add_to_crew(node, home, whom, crew) {
+                for _ in 0..crew.with({ mut c => std.mem.replace(mut c.missing, 0) }) {
                     let _ = running.fetch_add(1, .AcqRel)
                     contacts.push_linear(fork {
                         if crew.with({ mut c => c.waiting.try_remove(0) }) is .Some(route) {

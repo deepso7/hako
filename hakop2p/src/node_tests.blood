@@ -209,7 +209,7 @@ priv fn sync_cut(node: Shared<Mutex<Node>>, from: Side, to: Side, cut: Cut) -> h
     fails { std.sys.IoError, hako.Problem } {
     let left = std.sync.Mutex.new(cut)
     defer { let _ = std.sync.Mutex.into_inner(move left) }
-    provide { Dialed(node, from.home), CutOff(left), hako.Report.Silent } {
+    provide { AnyWay, Dialed(node, from.home), CutOff(left), hako.Report.Silent } {
         hako.sync_paired_over(from.home, from.who, to.who, "${to.at}/p2p/${to.who.key}")?
     }
 }
@@ -530,7 +530,7 @@ test "nothing is said to a device whose proved key is not the paired one" {
                 let serving = fork { serve_all(b, box.home, stop) }
                 // `sync_with` cannot ask for this, because it puts the paired key in the address.
                 let report: Option<hako.SyncReport> = try {
-                    provide { Dialed(a, desk.home), hako.Report.Silent } {
+                    provide { AnyWay, Dialed(a, desk.home), hako.Report.Silent } {
                         hako.sync_paired_over(desk.home, desk.who, lost, "${box.at}/p2p/${box.who.key}")?
                     }
                 }
@@ -572,7 +572,7 @@ priv fn collect_once(root: str, box: Side) -> hako.SyncReport
     fails { std.sys.IoError, hako.Problem } {
     let node = open_node("$root/desk.key", LOOPBACK)?
     defer close_node(move node)
-    provide { Dialed(node, "$root/desk"), Slowly, hako.Report.Silent } {
+    provide { AnyWay, Dialed(node, "$root/desk"), Slowly, hako.Report.Silent } {
         hako.sync_paired_over("$root/desk", node_identity(node), box.who, "${box.at}/p2p/${box.who.key}")?
     }
 }
@@ -619,7 +619,7 @@ priv fn reach_served(a: Shared<Mutex<Node>>, b: Shared<Mutex<Node>>, box: Side) 
     let stop = std.sync.Atomic.new(false)
     let got: Result<minip2p.StreamKey, hako.Lost> = scope {
         let serving = fork { serve_all(b, box.home, stop) }
-        let key = try reach(a, "${box.at}/p2p/${box.who.key}", DIAL_NS)
+        let key = provide { AnyWay } { try reach(a, "${box.at}/p2p/${box.who.key}", DIAL_NS) }
         stop.store(true, .Release)
         let _ = std.tasks.Task.join_ok(move serving)
         key
@@ -750,7 +750,7 @@ test "a stranger is cut off and holds almost nothing while the box is busy with 
 /// Starts to greet and then says nothing for a while. Answers whether the other side held on that long.
 priv fn stall(node: Shared<Mutex<Node>>, address: str, time_ns: u64) -> bool
     needs { minip2p.Native, std.sys.Poll, std.sys.Clock } {
-    let key = try { reach(node, address, DIAL_NS)? } catch { hako.Lost { .. } => return false }
+    let key = try { provide { AnyWay } { reach(node, address, DIAL_NS)? } } catch { hako.Lost { .. } => return false }
     defer hang_up(node, key)
     let since = std.sys.Clock.now()
     let _ = say_little(node, key)
@@ -938,7 +938,7 @@ test "a caller that goes quiet or says too much does not keep the box" {
 priv fn give_up(node: Shared<Mutex<Node>>, address: str)
     needs { minip2p.Native, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     scope {
-        let calling = fork { (try reach(node, address, DIAL_NS)).is_ok() }
+        let calling = fork { provide { AnyWay } { (try reach(node, address, DIAL_NS)).is_ok() } }
         std.sys.Clock.sleep(std.time.millis(50))
         std.tasks.Task.cancel(move calling)
     }
@@ -1002,7 +1002,7 @@ test "a conversation starts only with a device that answers now" {
             make_pair(desk, box)?
             assert run(a, desk, b, box, .Once).0 == ""
             // The connection is still there, but nobody drives its other end.
-            assert (try reach(a, "${box.at}/p2p/${box.who.key}", 200_000_000)).is_err()
+            assert provide { AnyWay } { (try reach(a, "${box.at}/p2p/${box.who.key}", 200_000_000)).is_err() }
             assert holds_nothing(a) && works_again(a, desk, b, box)
         }?
     }

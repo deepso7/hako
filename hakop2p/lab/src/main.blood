@@ -299,6 +299,23 @@ priv fn newest(d: Device, path: str) -> hako.Item needs { std.sys.Fs } fails { s
     fail Failed { why: "the large file is not there" }
 }
 
+/// Whether the device soon knows that all it sent has arrived.
+priv fn is_settled(d: Device, seconds: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    for _ in 0..seconds * 10 {
+        let open: u64 = 0
+        for dir in ["${d.home}/out", "${d.home}/pinned"] {
+            if !std.sys.Fs.exists(dir)? { continue }
+            for e in std.sys.Fs.list(dir)? {
+                if hako.is_id(e.name) && !(hako.read_receipt(d.home, e.name)? is .Some(r) && r.stored) { open += 1 }
+            }
+        }
+        if open == 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
 /// How much processor time the program used so far, in hundredths of a second.
 priv fn ticks(c: std.sys.IoChild) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
     let words = std.sys.Fs.read_text("/proc/${c.pid()}/stat")?.split(") ")[1].split(" ")
@@ -360,15 +377,26 @@ priv fn push_record(mut out: std.bytes.Bytes, name: [u8], kind: u16, seconds: u3
     out.push_bytes(data)
 }
 
-/// How many packets wait at `fd`, at most 1000.
-priv fn count_packets(fd: std.os.Fd) -> u64 needs { std.sys.Net } {
+/// How many of the packets that wait at `fd` came from the desk. The thief hears what it forges and dials too.
+priv fn from_desk(fd: std.os.Fd) -> u64 needs { std.sys.Net } {
     let into = std.bytes.Bytes.new()
-    for n in 0..1000 {
+    let count: u64 = 0
+    for _ in 0..1000 {
         into.clear()
         let got: Option<std.sys.DatagramInfo> = try { std.sys.Net.recv_from(fd, mut into, 2048)? }
-        if got.is_none() { return n }
+        let .Some(d) = got else { break }
+        if d.addr is .V4 { ip, .. } && ip.text() == "$NET.2" { count += 1 }
     }
-    1000
+    count
+}
+
+/// Whether the desk soon sends something to `fd`.
+priv fn is_dialed(fd: std.os.Fd, seconds: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..seconds * 10 {
+        if from_desk(fd) > 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
 }
 
 priv fn sink(ip: [u8; 4], port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
@@ -383,7 +411,7 @@ priv fn sink(ip: [u8; 4], port: u16) -> std.os.Fd needs { std.sys.Net } fails { 
 priv fn run_all(program: str, root: str)
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, hako.Problem, Failed } {
-    for line in ["ip link add br0 type bridge", "ip addr add $NET.1/24 dev br0", "ip addr add $ELSEWHERE/24 dev br0", "ip link set br0 up", "ip link add br1 type bridge", "ip link set br1 up", "ip link set lo up"] {
+    for line in ["ip link add br0 type bridge", "ip addr add $NET.1/24 dev br0", "ip addr add $ELSEWHERE/24 dev br0", "ip addr add $NET.9/24 dev br0", "ip link set br0 up", "ip link add br1 type bridge", "ip link set br1 up", "ip link set lo up"] {
         let _ = run(line)?
     }
     let me = std.sys.Fs.resolve("/proc/self/exe")?
@@ -452,10 +480,18 @@ priv fn meet(program: str, root: str, file: str, desk: Device, box: Device, thie
     let big = "$file-big"
     std.sys.Fs.write(big, std.rand.stream_bytes(2, 100_000_000))?
     queue(program, desk, big, "box")?
-    expect(is_receiving(box), "a large file is on its way")?
-    for line in ["in box ip addr del $NET.33/24 dev eth0", "in box ip addr add $NET.35/24 dev eth0"] { let _ = run(line)? }
-    expect(received(box)? == 2, "when the box gets another address")?
-    expect(gets(box, 3, 90)?, "and it arrives there, once")?
+    {
+        // Without its folder's lock the box cannot finish, however fast the file comes.
+        let lock = std.sys.Fs.open("${box.home}/lock", .Read)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .Exclusive)?
+        expect(is_receiving(box), "a large file is on its way")?
+        for line in ["in box ip addr del $NET.33/24 dev eth0", "in box ip addr add $NET.35/24 dev eth0"] { let _ = run(line)? }
+        std.sys.Clock.sleep(std.time.millis(3_000))
+        expect(received(box)? == 2, "when the box gets another address")?
+    }
+    expect(gets(box, 3, 90)? && says(box, "on the local network at /ip4/$NET.35/", 20), "and it arrives there")?
+    expect(is_settled(desk, 60)? && received(box)? == 3, "once, and the desk knows")?
     let last = newest(box, big)?
     expect(std.crypto.sha256(std.sys.Fs.read(hako.item_file(box.home, .In, last))?) == std.crypto.sha256(std.sys.Fs.read(big)?), "and whole")?
 
@@ -536,8 +572,18 @@ priv fn forged(program: str, file: str, desk: Device, box: Device, thief: Device
     defer std.sys.Net.close_quiet(move near)
     queue(program, desk, file, "box")?
     let me = std.sys.Fs.resolve("/proc/self/exe")?
+    // The desk's VPN has a route of its own to one of two places that are on this network by their addresses.
+    let led_away = sink([10, 77, 0, 1], 4002)?
+    defer std.sys.Net.close_quiet(move led_away)
+    let beside = sink([10, 77, 0, 9], 4002)?
+    defer std.sys.Net.close_quiet(move beside)
+    let _ = run("in desk ip route add $NET.1/32 dev vpn0")?
+    let _ = run("in thief $me forge $NET.4 ${box.key} 4002 $NET.1,$NET.9 found")?
+    // The contact under way ends first, and then one dials all that the desk takes from the claims, at once.
+    expect(is_dialed(beside, 60) && from_desk(led_away) == 0 && is_silent(desk)?, "a forged address is not tried where a VPN's route leads")?
+    let _ = run("in desk ip route del $NET.1/32 dev vpn0")?
     let _ = run("in thief $me forge $NET.4 ${box.key} 4001 $ELSEWHERE,127.0.0.1,8.8.8.8,172.17.0.1,203.0.113.4,$NET.2,$NET.255,$NET.1 found")?
-    expect(count_packets(near) > 0 && count_packets(far) == 0, "a forged address is tried only if it is on this network")?
+    expect(is_dialed(near, 60) && from_desk(far) == 0 && is_silent(desk)?, "nor on any other network, and only on this one")?
     // At the thief's own address somebody answers, with another key.
     let places = log_of(thief).split("on the local network at /ip4/$NET.4/udp/")
     let port = places[places.len() - 1].split("/")[0].clone()

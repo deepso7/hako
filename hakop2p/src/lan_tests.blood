@@ -107,7 +107,12 @@ priv layer Pretend(links: view Mutex<Vec<Link>>, asked: view Mutex<u64>): Links 
         all.filter { l => l.name != "down" }
     }
     fn holders(ip: str) -> u64 fails { std.sys.IoError } { links.with { mut l => l.filter({ x => x.ip == ip }).len() } }
-    fn routed() -> Option<str> { .None }
+    /// The first network leads everywhere, and one called `half` only to the first address asked for.
+    fn source_to(ip: str) -> Option<str> {
+        links.with { mut l =>
+            if l.is_empty() || (l[0].name == "half" && ip != "192.0.2.1") { Option<str>.None } else { .Some(l[0].ip.clone()) }
+        }
+    }
 }
 
 /// Moves on to the next look at the networks.
@@ -139,7 +144,7 @@ test "a node without a usable network dials nobody, keeps its key and waits" {
                 assert node_route(node).starts_with("/ip4/127.0.0.1/")
                 let box = hako.Identity { transport: TRANSPORT, key: BOX_KEY }
                 assert find_routes(node, box).is_empty()
-                let lost: Option<Vec<str>> = try { dialable(node, "$FOUND/p2p/$BOX_KEY")? }
+                let lost: Option<Vec<str>> = provide { OwnWay } { try { dialable(node, "$FOUND/p2p/$BOX_KEY")? } }
                 assert lost.is_none() && trouble_with(path) == .Some(hako.Code.Conflict)
                 // It looks at its networks only now and then, however often it is asked.
                 for _ in 0..50 { follow_lan(node)? }
@@ -204,7 +209,7 @@ test "where a device proved its key is tried although nobody finds it, but only 
                 }
             }
             assert find_routes(node, box) == [at.clone()] && find_routes(node, other).is_empty()
-            assert dialable(node, "$FOUND/p2p/$BOX_KEY")? == ["$at/p2p/$BOX_KEY"]
+            assert provide { AnyWay } { dialable(node, "$FOUND/p2p/$BOX_KEY")? } == ["$at/p2p/$BOX_KEY"]
             node.with_mutex { mut n => note_choice(mut n, .On(link("eth0", "192.168.7.5", true)), 0) }
             assert find_routes(node, box).is_empty()
             node.with_mutex { mut n => note_choice(mut n, .Off { why: "gone" }, 0) }
@@ -235,6 +240,39 @@ test "an address that another network has too is not used, and a node that has i
                     assert lan_state(node).route.is_none() && node_route(node) != before && node_route(node).starts_with("/ip4/127.0.0.1/")
                     let .Some(why) = lan_state(node).trouble else { fail hako.Problem { text: "no reason" } }
                     assert why.contains(if other.name == "broken" { "cannot read" } else { "several networks of this device have" })
+                }
+            }
+        }?
+    }
+}
+
+test "a device is not dialed where another network leads, and a route to one place is no default route" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            make_key("$root/key")?
+            let was = Lan {
+                key_path: "$root/key", ip: .None, port: 0, link: .Some(link("eth0", "192.168.1.5", true)),
+                verified: [Verified { key: BOX_KEY, route: "/ip4/192.168.1.9/udp/4001/quic-v1" }],
+            }
+            // Its endpoint is on loopback, and that stands for its own address here.
+            let node = open_on("$root/key", NOWHERE, .Some(move was))?
+            defer close_node(move node)
+            for (first, leads) in [(link("eth0", "127.0.0.1", true), true), (link("tun0", "10.8.0.2", false), false)] {
+                let links: Mutex<Vec<Link>> = Mutex.new([first.clone()])
+                defer { let _ = Mutex.into_inner(move links) }
+                let asked = Mutex.new(0u64)
+                defer { let _ = Mutex.into_inner(move asked) }
+                provide { Pretend(links, asked), OwnWay } {
+                    let why: str = try {
+                        let _ = dialable(node, "$FOUND/p2p/$BOX_KEY")?
+                        ""
+                    } catch {
+                        hako.Lost { reason } => reason
+                    }
+                    assert if leads { why == "" } else { why.contains("over another network") }
+                    assert default_ip() == .Some(first.ip.clone())
+                    links.with { mut l => l[0].name = "half" }
+                    assert default_ip().is_none()
                 }
             }
         }?

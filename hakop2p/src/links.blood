@@ -18,15 +18,15 @@ pub service Links default Links.System {
     fn list() -> Vec<Link> fails { std.sys.IoError }
     /// How many interfaces have the address `ip`, also those that are down. 0 when that cannot be told.
     fn holders(ip: str) -> u64 fails { std.sys.IoError }
-    /// This device's own address on the way to the default route, if there is one.
-    fn routed() -> Option<str>
+    /// The own address that this device would use to reach `ip`, if there is a way.
+    fn source_to(ip: str) -> Option<str>
 }
 
 /// What the system says.
 pub layer Links.System: Links needs { std.os.Libc, std.sys.Net, std.sys.Fs } {
     fn list() -> Vec<Link> fails { std.sys.IoError } { list_links()? }
     fn holders(ip: str) -> u64 fails { std.sys.IoError } { count_holders(ip)? }
-    fn routed() -> Option<str> { routed_ip() }
+    fn source_to(ip: str) -> Option<str> { source_ip(ip) }
 }
 
 /// The one address to use, or why there is none.
@@ -56,13 +56,20 @@ priv fn choose(links: [Link], wanted: Option<str>, routed: Option<str>) -> Choic
 /// As `choose`, for this device now. MiniP2P looks for devices on every interface that has the address, so it has
 /// to be on one alone.
 priv fn choose_now(wanted: Option<str>) -> Choice needs { Links } fails { std.sys.IoError } {
-    let choice = choose(Links.list()?, wanted, Links.routed())
+    let choice = choose(Links.list()?, wanted, default_ip())
     let .On(link) = choice else { return choice }
     match Links.holders(link.ip)? {
         1 => .On(link.clone())
         0 => .Off { why: "cannot tell which networks have the address ${link.ip}" }
         _ => .Off { why: "several networks of this device have the address ${link.ip}" }
     }
+}
+
+/// The own address on the default route. No route is for the addresses in these two networks, which are only for
+/// documentation, so a way to both is the default one. A route to just one of them does not count.
+priv fn default_ip() -> Option<str> needs { Links } {
+    let first = Links.source_to("192.0.2.1")
+    if first == Links.source_to("198.51.100.1") { first } else { .None }
 }
 
 /// Whether `ip` can be another device on the network of `link`.
@@ -227,20 +234,21 @@ priv fn ask(raw: i32, name: str, request: u64, ip: str) -> Option<std.os.SockVal
     }
 }
 
-/// Connecting a UDP socket only looks up the route. No packet leaves, and the address is one for documentation.
-priv fn routed_ip() -> Option<str> needs { std.os.Libc, std.sys.Net } {
+/// Connecting a UDP socket only looks up the route. No packet leaves.
+priv fn source_ip(ip: str) -> Option<str> needs { std.os.Libc, std.sys.Net } {
     try {
-        let fd = std.sys.dial_udp(.V4 { ip: std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), port: 9 })?
+        let fd = std.sys.dial_udp(.V4 { ip: std.sys.Ipv4Addr.parse(ip)?, port: 9 })?
         defer std.sys.Net.close_quiet(move fd)
         let a = std.os.sockaddr_in(0, 0)
         let n = std.os.SockLen { len: 128 }
         let _ = std.os.Libc.getsockname(fd.borrow().raw_fd(), mut a, mut n)?
         match std.os.sockaddr_decode(a, n.len)? {
-            .V4 { ip, .. } => .Some(ip.text())
+            .V4 { ip: mine, .. } => .Some(mine.text())
             .V6 { .. } => .None
         }
     } catch {
         std.sys.IoError { .. } => .None
         std.os.Errno { .. } => .None
+        std.Malformed { .. } => .None
     }
 }

@@ -250,33 +250,47 @@ priv fn usable(link: Link, claimed: [str]) -> Vec<str> {
 }
 
 /// Contacts one paired device wherever it is found on the local network. Otherwise as `sync_with`. Needs a node
-/// from `open_lan_node`.
+/// from `open_lan_node`. Fails to make contact if the system would go to that address over another network.
 pub fn sync_found(node: Shared<Mutex<Node>>, home: str, remote: hako.Identity) -> hako.SyncReport
-    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, hako.Report }
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, hako.Report, Links }
     fails { std.sys.IoError, hako.Problem } {
     if node.with_mutex({ mut n => n.lan.is_none() }) {
         fail hako.Problem { text: "this node does not look for devices" }
     }
-    sync_at(node, home, remote, FOUND)?
+    provide { OwnWay } { sync_at(node, home, remote, FOUND)? }
+}
+
+/// Whether the system goes to an address over the network that a node is on. MiniP2P's connections are tied to an
+/// address of this device and not to its network, so a route of a VPN could lead them elsewhere.
+priv service Way {
+    fn is_ours(mine: str, theirs: str) -> bool
+}
+
+/// For addresses that the user gave.
+priv layer AnyWay: Way { fn is_ours(mine: str, theirs: str) -> bool { true } }
+
+/// For addresses that were found. Over another network this device would have another address.
+priv layer OwnWay: Way needs { Links } {
+    fn is_ours(mine: str, theirs: str) -> bool { Links.source_to(theirs) == .Some(mine.clone()) }
 }
 
 /// The addresses to dial for `address`, each ending in the one key that may answer. Never none.
 priv fn dialable(node: Shared<Mutex<Node>>, address: str) -> Vec<str>
-    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { hako.Lost } {
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock, Way } fails { hako.Lost } {
     let .Some(key) = found_key(address) else { return [address.clone()] }
     let since = std.sys.Clock.now()
+    let elsewhere = false
     while true {
+        let .Some(here) = lan_state(node).route else { fail hako.Lost { reason: "this device is not on a private network" } }
         let routes = node.with_mutex { mut n => routes_to(n, key) }
-        if !routes.is_empty() {
-            let out: Vec<str> = []
-            for at in routes { out.push("$at/p2p/$key") }
-            return out
-        }
-        if lan_state(node).route.is_none() { fail hako.Lost { reason: "this device is not on a private network" } }
+        let out: Vec<str> = []
+        for at in routes { if Way.is_ours(here.split("/")[2], at.split("/")[2]) { out.push("$at/p2p/$key") } }
+        if !out.is_empty() { return out }
+        elsewhere = !routes.is_empty()
         if std.sys.Clock.now() - since >= FIND_NS { break }
         rest(node, 100_000_000)?
     }
-    fail hako.Lost { reason: "it was not found on this network" }
+    fail hako.Lost { reason: if elsewhere { "the way to it leads over another network of this device" } else { "it was not found on this network" } }
 }
 
 /// The key in an address made by `sync_found`.
