@@ -629,3 +629,10 @@ test "a reply that is saved while another one is collected is not left waiting" 
         }?
     }
 }
+
+test "a network that comes and goes does not fill the log" {
+    let said: Vec<u64> = []
+    let told: u64 = 0
+    for i in 0..1200 { if may_tell(mut said, 100 * SECOND + i * SECOND / 2) { told += 1 } }
+    assert told == 10 * MAX_NEWS && said.len() <= MAX_NEWS
+}

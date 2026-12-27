@@ -1,6 +1,6 @@
 namespace hakop2p
 
-// None of these reaches a network. `lab/` does, with network namespaces of its own.
+// None of these reaches a network. `lab/` tests what does, with network namespaces of its own.
 
 priv const BOX_KEY: str = "12D3KooWJatRgqPZcndEGCQzzrpCDqGmXytCG8F235RZAgMJ9uzb"
 
@@ -120,7 +120,7 @@ test "a node without a usable network dials nobody, keeps its key and waits" {
                 links.with { mut l => l.push(link("eth0", "10.255.255.77", true)) }
                 for _ in 0..2 {
                     look_again(node)?
-                    assert lan_state(node).route.is_none() && lan_state(node).trouble is .Some(why) && why.contains("cannot listen")
+                    assert lan_state(node).route.is_none() && lan_state(node).trouble is .Some(why) && why.contains("cannot use")
                 }
                 assert node_identity(node).key == identity_at(path)?.key && trouble_with(path) == .Some(hako.Code.Conflict)
             }
@@ -160,7 +160,7 @@ test "a node moves only when nobody holds a connection of the old endpoint" {
     }
 }
 
-test "where a device proved its key is tried without any hint, but only on that network" {
+test "where a device proved its key is tried although nobody finds it, but only on that network" {
     provide { std.sys.Host, minip2p.Native } {
         std.test.with_temp_dir("hakop2p") { root =>
             make_key("$root/key")?
@@ -182,18 +182,4 @@ test "where a device proved its key is tried without any hint, but only on that 
             assert find_routes(node, box).is_empty() && lan_state(node).trouble == .Some("gone")
         }?
     }
-}
-
-priv fn hint(key: str, port: u64) -> Hint { Hint { key: key.clone(), route: "/ip4/192.168.1.9/udp/$port/quic-v1", until: port } }
-
-test "hints are few, and one device's do not push out another's" {
-    let hints: Vec<Hint> = []
-    add_hint(mut hints, hint("box", 1))
-    for port in 1..=100 { add_hint(mut hints, hint("thief", port)) }
-    assert hints.len() == 1 + MAX_HINTS && hints[0].key == "box" && hints[hints.len() - 1].route.contains("/100/")
-    // The same address again only lasts longer.
-    add_hint(mut hints, hint("box", 1))
-    assert hints.len() == 1 + MAX_HINTS && hints[hints.len() - 1].key == "box"
-    for i in 0..1000 { add_hint(mut hints, hint("device$i", 1)) }
-    assert hints.len() == MAX_HINTS * MAX_HINTED
 }

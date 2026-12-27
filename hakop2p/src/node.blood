@@ -199,6 +199,7 @@ priv fn Node.turn(mut n: Node) -> bool needs { minip2p.Native } fails { minip2p.
         if !n.endpoint.poll(mut n.batch)? { break }
         worked = true
         n.take_events()?
+        note_mdns(mut n)?
     }
     // Calls that ended before anyone answered them.
     let i: u64 = 0

@@ -13,7 +13,7 @@ priv const ECHO_NS: u64 = 5 * SECOND
 /// Each device has a task, and so a thread, of its own.
 priv const MAX_ROUTES: u64 = 32
 
-/// A paired device and where its user says it is, or `.None` for wherever it called from.
+/// A paired device and where its user says it is, or `.None` for wherever it is found on the local network.
 priv struct Route {
     name: str
     at: Option<str>
@@ -159,6 +159,17 @@ priv fn paired_now(node: Shared<Mutex<hakop2p.Node>>, home: str) -> Vec<hako.Pai
     }
 }
 
+/// How often in a minute `run` tells about its network. One that comes and goes must not fill the log.
+priv const MAX_NEWS: u64 = 10
+
+/// Whether one more line may be told at `now`, after those told at the times in `said`.
+priv fn may_tell(mut said: Vec<u64>, now: u64) -> bool {
+    said.retain { at => now - at < 60 * SECOND }
+    if said.len() >= MAX_NEWS { return false }
+    said.push(now)
+    true
+}
+
 /// Where a paired device was found, and when that was last told to its task.
 priv struct Seen {
     key: str
@@ -171,6 +182,7 @@ priv struct Seen {
 priv fn keep_on_lan(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<Vec<Heard>>) -> bool
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, hakop2p.Links } {
     let told = ""
+    let said: Vec<u64> = []
     let seen: Vec<Seen> = []
     while !std.tasks.scope_cancelled() {
         try {
@@ -187,7 +199,7 @@ priv fn keep_on_lan(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<V
         }
         let now = hakop2p.lan_state(node)
         let line = if now.trouble is .Some(why) { why.clone() } else if now.route is .Some(at) { "on the local network at $at" } else { "" }
-        if !line.is_empty() && line != told {
+        if !line.is_empty() && line != told && may_tell(mut said, std.sys.Clock.now()) {
             say(line)
             told = line
         }

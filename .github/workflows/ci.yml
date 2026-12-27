@@ -99,6 +99,15 @@ jobs:
         working-directory: ${{ runner.temp }}/hakop2p
         env:
           HAKOD_TESTKIT_BIN: ${{ github.workspace }}/build/hakod-testkit
+      # Devices that find each other, in network namespaces of a container without a network. So mDNS
+      # reaches only them. The container runs the programs of this machine.
+      - run: blood build hakop2p.lab.main -o build/hakop2p-lab
+        working-directory: ${{ runner.temp }}/hakop2p
+      - run: >-
+          docker run --rm --network none --privileged -v /usr:/usr:ro -v "$PWD/build:/b:ro"
+          ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          /b/hakop2p-lab /b/hako-paired
+        working-directory: ${{ runner.temp }}/hakop2p
 
   # The same steps as above, on the oldest macOS that Blood supports.
   macos:

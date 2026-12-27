@@ -45,7 +45,7 @@ pub enum Paired {
     }
     /// Answers paired devices, delivers what is saved for them and collects their replies, until you stop it
     Run {
-        /// Picks this device's address, follows it when it changes, and contacts each paired device where it called from
+        /// Finds every paired device on the local network by itself, and needs no address
         lan: bool
         /// This device's own private address. With --lan it is picked for you
         @cli.Command(value_name: "ADDRESS")
@@ -162,7 +162,7 @@ priv fn run(command: Paired) -> u8
         }
         .Run { lan, listen, peer, every, longest } => {
             let pace = pace_of(every, longest)?
-            if lan && !peer.is_empty() { fail hako.Problem { text: "--lan contacts every paired device, so leave out --peer" } }
+            if lan && !peer.is_empty() { fail hako.Problem { text: "--lan finds every paired device, so leave out --peer" } }
             if !lan && listen.is_none() { fail hako.Problem { text: "run needs --lan, or --listen ADDRESS and --peer NAME=ADDRESS" } }
             let node = if lan { hakop2p.open_lan_node(key_path(home), listen)? } else { hakop2p.open_node(key_path(home), listen ?? "")? }
             defer hakop2p.close_node(move node)
