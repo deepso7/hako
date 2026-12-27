@@ -12,7 +12,8 @@ priv fn start_lan(root: str, args: Vec<str>) -> std.sys.IoChild
 
 /// Says how the stand-in behaves from its next start on.
 priv fn behave(root: str, how: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write("$root/desk.lan", std.bytes.of_str(how))?
+    std.sys.Fs.write("$root/desk.lan-plan", std.bytes.of_str(how))?
+    std.sys.Fs.rename("$root/desk.lan-plan", "$root/desk.lan")?
 }
 
 /// The process ID of the stand-in that started last, or "" before the first.
@@ -125,6 +126,55 @@ test "a program for paired devices that keeps failing is started again, told onc
     }
 }
 
+/// What hakod passed on.
+priv fn lan_lines(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in log(root)?.lines() { if line.starts_with("lan: ") { out.push(line[5..].clone()) } }
+    out
+}
+
+test "a crash that repeats is told once, and everything after it is told in full" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let crash = ["running", "in contact with box", "no key here", "hako-paired ended (exit code 1) and will be started again"]
+            behave(root, "fail\nrunning\nin contact with box")?
+            let daemon = start_lan(root, [])?
+            defer finish(move daemon)
+            for _ in 0..3 {
+                let pid = lan_pid(root)?
+                assert soon() { lan_pid(root)? != pid }?
+            }
+            assert lan_lines(root)? == crash
+
+            // It starts as the ones that crashed did, and then contact comes and goes.
+            let (lost, back) = ("could not reach box", "in contact with box")
+            behave(root, "\nrunning\n$back\n$lost\n$back\n$lost\n$back")?
+            let all: Vec<str> = []
+            for line in crash { all.push(line.clone()) }
+            for line in ["running", "$back", "$lost", "$back", "$lost", "$back", "paired and ready"] { all.push(line.clone()) }
+            assert soon() { lan_lines(root)?.contains("paired and ready") }?
+            assert lan_lines(root)? == all
+        }?
+    }
+}
+
+test "a program that recovers without saying anything new is told all the same" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            behave(root, "fail\nin contact with box\npaired and ready")?
+            let daemon = start_lan(root, [])?
+            defer finish(move daemon)
+            assert soon() { log(root)?.contains("and will be started again") }?
+            behave(root, "\nin contact with box")?
+            // These are the first lines of the run that failed, and nothing else follows.
+            assert soon() { count_in(log(root)?, "lan: in contact with box\nlan: paired and ready\n") == 2 }?
+            assert is_running("$root/desk.lan-pid")?
+        }?
+    }
+}
+
 test "a log that nobody reads holds up neither a sync nor a stop" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakod") { root =>
@@ -199,21 +249,21 @@ test "hako-paired is the one beside the real hakod, or the one that was named" {
     }
 }
 
-test "what the program says is passed on line by line, whole and once" {
+test "what the program says is passed on line by line and whole" {
     let out = std.sync.Channel.new<str>(10)
     defer std.sync.Channel.release(move out)
-    let (text, said) = (std.bytes.Bytes.new(), Vec.new<str>())
+    let (text, talk) = (std.bytes.Bytes.new(), Talk.new())
     text.push_str("one\ntwo\nthr")
-    pass_lines(out, mut text, ["two"], mut said)
-    assert text.to_str()? == "thr" && said == ["one", "two"]
+    pass_lines(out, mut text, mut talk)
+    assert text.to_str()? == "thr" && out.len() == 2
     text.push_str("ee\none\n")
-    pass_lines(out, mut text, ["two"], mut said)
-    assert text.is_empty() && said == ["one", "two", "three"]
+    pass_lines(out, mut text, mut talk)
+    assert text.is_empty()
     for _ in 0..MAX_LAN_LINE { text.push_str("x") }
     text.push_str("y\n")
-    pass_lines(out, mut text, [], mut said)
+    pass_lines(out, mut text, mut talk)
     let lines: Vec<str> = []
     while out.try_recv() is .Ok(line) { lines.push(line) }
-    assert lines.slice(0, 3) == ["lan: one", "lan: three", "lan: one"]
-    assert lines.len() == 5 && lines[3].len() == MAX_LAN_LINE + 5 && lines[4] == "lan: y"
+    assert lines.slice(0, 4) == ["lan: one", "lan: two", "lan: three", "lan: one"]
+    assert lines.len() == 6 && lines[4].len() == MAX_LAN_LINE + 5 && lines[5] == "lan: y"
 }

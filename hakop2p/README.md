@@ -38,7 +38,7 @@ Then check, build and test as above, without building the testkit again: the cop
 
 ## Try it
 
-`example/` is `hako-paired`, a small program that uses the package. It works on the same folder as `hako`, which still makes the folder, lists items, saves replies and removes devices. Nothing starts it for you.
+`example/` is `hako-paired`, a small program that uses the package. It works on the same folder as `hako`, which still makes the folder, lists items, saves replies and removes devices. You start it yourself, except that [`hakod --lan`](../README.md#with-paired-devices-too) runs it for you.
 
 On both devices, with `hako` from the same commit:
 

@@ -1,0 +1,45 @@
+namespace hakod
+
+/// What is told of a run that says `lines` and ends.
+priv fn told(mut t: Talk, lines: [str], failed_start: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines { for l in t.hear(line) { out.push(l.clone()) } }
+    for l in t.end(failed_start) { out.push(l.clone()) }
+    out
+}
+
+test "only a failed start that is the same from the first line to the last is left out" {
+    let t = Talk.new()
+    assert told(mut t, ["a", "b"], true) == ["a", "b"]
+    assert told(mut t, ["a", "b"], true).is_empty() && told(mut t, ["a", "b"], true).is_empty()
+    // Shorter, longer, in another order, and then a line that repeats within a run.
+    assert told(mut t, ["a"], true) == ["a"]
+    assert told(mut t, ["a", "b"], true) == ["a", "b"]
+    assert told(mut t, ["b", "a"], true) == ["b", "a"]
+    assert told(mut t, ["b", "a", "b", "a"], true) == ["b", "a", "b", "a"]
+    // One that ran for a while is told, and so is the next one.
+    assert told(mut t, ["b", "a", "b", "a"], false) == ["b", "a", "b", "a"]
+    assert told(mut t, ["b", "a", "b", "a"], true) == ["b", "a", "b", "a"]
+    assert told(mut t, ["b", "a", "b", "a"], true).is_empty()
+}
+
+test "what was held back is told in order at the first difference, or when it is let go" {
+    let t = Talk.new()
+    let _ = told(mut t, ["a", "b", "c"], true)
+    assert t.hear("a").is_empty() && t.hear("b").is_empty()
+    assert t.hear("x") == ["a", "b", "x"]
+    // It said this before too, but now it is news.
+    assert t.hear("b") == ["b"] && t.hear("c") == ["c"] && t.end(false).is_empty()
+
+    let _ = told(mut t, ["a", "b"], true)
+    assert t.hear("a").is_empty()
+    assert t.let_go() == ["a"] && t.let_go().is_empty()
+    assert t.hear("b") == ["b"]
+}
+
+test "a failed start that says very much is always told" {
+    let t = Talk.new()
+    let lines: Vec<str> = []
+    for i in 0..MAX_SAID * 2 { lines.push("$i") }
+    assert told(mut t, lines, true) == lines && told(mut t, lines, true) == lines
+}

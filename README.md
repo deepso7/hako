@@ -103,7 +103,7 @@ hakod --lan
 
 - **It changes no setup.** It never makes a key, pairs a device or upgrades a folder. Until you have done that with `hako-paired`, the log says what is missing, and your enrolled devices are synced as usual.
 - **Devices find each other,** so there are no addresses to give. For that, everyone on the network can see this device's public key and address while `--lan` is on. Read [what that means](hakop2p/README.md#without-addresses) first, and leave `--lan` out where you do not want it.
-- **`hako-paired` runs as a program of its own,** because it links a native library. `hakod` starts it, puts what it says in the log after `lan: `, and starts it again if it ends, waiting longer each time up to `--longest`. Trouble there does not hold up your enrolled devices. It is still your program with your rights, so this is no protection against a harmful one.
+- **`hako-paired` runs as a program of its own,** because it links a native library. `hakod` starts it, puts what it says in the log after `lan: `, and starts it again if it ends, waiting longer each time up to `--longest`. A start that keeps failing in the same way is logged once. Trouble there does not hold up your enrolled devices. It is still your program with your rights, so this is no protection against a harmful one.
 - **They stop together.** `hako-paired` gets 8 seconds to stop before it is killed. If `hakod` itself is killed or crashes, `hako-paired` notices and stops too.
 - **Only one program can use this device's key.** If `hako-paired` is already running for this folder, `hakod` logs that and tries again later.
 - **It runs only the `hako-paired` beside it,** wherever you start `hakod` from, and never looks on your `PATH`. `--hako-paired` names another one by its absolute path. If there is none, `hakod --lan` exits `1`.
@@ -217,6 +217,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `presence.blood` | When each device last answered, and when to log that |
 | `log.blood` | Writing the log without holding anything up |
 | `lan.blood` | Starting `hako-paired`, passing on what it says, and stopping it |
+| `talk.blood` | Leaving out a failed start that only repeats the one before |
 | `main.blood` | The options, the lock, the loop and stopping |
 
 `hakod/testkit/` is a program for those tests and the ones of `hakop2p/example` only. It ends a program whose test died, and stands in for a `hako` that hangs and for `hako-paired`.

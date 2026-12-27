@@ -10,8 +10,6 @@ priv const LAN_GRACE_NS: u64 = 8_000_000_000
 priv const LOOK_NS: u64 = 200_000_000
 /// The longest line that is passed on whole.
 priv const MAX_LAN_LINE: u64 = 65_536
-/// How many lines of one run are kept to compare the next one with.
-priv const MAX_TOLD: u64 = 100
 
 /// The program that `named` says, or the one beside the file that hakod really runs from. It is settled once,
 /// and never looked up in the working directory or on `PATH`.
@@ -35,21 +33,22 @@ priv fn paired_program(named: Option<str>) -> str
 priv fn keep_lan(program: str, pace: Pace, stopping: std.sync.WaitFlag, log: std.sync.Channel<str>)
     needs { std.sys.Process, std.sys.Clock } {
     let wait = pace.every
-    // What the run before said, if it ended soon. Lasting trouble is told once.
-    let told: Vec<str> = []
+    let talk = Talk.new()
     while !stopping.is_set() {
         let began = std.sys.Clock.now()
-        let said: Vec<str> = []
         let why = try {
-            run_lan(program, pace, stopping, log, told, mut said)?
+            run_lan(program, pace, stopping, log, mut talk)?
         } catch {
             std.sys.IoError { kind, .. } => "could not run it: ${kind.message()}"
         }
-        if stopping.is_set() { return }
-        pass_on(log, "hako-paired ended ($why) and will be started again", told, mut said)
-        let lasted = std.sys.Clock.now() - began >= pace.every * 1_000_000_000
-        if lasted { wait = pace.every }
-        told = if lasted { [] } else { said }
+        if stopping.is_set() {
+            pass_on(log, talk.let_go())
+            return
+        }
+        let lasted = std.sys.Clock.now() - began
+        pass_on(log, talk.hear("hako-paired ended ($why) and will be started again"))
+        pass_on(log, talk.end(lasted < START_NS))
+        if lasted >= pace.every * 1_000_000_000 { wait = pace.every }
         if stopping.wait_timeout(wait * 1_000_000_000) { return }
         wait = pace.next(wait, true)
     }
@@ -60,8 +59,7 @@ priv fn keep_lan(program: str, pace: Pace, stopping: std.sync.WaitFlag, log: std
 /// Only hakod has the other ends of its input and output. However hakod ends, the system closes them, and that
 /// tells the program to stop and keeps it from waiting for a reader.
 priv fn run_lan(
-    program: str, pace: Pace, stopping: std.sync.WaitFlag, log: std.sync.Channel<str>, told: Vec<str>,
-    mut said: Vec<str>,
+    program: str, pace: Pace, stopping: std.sync.WaitFlag, log: std.sync.Channel<str>, mut talk: Talk,
 ) -> str
     needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
@@ -71,6 +69,7 @@ priv fn run_lan(
     let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
     // Kills it if it still runs.
     defer std.sys.IoChild.abort(move c)
+    let began = std.sys.Clock.now()
     let (text, open) = (std.bytes.Bytes.new(), true)
     let exit: Option<std.sys.Exit> = .None
     let asked: Option<u64> = .None
@@ -83,16 +82,17 @@ priv fn run_lan(
         }
         if open {
             open = read_lan(mut c, mut text, LOOK_NS)
-            pass_lines(log, mut text, told, mut said)
+            pass_lines(log, mut text, mut talk)
             exit = c.try_wait()?
         } else {
             exit = c.wait_within(LOOK_NS)?
         }
+        if std.sys.Clock.now() - began >= START_NS { pass_on(log, talk.let_go()) }
     }
     // What it said last. This does not wait for the end, because another process may still hold its output open.
     if open { let _ = read_lan(mut c, mut text, 0) }
-    pass_lines(log, mut text, told, mut said)
-    if !text.is_empty() { pass_on(log, std.text.from_utf8_lossy(text), told, mut said) }
+    pass_lines(log, mut text, mut talk)
+    if !text.is_empty() { pass_on(log, talk.hear(std.text.from_utf8_lossy(text))) }
     match exit {
         .Some(.Code(n)) => "exit code $n"
         .Some(.Signal(n)) => "signal $n"
@@ -106,11 +106,11 @@ priv fn read_lan(mut c: std.sys.IoChild, mut text: std.bytes.Bytes, timeout_ns: 
 }
 
 /// Passes on the whole lines in `text`, and leaves the start of the next one there.
-priv fn pass_lines(log: std.sync.Channel<str>, mut text: std.bytes.Bytes, told: Vec<str>, mut said: Vec<str>) {
+priv fn pass_lines(log: std.sync.Channel<str>, mut text: std.bytes.Bytes, mut talk: Talk) {
     let from: u64 = 0
     for i in 0..text.len() {
         if text.view_of()[i] == '\n' || i - from == MAX_LAN_LINE {
-            pass_on(log, std.text.from_utf8_lossy(text.view_of()[from..i]), told, mut said)
+            pass_on(log, talk.hear(std.text.from_utf8_lossy(text.view_of()[from..i])))
             from = if text.view_of()[i] == '\n' { i + 1 } else { i }
         }
     }
@@ -119,7 +119,4 @@ priv fn pass_lines(log: std.sync.Channel<str>, mut text: std.bytes.Bytes, told: 
     text = rest
 }
 
-priv fn pass_on(log: std.sync.Channel<str>, line: str, told: Vec<str>, mut said: Vec<str>) {
-    if !told.contains(line) { say(log, "lan: $line") }
-    if said.len() < MAX_TOLD && !said.contains(line) { said.push(line.clone()) }
-}
+priv fn pass_on(log: std.sync.Channel<str>, lines: Vec<str>) { for line in lines { say(log, "lan: $line") } }
