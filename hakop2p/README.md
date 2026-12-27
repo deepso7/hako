@@ -6,7 +6,7 @@
 
 - **Linux on x86-64** with glibc, **or macOS 15 or later on Apple silicon.** Nothing else.
 - **Between a Mac and a Linux device, or between Linux devices.** Files and replies travel both ways. A Mac may first need [permission to use the local network](#if-a-mac-cannot-reach-the-other-device).
-- **Private IPv4 addresses only:** `10.x`, `172.16.x` to `172.31.x`, `192.168.x` and loopback. It listens on one address that you name, never on all of them, and nothing else can be dialed. There is no relay and no discovery, so you also tell each device where the other is.
+- **Private IPv4 addresses only:** `10.x`, `172.16.x` to `172.31.x`, `192.168.x` and loopback. It listens on one address that you name, never on all of them, and nothing else can be dialed. There is no relay and no discovery, so you tell at least one device [where the other is](#let-one-side-pick-its-address).
 - **A native library runs with your program's privileges.** It comes prebuilt with the binding, which `package.blood` names. The binding's own README asks for Blood 0.0.22, but build this package with 0.0.25, like the rest of Hako.
 
 ## Build it
@@ -80,6 +80,24 @@ It has the key to itself, so `send` and `sync` are refused meanwhile. Use `queue
 hako-paired queue report.pdf --to box
 ```
 
+#### Let one side pick its address
+
+```sh
+hako-paired run --lan
+```
+
+This picks this device's address and port, says which, and moves when the network changes. It contacts every paired device, at most 32, also one that you pair while it runs, and takes `--every` and `--longest` too. It never pairs devices.
+
+- **It does not search for devices.** It learns where a device is when that device calls, so the other side has to name this one with `--peer`. After a restart it waits for a call again.
+- **It announces nothing.** MiniP2P can search with mDNS, but then shows this device's key and address on every network it is on, also a VPN's or a container's. So it is not used.
+- **One wired or Wi-Fi network with a private address is used,** and no VPN, bridge or virtual machine's network. With several, the one with the default route is. If that does not settle it, `run` says which addresses there are and waits.
+- **`--listen ADDRESS` chooses the address,** for example in a container, or with a fixed port that your firewall lets in.
+- **Without a network it waits** with nothing open that others could reach, and goes on by itself when there is one.
+
+**A private address is not a firewall.** Everyone on that network can connect to the port, and so can whoever the network lets in from elsewhere, such as over a VPN or a forwarded port. They are cut off unless they are paired. Use this on networks that you trust, and limit who reaches the port with a firewall if you need to.
+
+#### What `run` does
+
 - **`--peer` says whom to contact, not who may call.** Any device that is paired can call, and do what its pairing allows. To keep one out, end its pairing with `hako peer remove`.
 - **What is saved goes out at once.** `run` looks at the folder once a second. A reply saved with `hako back` makes it call the desk, which then collects the reply. One saved within 5 seconds of a contact in which nothing was sent or collected may wait for the next one.
 - **Otherwise it makes contact every 30 seconds** (`--every`). While that fails it waits twice as long each time, up to 10 minutes (`--longest`). It tries again early when a device calls that could not be reached, when something is saved, or when you pair, enrol or remove a device.
@@ -87,13 +105,24 @@ hako-paired queue report.pdf --to box
 - **A damaged file or reply does not hold up the rest** as long as none of it is sent. A reply that arrives damaged, or that cannot be saved here, comes again with each contact, so those are at least `--every` apart.
 - **Strangers get nothing.** A device that is not paired is cut off, and `run` tells of at most one a minute.
 - **It stays in the foreground** and installs nothing. Ctrl-C or SIGTERM stops it, as it does `serve`, and the next contact settles what was cut off. If something holds that up, such as another program that keeps the folder locked or a log that nobody reads, it exits after 10 seconds anyway. If it cannot go on by itself it exits `1`, and does not start again.
-- **`hakod` is separate.** It serves enrolled devices, and `run` only the ones you name.
+- **`hakod` is separate.** It serves enrolled devices, and `run` only paired ones.
 
 Without `run`, `send` and `sync` exit `0` when everything is settled, `3` when a later sync has to go on, and `1` for trouble.
 
 ### If a Mac cannot reach the other device
 
 macOS may block the app that starts `hako-paired`, such as a code editor or another third-party launcher, from the local network, even if `ping` works. Look for that app in **System Settings > Privacy & Security > Local Network**. Allow only apps you trust, because the permission is for the app and not just for Hako.
+
+### Test `--lan`
+
+`lab/` runs it on devices made of Linux network namespaces, and refuses to start where it sees a real network. It needs root, `ip` and a container without a network:
+
+```sh
+blood build hakop2p.lab.main -o build/hakop2p-lab
+docker run --rm --network none --privileged -v /usr:/usr:ro -v "$PWD/build:/b:ro" ubuntu:24.04 /b/hakop2p-lab /b/hako-paired
+```
+
+The container uses this machine's programs, so this works where `/lib` is part of `/usr`, as on Ubuntu.
 
 ## Use it in a program
 
@@ -124,9 +153,15 @@ That also gives you `hako` and `minip2p`, at the versions this package names. `.
 | `queue_file` | Saves a file for a paired device, by the name you gave it. Needs no node, so it works beside a program that has one |
 | `check_route` | Whether an address can be passed to `sync_with`. Ask before `hako.save_paired`, or a mistyped one leaves a file that is sent later |
 | `sync_with` | Contacts one paired device: delivers what is unsettled and collects replies |
+| `open_lan_node` | As `open_node`, but picks the address itself. Neither announces this device nor searches for others |
+| `follow_lan` | Moves such a node when this device's network changed. Call it about twice a second |
+| `lan_state` | Where such a node is, or why it is nowhere |
+| `sync_found` | As `sync_with`, wherever the device called from or `note_hint` said it may be |
+| `note_hint` | Tells such a node where a paired device may be, for two minutes. Nobody has to trust it |
+| `find_routes` | Where a paired device may be now. A change is a reason to try `sync_found` early |
 | `serve_next` | Waits for one paired device to call and answers it with `hako.serve_peer` |
 
-Provide `minip2p.Native` beside `std.sys.Host` in `main`. `example/src/main.blood` shows all of it, and `run.blood` beside it how to keep contact.
+Provide `minip2p.Native` beside `std.sys.Host` in `main`, and for `open_lan_node` and `follow_lan` also `std.os.Libc` and `hakop2p.Links.System`. `example/src/main.blood` shows all of it, and `run.blood` beside it how to keep contact.
 
 - **Only paired devices, by key.** `sync_with` connects to the holder of the paired key or to nobody. A caller whose proved key is not paired is cut off without looking at what it said, also while the node is busy with another device. There is no way to enrol a device here, and `hako.serve` is never used.
 - **The key is the device.** Whoever can read the file can pose as it. A key that is missing, damaged or open to others stops the node, and is never replaced. If it is lost, make a new one and pair again on both sides. Files and replies saved for the old key are not sent to the new one, so save them again.

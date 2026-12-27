@@ -1,0 +1,314 @@
+namespace hakop2p
+
+// A node that follows this device's network, and contacts paired devices wherever they were last known to be.
+// Nothing here announces this device or searches for others. Whatever does tells `note_hint` where a device may
+// be, and nobody has to trust it: only addresses on this very network are dialed, for one paired key at a time,
+// and a connection still has to prove that key.
+//
+// MiniP2P's own mDNS is not used. It announces this device on every network it is on, and cannot be told not to.
+
+/// How often `follow_lan` looks at this device's networks.
+priv const LOOK_NS: u64 = 2_000_000_000
+/// How long a contact waits for the device to be found.
+priv const FIND_NS: u64 = 3_000_000_000
+/// How long a call on a node that is changing its address waits before it answers.
+priv const HOLD_NS: u64 = 50_000_000
+/// How many devices' last addresses are kept.
+priv const MAX_VERIFIED: u64 = 64
+/// How many hints are kept for each device, and for how many devices.
+priv const MAX_HINTS: u64 = 8
+priv const MAX_HINTED: u64 = 64
+/// How long a hint counts.
+priv const HINT_NS: u64 = 120_000_000_000
+/// Stands for wherever a device is found, in the address of `sync_found`.
+priv const FOUND: str = "/lan"
+
+/// Where a node on the local network is.
+pub struct LanState {
+    /// Where others reach it, or `.None` while it is on no network.
+    pub route: Option<str>
+    /// Why it is on no network. `.None` too while it is changing networks.
+    pub trouble: Option<str>
+}
+
+/// What a node that follows the network knows about it.
+priv struct Lan {
+    key_path: str
+    /// The address and port that the user chose.
+    ip: Option<str>
+    port: u64
+    /// The network it listens on. Without one only this machine can reach it.
+    link: Option<Link>
+    /// Why there is no `link`.
+    why: str = ""
+    /// Where devices may be, the newest last.
+    hints: Vec<Hint> = []
+    /// Where devices last proved their keys, the newest last. Hints do not push these out.
+    verified: Vec<Verified> = []
+    looked: Option<u64> = .None
+    /// Whether the endpoint has to be replaced. Until then no new work begins, and the work under way ends.
+    stale: bool = false
+}
+
+priv struct Verified {
+    key: str
+    route: str
+}
+
+priv struct Hint {
+    key: str
+    route: str
+    until: u64
+}
+
+/// Opens this device's end on the local network, on an address and port that it picks itself. It listens on one address of a wired or Wi-Fi network, never on all of them. `listen` chooses
+/// that address instead, as in `open_node`, but not loopback.
+///
+/// This works without a network too: `follow_lan` moves the node to one, and has to be called again and again.
+/// `lan_state` says where it is. Fails as `open_node` does.
+///
+/// It does not announce itself or search. Other devices are where they called from, or where `note_hint` says.
+pub fn open_lan_node(key_path: str, listen: Option<str>) -> Shared<Mutex<Node>>
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock, Links } fails { std.sys.IoError, hako.Problem } {
+    let lan = Lan { key_path: key_path.clone(), ip: .None, port: 0, link: .None, stale: true }
+    if listen is .Some(at) {
+        let parts = at.split("/")
+        if !is_route(at, true) || !is_lan(parts[2]) {
+            fail hako.Problem { text: "$at is not a private network address to listen on" }
+        }
+        lan.ip = .Some(parts[2].clone())
+        lan.port = number(parts[4], 65_535) ?? 0
+    }
+    let node = open_on(key_path, NOWHERE, .Some(move lan))?
+    errdefer close_node(move node)
+    follow_lan(node)?
+    node
+}
+
+/// Moves the node when this device's network has changed. Call it about twice a second, beside the tasks that use
+/// the node. It never waits for them: what is under way on an address that is gone ends as lost contact, and a
+/// later call then moves the node. The key stays locked all the time.
+pub fn follow_lan(node: Shared<Mutex<Node>>)
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock, Links } fails { std.sys.IoError, hako.Problem } {
+    let now = std.sys.Clock.now()
+    let due = node.with_mutex { mut n =>
+        let .Some(lan) = n.lan.clone() else { return false }
+        !(lan.looked is .Some(at) && now - at < LOOK_NS)
+    }
+    if due {
+        let wanted = node.with_mutex { mut n => if n.lan is .Some(lan) { lan.ip.clone() } else { Option<str>.None } }
+        let choice: Choice = try {
+            choose(Links.list()?, wanted, Links.routed())
+        } catch {
+            std.sys.IoError { kind, .. } => .Off { why: "cannot read this device's networks: ${kind.message()}" }
+        }
+        node.with_mutex { mut n => note_choice(mut n, choice, now) }
+    }
+    node.with_mutex { mut n =>
+        // Conversations and dials are named by numbers that a new endpoint uses again, so nobody may hold one.
+        if n.users == 0 && is_stale(n) { move_node(mut n)? }
+    }
+}
+
+priv fn note_choice(mut n: Node, choice: Choice, now: u64) {
+    let .Some(lan) = n.lan.clone() else { return }
+    lan.looked = .Some(now)
+    lan.hints.retain { h => h.until > now }
+    match choice {
+        .On(link) => {
+            if !(lan.link is .Some(old) && old.ip == link.ip && old.prefix == link.prefix) { lan.stale = true }
+            lan.link = .Some(link.clone())
+            lan.why = ""
+        }
+        .Off(why) => {
+            if lan.link.is_some() { lan.stale = true }
+            lan.link = .None
+            lan.why = why.clone()
+        }
+    }
+    n.lan = .Some(move lan)
+}
+
+/// Replaces the endpoint. The old one is closed first, because the new one may need its port.
+priv fn move_node(mut n: Node) needs { minip2p.Native, std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+    let .Some(lan) = n.lan.clone() else { return }
+    let seed = read_seed(n.key_file, lan.key_path)?
+    replace_endpoint(mut n, move open_endpoint(seed, NOWHERE)?)?
+    if lan.link is .Some(link) {
+        try {
+            let there = open_endpoint(seed, "/ip4/${link.ip}/udp/${lan.port}/quic-v1")?
+            replace_endpoint(mut n, move there)?
+        } catch {
+            hako.Problem { text, .. } => {
+                // The next look finds the network again, and then this is tried again.
+                lan.link = .None
+                lan.why = text.clone()
+            }
+        }
+    }
+    lan.stale = false
+    n.lan = .Some(move lan)
+}
+
+priv fn replace_endpoint(mut n: Node, move next: minip2p.Endpoint) needs { minip2p.Native } fails { hako.Problem } {
+    let (route, key) = try {
+        address_of(next)?
+    } catch {
+        hako.Problem { code, text } => {
+            next.close()
+            fail hako.Problem { code, text }
+        }
+    }
+    if key != n.key {
+        next.close()
+        fail hako.Problem { code: .Damaged, text: "the key of this device was changed while it was in use" }
+    }
+    let old = std.mem.replace(mut n.endpoint, move next)
+    old.close()
+    n.route = route
+    n.talks = []
+    n.dials = []
+    n.fresh = []
+}
+
+/// Where the node is now.
+pub fn lan_state(node: Shared<Mutex<Node>>) -> LanState {
+    node.with_mutex { mut n =>
+        let .Some(lan) = n.lan.clone() else { return LanState { route: .Some(n.route.clone()), trouble: .None } }
+        if lan.link.is_none() || lan.stale {
+            return LanState { route: .None, trouble: if lan.why.is_empty() { .None } else { .Some(lan.why.clone()) } }
+        }
+        LanState { route: .Some(n.route.clone()), trouble: .None }
+    }
+}
+
+/// Takes note that the paired device `remote` may be at `at`, for two minutes. Anyone may have said so: it is
+/// dialed only if it is on this node's network, and only the paired key is accepted there. Changes nothing on a
+/// node from `open_node`.
+pub fn note_hint(node: Shared<Mutex<Node>>, remote: hako.Identity, at: str) needs { std.sys.Clock } {
+    if remote.transport != TRANSPORT || !is_key(remote.key) || !is_route(at, false) { return }
+    let until = std.sys.Clock.now() + HINT_NS
+    node.with_mutex { mut n =>
+        let .Some(lan) = n.lan.clone() else { return }
+        add_hint(mut lan.hints, Hint { key: remote.key.clone(), route: at.clone(), until })
+        n.lan = .Some(move lan)
+    }
+}
+
+/// The oldest go when there are too many.
+priv fn add_hint(mut hints: Vec<Hint>, move hint: Hint) {
+    hints.retain { h => h.key != hint.key || h.route != hint.route }
+    let (same, first): (u64, Option<u64>) = (0, .None)
+    for i in 0..hints.len() {
+        if hints[i].key != hint.key { continue }
+        same += 1
+        if first.is_none() { first = .Some(i) }
+    }
+    if same >= MAX_HINTS && first is .Some(i) { let _ = hints.try_remove(i) }
+    if hints.len() >= MAX_HINTS * MAX_HINTED { let _ = hints.try_remove(0) }
+    hints.push(move hint)
+}
+
+/// Where the paired device `remote` may be on the local network, at most 10 addresses. Only hints, which anyone
+/// may have forged, but a change is a reason to try `sync_found` early. Do that only every few seconds, however
+/// often it changes.
+pub fn find_routes(node: Shared<Mutex<Node>>, remote: hako.Identity) -> Vec<str> needs { minip2p.Native } {
+    if remote.transport != TRANSPORT || !is_key(remote.key) { return [] }
+    node.with_mutex { mut n => routes_to(n, remote.key) }
+}
+
+priv fn routes_to(n: Node, key: str) -> Vec<str> needs { minip2p.Native } {
+    let .Some(lan) = n.lan.clone() else { return [] }
+    let .Some(link) = lan.link.clone() else { return [] }
+    if lan.stale { return [] }
+    let claimed: Vec<str> = []
+    // One that called has proved its key already, and may not have been found.
+    let called: Result<(), minip2p.Error> = try {
+        if n.endpoint.conn_of(key)? is .Some(conn) { claimed.push(n.endpoint.conn_info(conn)?.remote_addr.clone()) }
+    }
+    // A node in trouble says so when it is driven next.
+    if called.is_err() { return [] }
+    for h in lan.hints { if h.key == key { claimed.push(h.route.clone()) } }
+    for v in lan.verified { if v.key == key { claimed.push(v.route.clone()) } }
+    usable(link, claimed)
+}
+
+/// Remembers where the device at the other end of the connection `conn` is. It has proved its key, and the caller
+/// has checked that it is paired.
+priv fn note_verified(mut n: Node, conn: u64) needs { minip2p.Native } {
+    let .Some(lan) = n.lan.clone() else { return }
+    let info = try n.endpoint.conn_info(conn)
+    let .Ok(at) = info else { return }
+    lan.verified.retain { v => v.key != at.peer }
+    if lan.verified.len() >= MAX_VERIFIED { let _ = lan.verified.try_remove(0) }
+    lan.verified.push(Verified { key: at.peer.clone(), route: at.remote_addr.clone() })
+    n.lan = .Some(move lan)
+}
+
+/// Those of `claimed` that a device on the network of `link` can have.
+priv fn usable(link: Link, claimed: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for at in claimed {
+        if is_route(at, false) && is_neighbor(link, at.split("/")[2]) && !out.contains(at) { out.push(at.clone()) }
+    }
+    out
+}
+
+/// Contacts one paired device wherever it is found on the local network. Otherwise as `sync_with`. Needs a node
+/// from `open_lan_node`.
+pub fn sync_found(node: Shared<Mutex<Node>>, home: str, remote: hako.Identity) -> hako.SyncReport
+    needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, hako.Report }
+    fails { std.sys.IoError, hako.Problem } {
+    if node.with_mutex({ mut n => n.lan.is_none() }) {
+        fail hako.Problem { text: "this node does not look for devices" }
+    }
+    sync_at(node, home, remote, FOUND)?
+}
+
+/// The addresses to dial for `address`, each ending in the one key that may answer. Never none.
+priv fn dialable(node: Shared<Mutex<Node>>, address: str) -> Vec<str>
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { hako.Lost } {
+    let .Some(key) = found_key(address) else { return [address.clone()] }
+    let since = std.sys.Clock.now()
+    while true {
+        let routes = node.with_mutex { mut n => routes_to(n, key) }
+        if !routes.is_empty() {
+            let out: Vec<str> = []
+            for at in routes { out.push("$at/p2p/$key") }
+            return out
+        }
+        if lan_state(node).route.is_none() { fail hako.Lost { reason: "this device is not on a private network" } }
+        if std.sys.Clock.now() - since >= FIND_NS { break }
+        rest(node, 100_000_000)?
+    }
+    fail hako.Lost { reason: "nobody knows where it is on this network" }
+}
+
+/// The key in an address made by `sync_found`.
+priv fn found_key(address: str) -> Option<str> {
+    let parts = address.split("/p2p/")
+    if parts.len() == 2 && parts[0] == FOUND && is_key(parts[1]) { .Some(parts[1].clone()) } else { .None }
+}
+
+// Work on a node that may move
+
+priv fn is_stale(n: Node) -> bool { n.lan is .Some(lan) && lan.stale }
+
+/// Counts the caller among those that use the node, until `leave`. Answers false while the node has to move.
+priv fn enter(node: Shared<Mutex<Node>>) -> bool {
+    node.with_mutex { mut n =>
+        if is_stale(n) { return false }
+        n.users += 1
+        true
+    }
+}
+
+priv fn leave(node: Shared<Mutex<Node>>) { node.with_mutex { mut n => n.users -= 1 } }
+
+/// The endpoint cannot go on. On the local network it is replaced.
+priv fn note_failure(mut n: Node) {
+    if n.lan.clone() is .Some(lan) {
+        lan.stale = true
+        n.lan = .Some(move lan)
+    }
+}

@@ -305,6 +305,16 @@ test "running starts only with paired devices at private addresses" {
                 let r = run_paired(desk.home, args)?
                 assert r.code == 1 && r.out.is_empty() && r.err.contains(why)
             }
+            // Refused before anything looks for devices.
+            let wrong: Vec<(Vec<str>, str)> = [
+                (["run"], "run needs --lan, or"), (["run", "--lan", "--peer", "box=$good"], "leave out --peer"),
+                (["run", "--lan", "--listen", LOOPBACK], "is not a private network address"),
+                (["run", "--lan", "--every", "0"], "--every must be"),
+            ]
+            for (args, why) in wrong {
+                let r = run_paired(desk.home, args)?
+                assert r.code == 1 && r.out.is_empty() && r.err.contains(why)
+            }
             for listen in ["/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/8.8.8.8/udp/4001/quic-v1"] {
                 assert run_paired(desk.home, ["run", "--listen", listen.clone(), "--peer", "box=$good"])?.err.contains("is not a private")
             }
@@ -466,7 +476,7 @@ test "a file is sent to the key it was saved for, or to nobody" {
             defer hakop2p.close_node(move node)
             let code: Option<hako.Code> = provide { PairedAgain(desk.home, "$root/again.json") } {
                 try {
-                    let _ = send_file(node, desk.home, Route { name: "box", at: "/ip4/127.0.0.1/udp/9/quic-v1" }, "$root/file")?
+                    let _ = send_file(node, desk.home, Route { name: "box", at: .Some("/ip4/127.0.0.1/udp/9/quic-v1") }, "$root/file")?
                     .None
                 } catch {
                     hako.Problem { code, .. } => .Some(code)

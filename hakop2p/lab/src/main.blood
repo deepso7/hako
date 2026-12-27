@@ -1,0 +1,291 @@
+namespace hakop2p.lab
+
+// Runs `hako-paired run --lan` on made-up devices, each in a network namespace of its own, joined by a bridge.
+// It needs root and Linux, and refuses to run where it can see a real network.
+
+priv const SECOND: u64 = 1_000_000_000
+/// Where the devices meet.
+priv const NET: str = "10.77.0"
+
+priv struct Failed { why: str }
+
+/// One device. Its folder is `ROOT/NAME`, and its namespace has its name.
+priv struct Device {
+    name: str
+    home: str
+    log: str
+    id: str
+    key: str
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, minip2p.Native, std.os.Libc } {
+        let args = std.os.args()
+        try {
+            if args.len() != 1 {
+                std.sys.Stdio.eprintln("usage: hakop2p-lab PATH-OF-HAKO-PAIRED")
+                return 2
+            }
+            check_alone()?
+            let root = std.test.TempDir.with_prefix("hakop2p-lab")?
+            defer std.test.TempDir.close_quiet(move root)
+            defer show_logs(root.path())
+            run_all(std.sys.Fs.resolve(args[0])?, root.path())?
+            std.sys.Stdio.eprintln("all passed")
+            0
+        } catch {
+            Failed { why } => complain(why)
+            hako.Problem { text, .. } => complain(text)
+            std.sys.IoError { kind, path } => complain("$path: ${kind.message()}")
+            std.sys.Nonzero { .. } => complain("a command failed")
+            std.Malformed { .. } => complain("malformed")
+        }
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("FAILED: $why")
+    1
+}
+
+priv fn show_logs(root: str) needs { std.sys.Fs, std.sys.Stdio } {
+    for name in ["desk", "box", "thief"] {
+        let text: Option<Vec<u8>> = try { std.sys.Fs.read("$root/$name.log")? }
+        if text is .Some(t) { std.sys.Stdio.eprintln("$name said:\n${std.text.from_utf8_lossy(t)}") }
+    }
+}
+
+priv fn expect(ok: bool, what: str) needs { std.sys.Stdio } fails { Failed } {
+    if !ok { fail Failed { why: what.clone() } }
+    std.sys.Stdio.eprintln("ok: $what")
+}
+
+/// The programs could reach every network that is there, so none may be.
+priv fn check_alone() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    for line in std.sys.Fs.read_text("/proc/net/dev")?.lines() {
+        let parts = line.split(":")
+        if parts.len() == 2 && parts[0].trim() != "lo" {
+            fail Failed { why: "the network ${parts[0].trim()} is here. Run this in an empty network namespace" }
+        }
+    }
+}
+
+// The devices
+
+/// Runs the command, whose words have no spaces.
+priv fn run(line: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let words = line.split(" ")
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+    std.text.from_utf8_lossy(std.sys.Process.run(cmd)?.stdout)
+}
+
+/// Joins the device to the bridge as `eth0`, which looks like hardware to it. `docker0` does not.
+priv fn plug_in(name: str, host: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for line in [
+        "ip netns add $name", "ip link add $name-0 type veth peer name eth0 netns $name", "ip link set $name-0 master br0 up",
+        "ip -n $name link set lo up", "ip -n $name addr add $NET.$host/24 dev eth0", "ip -n $name link set eth0 up",
+        "ip -n $name route add default via $NET.1", "ip -n $name link add docker0 type bridge",
+        "ip -n $name addr add 172.17.0.1/16 dev docker0", "ip -n $name link set docker0 up",
+        "ip -n $name tuntap add vpn0 mode tun", "ip -n $name addr add 10.99.0.$host/32 dev vpn0", "ip -n $name link set vpn0 up",
+    ] {
+        let _ = run(line)?
+    }
+}
+
+priv fn set_up(program: str, root: str, name: str) -> Device
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.sys.Nonzero, hako.Problem } {
+    let home = "$root/$name"
+    let id = hako.init_home(home, name)?.id.clone()
+    let _ = run("env HAKO_HOME=$home $program setup --upgrade-folder")?
+    let card = run("env HAKO_HOME=$home $program card")?
+    std.sys.Fs.write("$home.card", std.bytes.of_str(card))?
+    Device { name: name.clone(), home, log: "$root/$name.log", id, key: hako.read_card(card)?.identity.key.clone() }
+}
+
+/// `at` agrees to work with `other`.
+priv fn pair(program: str, at: Device, other: Device)
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = run("env HAKO_HOME=${at.home} $program pair ${other.home}.card --name ${other.name} --id ${other.id} --key ${other.key} --allow send,collect")?
+}
+
+/// Runs the device with these words after `run`. Only `real` interfaces look like hardware to it.
+priv fn start(program: str, d: Device, real: str, how: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ip")
+    let script = "mount -t tmpfs lab /sys/class/net && cd /sys/class/net && mkdir -p docker0 vpn0 lo && for i in $real; do mkdir -p $$i/device; done && cd / && exec \"$$@\" >>${d.log} 2>&1"
+    for a in ["netns", "exec", d.name.clone(), "/bin/sh", "-c", script, "sh", "env", "HAKO_HOME=${d.home}", program.clone(), "run"] {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in "$how --every 20".split(" ") { std.sys.arg(mut cmd, a) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// Nothing before the device has started.
+priv fn log_of(d: Device) -> str needs { std.sys.Fs } {
+    let text: Option<Vec<u8>> = try { std.sys.Fs.read(d.log)? }
+    std.text.from_utf8_lossy(text ?? [])
+}
+
+priv fn queue(program: str, d: Device, file: str, to: str)
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = run("env HAKO_HOME=${d.home} $program queue $file --to $to")?
+}
+
+priv fn received(d: Device) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    hako.list_entries(d.home, .In)?.entries.len()
+}
+
+/// Waits up to `seconds` for the device to have received `total` items.
+priv fn gets(d: Device, total: u64, seconds: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..seconds * 10 {
+        if received(d)? >= total { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    received(d)? == total
+}
+
+priv fn says(d: Device, what: str, seconds: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..seconds * 10 {
+        if log_of(d).contains(what) { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+/// The addresses and ports that the device's UDP sockets have, as the kernel writes them.
+priv fn sockets(d: Device) -> Vec<str>
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let out: Vec<str> = []
+    for line in run("ip netns exec ${d.name} cat /proc/net/udp")?.lines() {
+        let words = line.split(" ").filter { w => !w.is_empty() }
+        if words.len() > 2 && words[1].contains(":") { out.push(words[1].clone()) }
+    }
+    out
+}
+
+/// Whether the device soon listens on `ip`, written as the kernel does, and nowhere else.
+priv fn listens_only(d: Device, ip: str) -> bool
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    for _ in 0..50 {
+        let own = sockets(d)?
+        if own.len() == 1 && own[0].starts_with("$ip:") { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+/// How much processor time the program used so far, in hundredths of a second.
+priv fn ticks(c: std.sys.IoChild) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    let words = std.sys.Fs.read_text("/proc/${c.pid()}/stat")?.split(") ")[1].split(" ")
+    try { std.num.parse_u64(words[11])? + std.num.parse_u64(words[12])? } catch { _ => fail Failed { why: "cannot read the time used" } }
+}
+
+/// How many packets of any kind the device's interfaces have sent.
+priv fn sent_packets(d: Device) -> u64 needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, Failed } {
+    let total: u64 = 0
+    for line in run("ip netns exec ${d.name} cat /proc/net/dev")?.lines() {
+        let parts = line.split(":")
+        if parts.len() != 2 { continue }
+        let words = parts[1].split(" ").filter { w => !w.is_empty() }
+        total += try { std.num.parse_u64(words[9])? } catch { _ => fail Failed { why: "cannot read what was sent" } }
+    }
+    total
+}
+
+/// The last address that the device said it is on.
+priv fn route_of(d: Device) -> str needs { std.sys.Fs } {
+    let parts = log_of(d).split("on the local network at ")
+    parts[parts.len() - 1].lines()[0].clone()
+}
+
+// What is tested
+
+priv fn run_all(program: str, root: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, hako.Problem, std.Malformed, Failed } {
+    for line in ["ip link add br0 type bridge", "ip addr add $NET.1/24 dev br0", "ip link set br0 up", "ip link set lo up"] { let _ = run(line)? }
+    let names = ["desk", "box", "thief"]
+    for i in 0..names.len() { plug_in(names[i], "${i + 2}")? }
+    let (desk, box, thief) = (set_up(program, root, "desk")?, set_up(program, root, "box")?, set_up(program, root, "thief")?)
+    let file = "$root/file"
+    std.sys.Fs.write(file, std.rand.stream_bytes(1, 2_000_001))?
+    // Paired, so there is somebody to look for.
+    for (at, other) in [(desk.clone(), box.clone()), (box.clone(), desk.clone()), (thief.clone(), box.clone())] { pair(program, at, other)? }
+
+    stay_silent(program, box)?
+    let b = start(program, box, "eth0", "--lan")?
+    defer std.sys.IoChild.abort(move b)
+    expect(says(box, "on the local network at /ip4/$NET.3/", 10), "the box starts again")?
+    // Killed programs told nobody, so this waits for the new address.
+    std.sys.Clock.sleep(std.time.millis(1_000))
+    let a = start(program, desk, "eth0", "--listen /ip4/$NET.2/udp/4001/quic-v1 --peer box=${route_of(box)}")?
+    defer std.sys.IoChild.abort(move a)
+    meet(program, file, desk, box, thief, b)?
+    expect(a.wait_within(1)?.is_none() && b.wait_within(1)?.is_none(), "both ran all the time")?
+    for d in [desk, box] { expect(log_of(d).lines().len() < 60, "the log of ${d.name} stays short")? }
+}
+
+/// In LAN mode the box shows itself to nobody, on any of its networks.
+priv fn stay_silent(program: str, box: Device)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, Failed } {
+    // What the system itself says about new interfaces is over by then.
+    std.sys.Clock.sleep(std.time.millis(15_000))
+    let before = sent_packets(box)?
+    let b = start(program, box, "eth0 eth1", "--lan")?
+    defer std.sys.IoChild.abort(move b)
+    expect(says(box, "on the local network at /ip4/$NET.3/", 10), "the box picks its own address")?
+    expect(listens_only(box, "03004D0A")?, "and listens there only, not for mDNS and not on docker0 or vpn0")?
+    std.sys.Clock.sleep(std.time.millis(10_000))
+    expect(sent_packets(box)? == before, "and sends nothing by itself on any interface")?
+
+    for line in ["ip -n box route del default", "ip -n box link add eth1 type dummy", "ip -n box addr add 192.168.50.3/24 dev eth1", "ip -n box link set eth1 up"] {
+        let _ = run(line)?
+    }
+    expect(says(box, "on several networks", 10) && listens_only(box, "0100007F")?, "with two networks and no default route it does not guess")?
+    let _ = run("ip -n box route add default via $NET.1")?
+    expect(listens_only(box, "03004D0A")?, "and the default route decides")?
+    let _ = run("ip -n box link del eth1")?
+}
+
+/// The desk knows where the box is, and the box learns the desk's address from its call.
+priv fn meet(program: str, file: str, desk: Device, box: Device, thief: Device, b: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, hako.Problem, std.Malformed, Failed } {
+    queue(program, desk, file, "box")?
+    expect(gets(box, 1, 40)?, "the box gets a file")?
+    queue(program, box, file, "desk")?
+    let first = hako.list_entries(box.home, .In)?.entries[0].item.clone()
+    let _ = hako.save_reply(box.home, first.id, file)?
+    expect(gets(desk, 2, 40)?, "and sends a file and a reply, without being told where the desk is")?
+
+    // The thief wants to be served, and nobody has agreed to that.
+    queue(program, thief, file, "box")?
+    let c = start(program, thief, "eth0", "--listen /ip4/$NET.4/udp/4001/quic-v1 --peer box=${route_of(box)}")?
+    defer std.sys.IoChild.abort(move c)
+    expect(says(box, "is not paired", 40) && received(box)? == 1, "a stranger is cut off and gets nothing in")?
+
+    for line in ["ip -n box addr del $NET.3/24 dev eth0", "ip -n box addr add $NET.33/24 dev eth0"] { let _ = run(line)? }
+    expect(says(box, "on the local network at /ip4/$NET.33/", 15) && listens_only(box, "21004D0A")?, "the box follows its new address and leaves nothing on the old one")?
+    queue(program, box, file, "desk")?
+    expect(gets(desk, 3, 60)?, "and still reaches the desk")?
+
+    let _ = run("ip -n box link set eth0 down")?
+    expect(says(box, "no wired or Wi-Fi network", 10) && listens_only(box, "0100007F")?, "without a network nothing is open that others could reach")?
+    queue(program, box, file, "desk")?
+    let before = ticks(b)?
+    std.sys.Clock.sleep(std.time.millis(10_000))
+    let used = ticks(b)? - before
+    expect(used < 50, "and the processor is not kept busy ($used of 1000 ticks)")?
+    let _ = run("ip -n box link set eth0 up")?
+    expect(gets(desk, 4, 60)?, "what was saved meanwhile goes out once the network is back")?
+
+    hako.remove_peer(desk.home, "box")?
+    queue(program, box, file, "desk")?
+    std.sys.Clock.sleep(std.time.millis(15_000))
+    expect(received(desk)? == 4, "after its pairing ended the box gets nothing more in")?
+}

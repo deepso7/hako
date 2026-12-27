@@ -686,7 +686,7 @@ priv fn flood(
     let out = Flood {}
     while !stop.load(.Acquire) {
         try {
-            let dial = connect(node, address, 2_000_000_000)?
+            let dial = connect(node, [address.clone()], 2_000_000_000)?
             if dial is .Some(d) && d.conn is .Some(conn) {
                 out.connections += 1
                 let since = std.sys.Clock.now()

@@ -13,10 +13,18 @@ priv const ECHO_NS: u64 = 5 * SECOND
 /// Each device has a task, and so a thread, of its own.
 priv const MAX_ROUTES: u64 = 32
 
-/// A paired device and where its user says it is.
+/// A paired device and where its user says it is, or `.None` for wherever it called from.
 priv struct Route {
     name: str
-    at: str
+    at: Option<str>
+}
+
+/// The devices to keep contact with.
+priv enum Whom {
+    Nobody
+    Named(Vec<Route>)
+    /// Every paired one, also those that are paired later.
+    Found
 }
 
 /// Seconds between contacts.
@@ -100,16 +108,117 @@ priv fn routes_of(home: str, mine: hako.Identity, words: [str]) -> Vec<Route>
     for word in words {
         let parts = word.split("=")
         if parts.len() != 2 { fail hako.Problem { text: "--peer takes NAME=ADDRESS, not ${hako.printable(word)}" } }
-        let route = Route { name: parts[0].clone(), at: parts[1].clone() }
+        let route = Route { name: parts[0].clone(), at: .Some(parts[1].clone()) }
         let _ = find_paired(home, mine, route.name)?
-        hakop2p.check_route(route.at)?
+        hakop2p.check_route(parts[1])?
         if out.any({ r => r.name == route.name }) { fail hako.Problem { text: "${route.name} is named twice" } }
         out.push(route)
     }
     out
 }
 
-/// Contacts the device until the task is cancelled.
+/// Who has a task of its own.
+priv struct Crew {
+    /// The names of the devices that have one, or are about to.
+    active: Vec<str>
+    /// Those whose task has not taken them yet.
+    waiting: Vec<Route>
+}
+
+/// Adds the devices of `whom` that have no task yet. Answers how many tasks to start.
+priv fn add_to_crew(node: Shared<Mutex<hakop2p.Node>>, home: str, whom: Whom, crew: Mutex<Crew>) -> u64
+    needs { std.sys.Fs } {
+    let all: Vec<Route> = match whom {
+        .Nobody => []
+        .Named(routes) => routes.clone()
+        .Found => {
+            let found: Vec<Route> = []
+            for p in paired_now(node, home) { found.push(Route { name: p.name.clone(), at: .None }) }
+            found
+        }
+    }
+    crew.with { mut c =>
+        let count: u64 = 0
+        for r in all {
+            if c.active.len() >= MAX_ROUTES || c.active.contains(r.name) { continue }
+            c.active.push(r.name.clone())
+            c.waiting.push(r.clone())
+            count += 1
+        }
+        count
+    }
+}
+
+/// Nobody while the pairings cannot be read. Whoever contacts a device or answers it says why.
+priv fn paired_now(node: Shared<Mutex<hakop2p.Node>>, home: str) -> Vec<hako.Pairing> needs { std.sys.Fs } {
+    try {
+        hako.list_paired(home, hakop2p.node_identity(node))?
+    } catch {
+        hako.Problem { .. } => []
+        std.sys.IoError { .. } => []
+    }
+}
+
+/// Where a paired device was found, and when that was last told to its task.
+priv struct Seen {
+    key: str
+    routes: Vec<str>
+    at: Option<u64>
+}
+
+/// Keeps the node on this device's network until the task is cancelled, and tells when that or a paired device's
+/// address changes. Answers false if it cannot go on.
+priv fn keep_on_lan(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<Vec<Heard>>) -> bool
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, hakop2p.Links } {
+    let told = ""
+    let seen: Vec<Seen> = []
+    while !std.tasks.scope_cancelled() {
+        try {
+            hakop2p.follow_lan(node)?
+        } catch {
+            hako.Problem { text, .. } => {
+                complain(text)
+                return false
+            }
+            std.sys.IoError { kind, path } => {
+                complain("${hako.printable(path)}: ${hako.storage_reason(kind)}")
+                return false
+            }
+        }
+        let now = hakop2p.lan_state(node)
+        let line = if now.trouble is .Some(why) { why.clone() } else if now.route is .Some(at) { "on the local network at $at" } else { "" }
+        if !line.is_empty() && line != told {
+            say(line)
+            told = line
+        }
+        note_found(node, home, mut seen, heard)
+        try { std.tasks.sleep(std.time.millis(500))? } catch { std.tasks.Cancelled { .. } => return true }
+    }
+    true
+}
+
+/// A device that is found at a new address counts as if it had called. Anyone on the network can cause that, so
+/// it counts only once in `ECHO_NS`.
+priv fn note_found(node: Shared<Mutex<hakop2p.Node>>, home: str, mut seen: Vec<Seen>, heard: Mutex<Vec<Heard>>)
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock } {
+    let (paired, now) = (paired_now(node, home), std.sys.Clock.now())
+    seen.retain { s => paired.any { p => p.identity.key == s.key } }
+    for p in paired {
+        if !seen.any({ s => s.key == p.identity.key }) { seen.push(Seen { key: p.identity.key.clone(), routes: [], at: .None }) }
+        let routes = hakop2p.find_routes(node, p.identity)
+        for s in mut seen {
+            if s.key != p.identity.key { continue }
+            if routes.any({ r => !s.routes.contains(r) }) {
+                if s.at is .Some(at) && now - at < ECHO_NS { continue }
+                s.at = .Some(now)
+                note_call(heard, s.key)
+            }
+            s.routes = routes.clone()
+        }
+    }
+}
+
+/// Contacts the device until the task is cancelled, or, if the device is one that is found, until its pairing ends.
 priv fn keep_contact(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route, pace: Pace, heard: Mutex<Vec<Heard>>)
     needs {
         minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
@@ -121,6 +230,7 @@ priv fn keep_contact(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route,
         let (saved, settings, began) = (outbox_mark(home), settings_mark(home), std.sys.Clock.now())
         let c = contact_once(node, home, route)
         if std.tasks.scope_cancelled() { return }
+        if route.at.is_none() && c.key.is_empty() && !paired_now(node, home).any({ p => p.name == route.name }) { return }
         // Lasting trouble is told once.
         for line in c.lines { if !before.contains(line) { say(line) } }
         before = c.lines.clone()
@@ -211,7 +321,9 @@ priv fn contact_once(node: Shared<Mutex<hakop2p.Node>>, home: str, route: Route)
     let stages = Mutex.new(Stages { mark: changed_at("$home/tmp") })
     defer { let _ = Mutex.into_inner(move stages) }
     let trouble = try {
-        let report = provide { Watched(home, stages) } { hakop2p.sync_with(node, home, remote, route.at)? }
+        let report = provide { Watched(home, stages) } {
+            if route.at is .Some(at) { hakop2p.sync_with(node, home, remote, at)? } else { hakop2p.sync_found(node, home, remote)? }
+        }
         return Contacted { key: remote.key.clone(), ..sum_up(home, report, stages.with({ mut s => s.wasted })) }
     } catch {
         hako.Problem { text, .. } => text

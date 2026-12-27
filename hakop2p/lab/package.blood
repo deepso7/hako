@@ -1,0 +1,10 @@
+/// Tests LAN mode between devices that each have a network of their own. The README says how to run it.
+Package {
+    name: "hakop2p.lab"
+    version: "0.1.0"
+    entry: "hakop2p.lab.main"
+    src: "src"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random]
+    deps: [Dep { name: "hakop2p", caps: [.Fs, .Net, .Process, .Clock, .Random], allow_ffi: true }]
+    ffi: Ffi {}
+}
