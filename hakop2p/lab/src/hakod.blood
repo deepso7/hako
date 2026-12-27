@@ -1,0 +1,50 @@
+namespace hakop2p.lab
+
+// Runs the real `hakod --lan` with the real `hako-paired`, so that both agree on how one starts and stops the other.
+
+/// How long everything may take to end. Well below the 8 seconds after which hakod kills a `hako-paired` that does
+/// not stop by itself.
+priv const END_SECONDS: u64 = 5
+
+/// The box, which ended its pairing with the desk, pairs again and leaves the rest to hakod. A file still waits for it.
+priv fn supervise(program: str, hakod: str, file: str, desk: Device, box: Device)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, Failed } {
+    let (here, there) = (received(box)?, received(desk)?)
+    pair(program, box, desk)?
+    {
+        let c = start_hakod(program, hakod, box)?
+        defer std.sys.IoChild.abort(move c)
+        expect(gets(box, here + 1, 90)?, "hakod starts hako-paired, and the box gets what waited for it")?
+        queue(program, box, file, "desk")?
+        expect(gets(desk, there + 1, 60)?, "and sends a file")?
+        signal(c, 15)?
+        expect(c.wait_within(END_SECONDS * SECOND)? is .Some(.Code(0)), "hakod stops when it is asked to, and hako-paired does so by itself")?
+        expect(falls_silent(box)?, "and nothing of it is left")?
+    }
+    let c = start_hakod(program, hakod, box)?
+    defer std.sys.IoChild.abort(move c)
+    queue(program, desk, file, "box")?
+    expect(gets(box, here + 2, 90)?, "another hakod goes on")?
+    // Not the whole group, as `abort` would. Only hakod itself is gone then, and can tell nobody.
+    signal(c, 9)?
+    expect(falls_silent(box)?, "hako-paired ends by itself when hakod is killed")?
+}
+
+priv fn start_hakod(program: str, hakod: str, d: Device) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    start_with(hakod, d, "--lan --hako-paired $program --every 20")?
+}
+
+priv fn signal(c: std.sys.IoChild, number: i32) needs { std.sys.Process } fails { Failed } {
+    try { std.sys.Process.kill(c.pid().to_u64(), number)? } catch { std.os.Errno { .. } => fail Failed { why: "hakod is gone already" } }
+}
+
+/// Whether soon no program on the device has a UDP socket any more.
+priv fn falls_silent(d: Device) -> bool
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    for _ in 0..END_SECONDS * 10 {
+        if sockets(d)?.is_empty() { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}

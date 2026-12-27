@@ -122,7 +122,7 @@ macOS may block the app that starts `hako-paired`, such as a code editor or anot
 
 ### Test `--lan`
 
-`blood test` never searches a network. `lab/` does, with devices that the test makes up in a container without a network, and it does nothing anywhere else. CI runs it on Linux, as [`ci.yml`](../.github/workflows/ci.yml) shows.
+`blood test` never searches a network. `lab/` does, also through `hakod --lan`, with devices that the test makes up in a container without a network, and it does nothing anywhere else. CI runs it on Linux, as [`ci.yml`](../.github/workflows/ci.yml) shows.
 
 ## Use it in a program
 
