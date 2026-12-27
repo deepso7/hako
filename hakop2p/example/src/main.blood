@@ -59,6 +59,8 @@ pub enum Paired {
         /// The longest wait in seconds while contact keeps failing [default: 600, or --every if longer]
         @cli.Command(value_name: "SECONDS")
         longest: Option<u64>
+        /// Also stop when standard input, which has to be a pipe, is closed. For a program that starts this one
+        until_eof: bool
     }
     /// Saves a copy of a file for "run" to deliver, also while it is running
     Queue {
@@ -155,13 +157,14 @@ priv fn run(command: Paired) -> u8
             let node = hakop2p.open_node(key_path(home), listen)?
             defer hakop2p.close_node(move node)
             say("serving ${device.name} at ${hakop2p.node_route(node)}")
-            let asked = serve_until_stopped(node, home, .Nobody, Pace { every: 0, longest: 0 })?
+            let asked = serve_until_stopped(node, home, .Nobody, Pace { every: 0, longest: 0 }, false)?
             let code: u8 = if asked { 0 } else { 1 }
             say_or_exit("stopped", code)
             code
         }
-        .Run { lan, listen, peer, every, longest } => {
+        .Run { lan, listen, peer, every, longest, until_eof } => {
             let pace = pace_of(every, longest)?
+            if until_eof { check_input()? }
             if lan && !peer.is_empty() { fail hako.Problem { text: "--lan finds every paired device, so leave out --peer" } }
             if !lan && listen.is_none() { fail hako.Problem { text: "run needs --lan, or --listen ADDRESS and --peer NAME=ADDRESS" } }
             // Before anything is announced. With --peer, naming the devices reads them.
@@ -170,7 +173,7 @@ priv fn run(command: Paired) -> u8
             defer hakop2p.close_node(move node)
             let whom: Whom = if lan { .Found } else { .Named(routes_of(home, hakop2p.node_identity(node), peer)?) }
             say("running ${device.name}${if lan { "" } else { " at ${hakop2p.node_route(node)}" }}")
-            let asked = serve_until_stopped(node, home, whom, pace)?
+            let asked = serve_until_stopped(node, home, whom, pace, until_eof)?
             let code: u8 = if asked { 0 } else { 1 }
             say_or_exit("stopped", code)
             code
@@ -321,9 +324,12 @@ priv fn contact(node: Shared<Mutex<hakop2p.Node>>, home: str, remote: hako.Ident
 }
 
 /// Also keeps contact with the devices that `whom` says. A conversation that is under way when it
-/// stops is cut off, and the next sync settles it. Answers whether it was stopped, and did not end by itself.
+/// stops is cut off, and the next sync settles it. With `until_eof` the end of standard input stops it too.
+/// Answers whether it was stopped, and did not end by itself.
 /// If something does not end within `GRACE_NS`, it ends the whole program instead.
-priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, whom: Whom, pace: Pace) -> bool
+priv fn serve_until_stopped(
+    node: Shared<Mutex<hakop2p.Node>>, home: str, whom: Whom, pace: Pace, until_eof: bool,
+) -> bool
     needs {
         minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals,
         std.sys.Process, std.tasks.Tasks, hakop2p.Links,
@@ -356,7 +362,7 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, whom: 
             })
         }
         let trouble: Option<std.sys.IoError> = try {
-            while !ended.load(.Acquire) {
+            while !ended.load(.Acquire) && !(until_eof && input_ended()?) {
                 for _ in 0..crew.with({ mut c => std.mem.replace(mut c.missing, 0) }) {
                     let _ = running.fetch_add(1, .AcqRel)
                     contacts.push_linear(fork {
@@ -387,6 +393,24 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, whom: 
     }
     if trouble is .Some(e) { fail e.clone() }
     !ended.load(.Acquire)
+}
+
+/// Whether nobody holds the other end of the pipe at standard input any more. The system closes it however that
+/// program ends. Never waits, and reads nothing.
+priv fn input_ended() -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(0))?
+    ready.any { e => e.hangup }
+}
+
+/// The end of a file or a terminal does not show the way that of a pipe does.
+priv fn check_input() needs { std.sys.Fs } fails { hako.Problem } {
+    // The type of a file is in the highest 4 bits, and 1 is a pipe.
+    if std.sys.Stdio.stdin_stat() is .Some(st) && st.mode / 4096 == 1 { return }
+    fail hako.Problem { text: "--until-eof needs a pipe as its standard input" }
 }
 
 /// Beside contacts it tells nothing about calls that went well, other trouble only once in a row, and at most one

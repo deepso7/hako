@@ -458,6 +458,40 @@ test "a program whose output nobody reads any more still stops" {
     }
 }
 
+test "with --until-eof a program stops once nobody holds its input, and until then goes on" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = two_paired(root)?
+            let file = "$root/file"
+            std.sys.Fs.write(file, b"file")?
+            let (at, box_at) = (free_address()?, free_address()?)
+            let b = start(box, box_at, "desk", at)?
+            defer finish(move b)
+            // Without a watcher in between, so this test has the only other end of its input. If the test dies, the
+            // program stops because of that.
+            let cmd = std.sys.command(built("build/hako-paired"))
+            for a in ["run", "--listen", at.clone(), "--peer", "box=$box_at", "--every", "300", "--until-eof"] {
+                std.sys.arg(mut cmd, a)
+            }
+            cmd.env = .Some(["HAKO_HOME=${desk.home}"])
+            let a = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move a)
+            queue(desk.home, file, "box")?
+            assert holds(box.home, 1)?
+            // Input is no reason to stop.
+            a.write_all("more\n")?
+            assert a.wait_within(2 * SECOND)?.is_none()
+            a.close_stdin()
+            assert a.wait_within(5 * SECOND)? is .Some(.Code(0))
+
+            // The watcher gives it no pipe.
+            let args = ["run", "--listen", at.clone(), "--peer", "box=$box_at", "--until-eof"]
+            let r = run_paired(desk.home, args)?
+            assert r.code == 1 && r.out.is_empty() && r.err.contains("--until-eof needs a pipe")
+        }?
+    }
+}
+
 /// Pairs the device again, with another key, at the moment a file for it is put in its place.
 layer PairedAgain(home: str, other: str): std.sys.Fs needs { std.sys.Fs } {
     fn rename(r#from: str, to: str) fails { std.sys.IoError } {

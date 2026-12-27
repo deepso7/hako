@@ -112,6 +112,7 @@ Run this on both devices. Each picks its own address and port, finds every devic
 - **Strangers get nothing.** A device that is not paired is cut off, and `run` tells of at most one a minute.
 - **It stays in the foreground** and installs nothing. Ctrl-C or SIGTERM stops it, as it does `serve`, and the next contact settles what was cut off. If something holds that up, such as another program that keeps the folder locked or a log that nobody reads, it exits after 10 seconds anyway. If it cannot go on by itself it exits `1`, and does not start again.
 - **`hakod` is separate.** It serves enrolled devices, and `run` only paired ones.
+- **Another program can own it.** With `--until-eof` it also stops when its standard input, which has to be a pipe, is closed. The system does that however the program at the other end ends.
 
 Without `run`, `send` and `sync` exit `0` when everything is settled, `3` when a later sync has to go on, and `1` for trouble.
 
