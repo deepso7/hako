@@ -62,22 +62,51 @@ test "netmasks and the address of a found device are read exactly" {
     for at in ["/lan", "/lan/p2p/", "/lan/p2p/$BOX_KEY/p2p/$BOX_KEY", "/ip4/10.0.0.1/udp/1/quic-v1/p2p/$BOX_KEY"] { assert found_key(at).is_none() }
 }
 
+test "only wired and Wi-Fi hardware counts on Linux, and no modem" {
+    let start = "INTERFACE=x\nIFINDEX=2\n"
+    assert is_ethernet("1\n", start) && is_ethernet("1\n", "DEVTYPE=wlan\n$start")
+    for kind in ["wwan", "bridge", "vlan", "gadget", "bond", "wlan2"] { assert !is_ethernet("1\n", "DEVTYPE=$kind\n$start") }
+    // Loopback, InfiniBand, a modem without Ethernet frames, a tunnel, and nothing.
+    for kind in ["772\n", "32\n", "519\n", "65534\n", "", "11"] { assert !is_ethernet(kind, start) }
+}
+
+test "the system tells the address, mask and holders of loopback" {
+    provide { std.sys.Host, std.os.Libc, Links.System } {
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(l) = read_link(fd.borrow().raw_fd(), if std.os.target() is .Linux { "lo" } else { "lo0" }) else {
+            fail hako.Problem { text: "loopback cannot be read" }
+        }
+        assert l.ip == "127.0.0.1" && l.prefix == 8
+        assert Links.holders("127.0.0.1")? == 1 && Links.holders("192.0.2.77")? == 0
+        assert read_link(fd.borrow().raw_fd(), "none").is_none()
+        // On macOS this reached the last interface, and loopback was among them.
+        if std.os.target() is .MacOs {
+            assert mac_main_ips(fd.borrow().raw_fd()) is .Some(ips) && ips.filter({ ip => ip == "127.0.0.1" }).len() == 1
+        }
+    }
+}
+
 test "this machine's networks can be read" {
     provide { std.sys.Host, std.os.Libc, Links.System } {
         for l in Links.list()? {
             assert !l.name.is_empty() && l.prefix <= 32 && ip_bits(l.ip) > 0
             // A real one has a mask that was read from the right place.
             assert !l.real || l.prefix >= 8
+            assert Links.holders(l.ip)? >= 1
         }
     }
 }
 
-/// A machine with the networks that a test says.
+/// A machine with the networks that a test says. One called `broken` stands for a system that does not tell.
 priv layer Pretend(links: view Mutex<Vec<Link>>, asked: view Mutex<u64>): Links {
     fn list() -> Vec<Link> fails { std.sys.IoError } {
         asked.with { mut n => n += 1 }
-        links.with { mut l => l.clone() }
+        let all = links.with { mut l => l.clone() }
+        if all.any({ l => l.name == "broken" }) { fail std.sys.io(.Other(5), "") }
+        all.filter { l => l.name != "down" }
     }
+    fn holders(ip: str) -> u64 fails { std.sys.IoError } { links.with { mut l => l.filter({ x => x.ip == ip }).len() } }
     fn routed() -> Option<str> { .None }
 }
 
@@ -180,6 +209,34 @@ test "where a device proved its key is tried although nobody finds it, but only 
             assert find_routes(node, box).is_empty()
             node.with_mutex { mut n => note_choice(mut n, .Off { why: "gone" }, 0) }
             assert find_routes(node, box).is_empty() && lan_state(node).trouble == .Some("gone")
+        }?
+    }
+}
+
+test "an address that another network has too is not used, and a node that has it leaves" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            make_key("$root/key")?
+            let here = link("eth0", "192.168.1.5", true)
+            // Also when the other one is a tunnel, or down.
+            for other in [link("tun0", "192.168.1.5", false), link("down", "192.168.1.5", false), link("broken", "10.0.0.1", true)] {
+                let links: Mutex<Vec<Link>> = Mutex.new([here.clone(), other.clone()])
+                defer { let _ = Mutex.into_inner(move links) }
+                let asked = Mutex.new(0u64)
+                defer { let _ = Mutex.into_inner(move asked) }
+                provide { Pretend(links, asked) } {
+                    let was = Lan { key_path: "$root/key", ip: .None, port: 0, link: .Some(here.clone()) }
+                    let node = open_on("$root/key", NOWHERE, .Some(move was))?
+                    defer close_node(move node)
+                    let before = node_route(node)
+                    assert lan_state(node).route.is_some()
+                    follow_lan(node)?
+                    // Its endpoint was replaced by one that only this machine can reach.
+                    assert lan_state(node).route.is_none() && node_route(node) != before && node_route(node).starts_with("/ip4/127.0.0.1/")
+                    let .Some(why) = lan_state(node).trouble else { fail hako.Problem { text: "no reason" } }
+                    assert why.contains(if other.name == "broken" { "cannot read" } else { "several networks of this device have" })
+                }
+            }
         }?
     }
 }

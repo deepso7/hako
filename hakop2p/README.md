@@ -6,7 +6,7 @@
 
 - **Linux on x86-64** with glibc, **or macOS 15 or later on Apple silicon.** Nothing else.
 - **Between a Mac and a Linux device, or between Linux devices.** Files and replies travel both ways. A Mac may first need [permission to use the local network](#if-a-mac-cannot-reach-the-other-device).
-- **Private IPv4 addresses only:** `10.x`, `172.16.x` to `172.31.x`, `192.168.x` and loopback. It listens on one address that you name, never on all of them, and nothing else can be dialed. There is no relay. You tell each device where the other is, or let `run --lan` [find paired devices](#without-addresses) on the local network.
+- **Private IPv4 addresses only:** `10.x`, `172.16.x` to `172.31.x`, `192.168.x` and loopback. It takes connections on one address, never on all of them, and nothing else can be dialed. There is no relay. You tell each device where the other is, or let `run --lan` [find paired devices](#without-addresses) on the local network.
 - **A native library runs with your program's privileges.** It comes prebuilt with the binding, which `package.blood` names. The binding's own README asks for Blood 0.0.22, but build this package with 0.0.25, like the rest of Hako.
 
 ## Build it
@@ -88,14 +88,15 @@ hako-paired run --lan
 
 Run this on both devices. Each picks its own address and port, finds every device that it is paired with on the same network, and follows when either address changes. It contacts at most 32 devices, also one that you pair while it runs, and takes `--every` and `--longest` too. It never pairs devices.
 
-- **One wired or Wi-Fi network with a private address is used,** and no VPN, bridge or virtual machine's network. With several, the one with the default route is. If that does not settle it, `run` says which addresses there are and waits.
+- **One wired or Wi-Fi network with a private address is used,** and no VPN, bridge, mobile modem or virtual machine's network. A phone or modem that poses as a wired network counts as one. With several, the one with the default route is used. If that does not settle it, `run` says which addresses there are and waits.
+- **Only the main address of a network counts,** not further ones that it has. If several networks of this device have that address, `run` says so and waits.
 - **It does not know one network from another.** It goes by this device's address, so it does the same at home as in a café. Stop it, or name addresses, where you do not want this device to be seen.
-- **Everyone on that network can see this device's key and address,** because devices find each other with mDNS. Nothing is sent on this device's other networks. The key is public and only paired devices are served, but others can recognise the device by it. If that matters, name addresses instead.
+- **Everyone on that network can see this device's key and address,** because devices find each other with mDNS. `run` asks for mDNS on no other network. The key is public and only paired devices are served, but others can recognise the device by it. If that matters, name addresses instead.
 - **What it finds is only a hint.** Anyone on the network can claim to be anywhere. So `run` dials only addresses on this very network and only for paired keys, and says nothing before that key is proved. Someone there can still keep two devices from finding each other.
 - **`--listen ADDRESS` chooses the address,** for example in a container, or with a fixed port that your firewall lets in. The firewall must also let in UDP port 5353. Some networks, such as Wi-Fi for guests, keep devices apart, and then nothing is found.
 - **Without a network it waits** with nothing open that others could reach, and goes on by itself when there is one.
 
-**On a Mac,** other programs may wait about a second longer when they look something up with Bonjour while `run --lan` runs. With `--listen` and `--peer` instead, nothing is searched or announced and this does not happen.
+**On a Mac,** mDNS also takes in packets for UDP port 5353 from the other networks, and drops them. Other programs may wait about a second longer when they look something up with Bonjour while `run --lan` runs. With `--listen` and `--peer` instead, nothing is searched or announced and this does not happen.
 
 **A private address is not a firewall.** Everyone on that network can connect to the port, and so can whoever the network lets in from elsewhere, such as over a VPN or a forwarded port. They are cut off unless they are paired. Use this on networks that you trust, and limit who reaches the port with a firewall if you need to.
 
@@ -118,14 +119,7 @@ macOS may block the app that starts `hako-paired`, such as a code editor or anot
 
 ### Test `--lan`
 
-`blood test` never searches a network. `lab/` does, with devices made of Linux network namespaces, and refuses to start where it sees a real network. It needs root, `ip` and a container without a network:
-
-```sh
-blood build hakop2p.lab.main -o build/hakop2p-lab
-docker run --rm --network none --privileged -v /usr:/usr:ro -v "$PWD/build:/b:ro" ubuntu:24.04 /b/hakop2p-lab /b/hako-paired
-```
-
-The container uses this machine's programs, so this works where `/lib` is part of `/usr`, as on Ubuntu.
+`blood test` never searches a network. `lab/` does, with devices that the test makes up in a container without a network, and it does nothing anywhere else. CI runs it on Linux, as [`ci.yml`](../.github/workflows/ci.yml) shows.
 
 ## Use it in a program
 

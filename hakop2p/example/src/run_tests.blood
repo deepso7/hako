@@ -636,3 +636,52 @@ test "a network that comes and goes does not fill the log" {
     for i in 0..1200 { if may_tell(mut said, 100 * SECOND + i * SECOND / 2) { told += 1 } }
     assert told == 10 * MAX_NEWS && said.len() <= MAX_NEWS
 }
+
+/// An address that no machine has, so that this never searches the network of whoever runs it.
+priv const ABSENT: str = "/ip4/10.255.255.77/udp/0/quic-v1"
+
+/// Adds what the program says until that has `what`.
+priv fn hears(mut c: std.sys.IoChild, mut said: std.bytes.Bytes, what: str, err: bool) -> bool needs { std.sys.Clock } {
+    let since = std.sys.Clock.now()
+    while !std.text.from_utf8_lossy(said).contains(what) {
+        if std.sys.Clock.now() - since > 20 * SECOND { return false }
+        let _ = try { if err { c.read_stderr_within(mut said, SECOND)? } else { c.read_stdout_within(mut said, SECOND)? } }
+    }
+    true
+}
+
+test "pairings that cannot be read are said at once, end nothing, and count again once they are repaired" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, _) = two_paired(root)?
+            let (pairs, kept) = ("${desk.home}/pairs", "$root/pairs")
+            let args = ["run", "--lan", "--listen", ABSENT, "--every", "300"]
+            std.sys.Fs.rename(pairs, kept)?
+            std.sys.Fs.write(pairs, b"damaged")?
+            let r = run_paired(desk.home, args)?
+            assert r.code == 1 && r.out.is_empty() && r.err.contains("pairs")
+            std.sys.Fs.remove(pairs)?
+            std.sys.Fs.rename(kept, pairs)?
+
+            let c = spawn_paired(desk.home, args)?
+            defer finish(move c)
+            let (out, err) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            assert hears(mut c, mut out, "could not reach box", false)
+            std.sys.Fs.rename(pairs, kept)?
+            std.sys.Fs.write(pairs, b"damaged")?
+            assert hears(mut c, mut err, "cannot read the pairings", true)
+            // It is told once, and the program goes on.
+            assert c.wait_within(3 * SECOND)?.is_none()
+            std.sys.Fs.remove(pairs)?
+            std.sys.Fs.rename(kept, pairs)?
+            assert hears(mut c, mut out, "can be read again", false)
+            let _ = try c.read_stderr_within(mut err, SECOND)
+            assert std.text.from_utf8_lossy(err).split("cannot read the pairings").len() == 2
+            // The task of the box was not lost, or there is a new one.
+            out.clear()
+            queue(desk.home, "$root/box.card", "box")?
+            hako.remove_peer(desk.home, "box")?
+            assert c.wait_within(3 * SECOND)?.is_none()
+        }?
+    }
+}
