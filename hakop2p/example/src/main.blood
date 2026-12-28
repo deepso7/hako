@@ -215,6 +215,10 @@ priv fn run(command: Paired) -> u8
             let node = if lan { hakop2p.open_lan_node(key_path(home), listen)? } else { hakop2p.open_node(key_path(home), listen ?? "")? }
             defer hakop2p.close_node(move node)
             let whom: Whom = if lan { .Found } else { .Named(routes_of(home, hakop2p.node_identity(node), peer)?) }
+            // For `hako devices` and other programs. Without it this one works as always.
+            let keeper = hako.open_keeper(home, .Some(hakop2p.node_identity(node)), pace.every, pace.longest)
+            defer hako.close_keeper(move keeper)
+            if hako.keeper_trouble(keeper) is .Some(why) { complain("other programs cannot see which devices answer: $why") }
             let hello = "running ${device.name}${if lan { "" } else { " at ${hakop2p.node_route(node)}" }}"
             let asked = serve_until_stopped(node, home, hello, whom, pace, until_eof)?
             let code: u8 = if asked { 0 } else { 1 }
