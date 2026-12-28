@@ -51,7 +51,7 @@ pub enum Paired {
         @cli.Command(value_name: "COUNT")
         held: Option<u64>
     }
-    /// Changes what a paired device may do here. Taking away never asks. Its enrolment for SSH stays as it is
+    /// Changes what a paired device may do here. Taking away never asks. A change that also allows more is made whole or not at all. Its enrolment for SSH stays as it is
     Change {
         /// What it is called here
         @cli.Command(positional: true)

@@ -104,10 +104,12 @@ hako-paired unpair box
 
 Both work while `run` or `serve` is running, which goes by the change from the next request on. Spell the name as `hako devices` shows it.
 
-- **Taking away never asks,** and works even if this device's key or some other record or item is damaged. Only the folders `pairs` and `peers` themselves have to be readable. Use it instead of `pair`, which stops when something is kept for the device.
-- **Allowing more needs this device's key,** and records that do not contradict each other. If replies are kept for the device, `collect` would hand them over at once, so `change` lists them and asks on a terminal, as `accept` does. If anything changes meanwhile, nothing more is allowed.
+- **Taking away never asks,** and works even if this device's key or some other record or item is damaged. Only the folder `pairs` and the record of that pairing have to be readable. If the enrolments in `peers` cannot be listed, it says that the device may still be enrolled, for example over SSH. Use it instead of `pair`, which stops when something is kept for the device.
+- **Allowing more needs this device's key,** and every pairing and enrolment here has to be readable and must not contradict this one. It names the ones in the way. If replies are kept for the device, `collect` would hand them over at once, so `change` lists them and asks on a terminal, as `accept` does. If anything changes meanwhile, nothing more is allowed.
+- **A change is made whole or not at all.** One that takes one thing away and allows another needs all that allowing needs, and until it succeeds the device keeps what it had. If taking away is urgent, use `--allow nothing` first.
 - **`nothing` is not the end of a pairing.** The device may not do anything here, but files that you save for it are still sent, and replies from it collected. `unpair` ends that too.
 - **`unpair` ends only the pairing.** What is saved stays here, and so does an enrolment with `hako peer`, for example over SSH. `hako peer remove` ends both, by the name alone. A pairing that is damaged is ended too, but not one that the disk fails to read just now, because it may be good.
+- **Two pairings with the same key count for nobody,** which only a restored or edited folder can have. Ending one of them can let the other one in, so `unpair` names it and how to end it too. It never ends more than you named.
 - **A pairing that cannot be read is not gone.** `change` says so and changes nothing, and once the record is readable again, it counts as before. To be sure that it ended, use `unpair` until it succeeds.
 - **After a disk error, use the same command again** until it succeeds, or until `unpair` says that the device is not paired.
 
