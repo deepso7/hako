@@ -1,0 +1,85 @@
+namespace outside
+
+// How a program asks its user before it pairs a device or changes what one may do, through the library
+// alone. In between, another program can change the folder, and the user's answer must not undo that.
+
+priv fn manage_key(key: str) -> hako.Identity { hako.Identity { transport: "outside.manage", key: key.clone() } }
+
+/// What a program shows its user before pairing, and saves only as it was shown.
+priv struct Question {
+    card: hako.Card
+    held: Vec<hako.Item>
+}
+
+priv fn look(home: str, card_text: str) -> Question
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    let card = hako.read_card(card_text)?
+    let held = hako.held_items(home, card.id)?
+    Question { card, held }
+}
+
+/// Saves the pairing after the user said yes, allowing the device to send files here. Answers false if they
+/// have to be asked again.
+priv fn answer_yes(home: str, q: Question) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    // A real program takes the ID and key from what the other owner read out.
+    let consent = hako.Consent { name: "tower", id: q.card.id.clone(), identity: q.card.identity.clone(), accept: true }
+    try {
+        hako.pair_new(home, manage_key("KeyA"), q.card, consent, [i.id.clone() for i in q.held])?
+        true
+    } catch {
+        hako.Problem { code, .. } if code == .Conflict => false
+        _ => ?
+    }
+}
+
+/// The code that a change is refused with, or `.None` when it is saved.
+priv fn allow_code(home: str, was: hako.Pairing, accept: bool, collect: bool) -> Option<hako.Code>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        hako.change_allowed(home, was, hako.Allowed { accept, collect })?
+        .None
+    } catch {
+        hako.Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+test "a program pairs and changes a device only as its user saw it" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("manage") { root =>
+            let (a, b) = ("$root/a", "$root/b")
+            let _ = hako.init_home(a, "laptop")?
+            let far = hako.init_home(b, "tower")?.id
+            hako.upgrade_for_pairing(a)?
+            let card = std.json.encode(hako.make_card(b, manage_key("KeyB"))?)
+
+            // A file is saved for that ID while the user still thinks about it.
+            let first = look(a, card)?
+            assert first.held.is_empty()
+            hako.save_peer(a, hako.Peer {
+                v: hako.LAYOUT, name: "tower", id: far.clone(), transport: "outside.manage", address: "b", send: true,
+                back: true,
+            })?
+            std.sys.Fs.write("$root/note", b"note")?
+            let sent = hako.save(a, "tower", "$root/note")?.item
+            assert !answer_yes(a, first)? && hako.list_paired(a, manage_key("KeyA"))?.is_empty()
+            let second = look(a, card)?
+            assert second.held.len() == 1 && second.held[0].id == sent.id && second.held[0].name == "note"
+            assert answer_yes(a, second)?
+            // Never twice, even for the same card.
+            assert !answer_yes(a, look(a, card)?)?
+
+            let was = hako.list_paired(a, manage_key("KeyA"))?[0].clone()
+            assert was.accept && !was.collect
+            assert allow_code(a, was, false, true)?.is_none()
+            // What was shown before that is old now.
+            assert allow_code(a, was, true, true)? is .Some(.Conflict)
+            let now = hako.list_paired(a, manage_key("KeyA"))?[0].clone()
+            assert !now.accept && now.collect
+            hako.remove_peer(a, "tower")?
+            assert allow_code(a, now, true, true)? is .Some(.NotEnrolled)
+            assert hako.list_paired(a, manage_key("KeyA"))?.is_empty()
+        }?
+    }
+}

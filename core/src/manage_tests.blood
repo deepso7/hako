@@ -1,0 +1,324 @@
+namespace hako
+
+// `pair_new` and `change_allowed`: what another program does to the folder between what the user saw and
+// what is saved must never be undone.
+
+/// What another program does meanwhile.
+@derive(Copy, Eq)
+priv enum Meanwhile {
+    Removed
+    /// Removed, and paired again with another key, ID, or key of this device.
+    OtherKey
+    OtherId
+    OtherMine
+    /// Paired by the same name, ID and keys, with other permissions.
+    OtherAllowed
+    /// The box, under another name.
+    OtherName
+    /// Another device, with nothing that is the box's.
+    Unrelated
+    ItemSaved
+    ItemSettled
+    /// One settled and another saved, so that the number stays the same.
+    ItemSwapped
+}
+
+priv fn pair_box(mine: str, id: str, key: str, name: str, accept: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let card = card_of(id, key)
+    save_pairing("/desk", identity_of(mine), card, Consent { accept, ..agree(name, card) })?
+}
+
+priv fn do_meanwhile(what: Meanwhile)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
+    if what == .Removed || what == .OtherKey || what == .OtherId || what == .OtherMine { remove_peer("/desk", "box")? }
+    match what {
+        .Removed => {}
+        .OtherKey => pair_box(OWN_KEY, BOX, OTHER_KEY, "box", true)?,
+        .OtherId => pair_box(OWN_KEY, REPLY, KEY, "box", true)?,
+        .OtherMine => pair_box("NewKey", BOX, KEY, "box", true)?,
+        .OtherAllowed => pair_box(OWN_KEY, BOX, KEY, "box", false)?,
+        .OtherName => pair_box(OWN_KEY, BOX, KEY, "attic", false)?,
+        .Unrelated => pair_box(OWN_KEY, REPLY, OTHER_KEY, "far", false)?,
+        .ItemSaved => save_item()?,
+        .ItemSettled => save_receipt("/desk", ITEM, true, "")?,
+        .ItemSwapped => {
+            save_receipt("/desk", ITEM, true, "")?
+            save_item()?
+        }
+    }
+}
+
+priv fn save_item() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
+    put_text("/f", "content")?
+    let _ = save_outgoing("/desk", open_home("/desk")?, "/f", BOX, "box", .None)?
+}
+
+/// Acts at the last moment before the folder's lock is taken, once everything that is read without it was read.
+layer JustBeforeLock(what: Meanwhile): std.sys.Fs needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let uses: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "/desk/lock" && uses.fetch_add(1, .Relaxed) == 0 {
+            try { do_meanwhile(what)? } catch {
+                Problem { text, .. } => fail std.sys.io(.Invalid, text)
+                _ => ?
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// Every pairing record as it is on the disk, by name.
+priv fn pairs_now() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = ""
+    let names = pairing_names("/desk")?
+    names.sort_by { a, b => a.cmp(b) }
+    for name in names { out.push("$name ${std.sys.Fs.read_text("/desk/pairs/$name.json")?}\n") }
+    out
+}
+
+priv fn change_code(was: Pairing, accept: bool, collect: bool) -> Option<Code>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        save_allowed("/desk", was, Allowed { accept, collect })?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+/// Pairs the box anew as `name`, for collecting only.
+priv fn new_code(name: str, held: [str]) -> Option<Code>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    try {
+        save_new_pairing("/desk", identity_of(OWN_KEY), box_card(), Consent { collect: true, ..agree(name, box_card()) }, held)?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+/// A desk that is paired with the box, which may put items here and nothing else.
+priv fn box_pairing() -> Pairing needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    old_desk()?
+    upgrade_home("/desk")?
+    pair_box(OWN_KEY, BOX, KEY, "box", true)?
+    let .Some(p) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is not paired" } }
+    p
+}
+
+test "changing what a device may do changes only that" {
+    provide { std.sys.MemFs } {
+        let was = box_pairing()?
+        pair_box(OWN_KEY, REPLY, OTHER_KEY, "far", true)?
+        save_peer("/desk", known_as("box", BOX))?
+        let far = std.sys.Fs.read_text("/desk/pairs/far.json")?
+        let peer = std.sys.Fs.read_text("/desk/peers/box.json")?
+        for (accept, collect) in [(true, true), (false, true), (false, false), (true, false)] {
+            assert change_code(was, accept, collect)?.is_none()
+            assert ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none() == accept
+            assert ask_code("/desk", identity_of(KEY), BOX, .Collect)?.is_none() == collect
+            let .Some(p) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is gone" } }
+            assert std.json.encode(p) == std.json.encode(Pairing { accept, collect, ..was.clone() })
+            was = p
+        }
+        assert std.sys.Fs.read_text("/desk/pairs/far.json")? == far
+        assert std.sys.Fs.read_text("/desk/peers/box.json")? == peer
+    }
+}
+
+test "a change that was decided on an old pairing changes nothing" {
+    provide { std.sys.MemFs } {
+        let was = box_pairing()?
+        let before = pairs_now()?
+        let stale = [
+            Pairing { identity: identity_of(OTHER_KEY), ..was.clone() },
+            Pairing { identity: Identity { transport: "example.other", key: KEY }, ..was.clone() },
+            Pairing { mine: identity_of("NewKey"), ..was.clone() },
+            Pairing { mine: Identity { transport: "example.other", key: OWN_KEY }, ..was.clone() },
+            Pairing { id: REPLY, ..was.clone() },
+            Pairing { accept: false, ..was.clone() },
+            Pairing { collect: true, ..was.clone() },
+        ]
+        for p in stale { assert change_code(p, true, true)? is .Some(.Conflict) }
+        for name in ["far", "Box", "", "../box", "../peers/box"] {
+            assert change_code(Pairing { name: name.clone(), ..was.clone() }, true, true)? is .Some(.NotEnrolled)
+        }
+        provide { CaselessFs } {
+            assert change_code(Pairing { name: "BOX", ..was.clone() }, true, true)? is .Some(.NotEnrolled)
+        }
+        assert pairs_now()? == before
+    }
+}
+
+test "a removal or another pairing just before a change is kept" {
+    for (what, want) in [
+        (Meanwhile.Removed, Code.NotEnrolled), (.OtherKey, .Conflict), (.OtherId, .Conflict), (.OtherMine, .Conflict),
+        (.OtherAllowed, .Conflict),
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            // What the other program leaves when nothing else happens.
+            let alone = provide { std.sys.MemFs } {
+                let _ = box_pairing()?
+                do_meanwhile(what)?
+                pairs_now()?
+            }
+            let was = box_pairing()?
+            assert pairs_now()? != alone
+            let code = provide { JustBeforeLock(what) } { change_code(was, true, true)? }
+            assert code is .Some(got) && got == want
+            assert pairs_now()? == alone
+        }
+    }
+}
+
+test "a change needs only the record that it changes" {
+    provide { std.sys.MemFs } {
+        let was = box_pairing()?
+        // Taking a permission back must not wait for another record to be repaired.
+        put_text("/desk/pairs/far.json", "{")?
+        put_text("/desk/peers/far.json", "{")?
+        assert change_code(was, false, false)?.is_none()
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotAllowed)
+
+        put_text("/desk/pairs/box.json", "{")?
+        assert change_code(Pairing { accept: false, ..was.clone() }, true, true)? is .Some(.Damaged)
+        assert std.sys.Fs.read_text("/desk/pairs/box.json")? == "{"
+    }
+}
+
+test "a change does not bring back pairings that do not count" {
+    provide { std.sys.MemFs } {
+        let was = box_pairing()?
+        // Paired under an earlier key of this device: it can be changed, and stays out.
+        assert change_code(was, true, true)?.is_none()
+        let now = Guest { mine: identity_of("NewKey"), who: identity_of(KEY) }
+        let refused = try {
+            let _ = authorize("/desk", now, BOX, .Accept)?
+            false
+        } catch {
+            Problem { code, .. } => code == .NotAllowed
+            _ => ?
+        }
+        assert refused
+
+        let before = pairs_now()?
+        put_text("/desk/device.json", std.sys.Fs.read_text("/desk/device.json")?.replace(r#""v":2"#, r#""v":1"#))?
+        assert change_code(Pairing { collect: true, ..was.clone() }, false, false)? is .Some(.NotEnrolled)
+        assert pairs_now()? == before
+    }
+}
+
+test "after a disk error and a power cut a change is whole or absent, and one that was reported stays" {
+    let failures: u64 = 0
+    for at in 0..16 {
+        for seed in 0..16 {
+            provide { std.sim.SimDisk(), std.sys.SimFs } {
+                seed_box()?
+                upgrade_home("/box")?
+                let card = Card { id: DESK, ..box_card() }
+                save_pairing("/box", identity_of(OWN_KEY), card, Consent { accept: true, ..agree("desk", card) })?
+                let .Some(was) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is not paired" } }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let failed = try {
+                    save_allowed("/box", was, Allowed { accept: false, collect: true })?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true
+                    _ => ?
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if failed {
+                    failures += 1
+                    // Looking again and saving the same once more settles it, whichever is there.
+                    let .Some(seen) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is gone" } }
+                    assert (seen.accept && !seen.collect) || (!seen.accept && seen.collect)
+                    save_allowed("/box", seen, Allowed { accept: false, collect: true })?
+                }
+                std.sim.Disk.crash(seed)
+                assert ask_code("/box", identity_of(KEY), DESK, .Accept)? is .Some(.NotAllowed)
+                assert ask_code("/box", identity_of(KEY), DESK, .Collect)?.is_none()
+            }
+        }
+    }
+    assert failures > 0
+}
+
+test "a new pairing needs exactly the held items that the user saw" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        old_desk()?
+        // As before, nothing is paired in a folder that was not upgraded.
+        assert new_code("box", [ITEM])? is .Some(.NotAllowed)
+        upgrade_home("/desk")?
+        assert [i.id.clone() for i in list_held("/desk", BOX)?] == [ITEM]
+        let wrong: Vec<Vec<str>> = [[], [REPLY], [ITEM, REPLY], [ITEM, ITEM]]
+        for held in wrong { assert new_code("box", held)? is .Some(.Conflict) }
+        assert pairing_names("/desk")?.is_empty()
+
+        save_item()?
+        let seen = [i.id.clone() for i in list_held("/desk", BOX)?]
+        assert seen.len() == 2 && held_for("/desk", BOX)? == 2
+        // In any order.
+        assert new_code("box", [seen[1].clone(), seen[0].clone()])?.is_none()
+        assert ask_code("/desk", identity_of(KEY), BOX, .Collect)?.is_none()
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotAllowed)
+    }
+}
+
+test "a new pairing never replaces one, and still checks what pairing checks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = box_pairing()?
+        let before = pairs_now()?
+        // The very same device, under its own name and under another.
+        for name in ["box", "Box", "far"] { assert new_code(name, [ITEM])? is .Some(.Conflict) }
+        put_text("/desk/pairs/box.json", "{")?
+        assert new_code("box", [ITEM])? is .Some(.Conflict) && new_code("far", [ITEM])? is .Some(.Damaged)
+        assert std.sys.Fs.read_text("/desk/pairs/box.json")? == "{" && before.starts_with("box ")
+
+        remove_peer("/desk", "box")?
+        let other = Card { identity: identity_of(OTHER_KEY), ..box_card() }
+        let swapped = try {
+            save_new_pairing("/desk", identity_of(OWN_KEY), other, agree("box", box_card()), [ITEM])?
+            false
+        } catch {
+            Problem { code, .. } => code == .NotAllowed
+            _ => ?
+        }
+        assert swapped && pairs_now()? == ""
+        // A device that is only enrolled is not paired yet, and stays enrolled.
+        save_peer("/desk", known_as("box", BOX))?
+        assert new_code("box", [ITEM])?.is_none() && find_code("box")?.is_none()
+    }
+}
+
+test "whatever happens just before a new pairing is kept, and nothing unseen is released" {
+    for what in [
+        Meanwhile.OtherAllowed, .OtherKey, .OtherId, .OtherMine, .OtherName, .ItemSaved, .ItemSettled, .ItemSwapped,
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            old_desk()?
+            upgrade_home("/desk")?
+            // `do_meanwhile` removes the box first where it pairs it anew.
+            let pairs_anew = what == .OtherKey || what == .OtherId || what == .OtherMine
+            if pairs_anew { save_peer("/desk", known_as("box", BOX))? }
+            assert provide { JustBeforeLock(what) } { new_code("box", [ITEM])? } is .Some(.Conflict)
+            let found = [read_pairing("/desk", n)? for n in pairing_names("/desk")?]
+            if what == .ItemSaved || what == .ItemSettled || what == .ItemSwapped {
+                assert found.is_empty()
+            } else {
+                // Only what the other program allowed, which was never collecting.
+                assert found.len() == 1 && found[0] is .Some(p) && !p.collect
+            }
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        old_desk()?
+        upgrade_home("/desk")?
+        assert provide { JustBeforeLock(.Unrelated) } { new_code("box", [ITEM])? }.is_none()
+        assert pairing_names("/desk")?.len() == 2
+    }
+}
