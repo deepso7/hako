@@ -1,0 +1,397 @@
+namespace hakod
+
+// These run the built hakod with the testkit in the place of `hako-paired`, so no test uses the network.
+
+/// Starts hakod with `--lan` for the desk under `root`.
+priv fn start_lan(root: str, args: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let all: Vec<str> = ["--lan", "--hako-paired", testkit(), "--every", "1", "--longest", "2"]
+    for a in args { all.push(a.clone()) }
+    start_with(root, "$root/desk", hako_program(), all)?
+}
+
+/// Says how the stand-in behaves from its next start on.
+priv fn behave(root: str, how: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$root/desk.lan-plan", std.bytes.of_str(how))?
+    std.sys.Fs.rename("$root/desk.lan-plan", "$root/desk.lan")?
+}
+
+/// The process ID of the stand-in that started last, or "" before the first.
+priv fn lan_pid(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("$root/desk.lan-pid")? { std.sys.Fs.read_text("$root/desk.lan-pid")? } else { "" }
+}
+
+priv fn count_in(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "with --lan one hakod serves enrolled devices and runs the program for paired ones" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let daemon = start_lan(root, [])?
+            defer finish(move daemon)
+            let item = save(root, "f")?
+            assert soon() { is_delivered("$root/desk", item)? }?
+            assert soon() { log(root)?.contains("\nlan: paired and ready\n") }?
+            assert std.sys.Fs.read_text("$root/desk.lan-args")? == "run --lan --every 1 --longest 2 --until-eof"
+            let pid = lan_pid(root)?
+            assert daemon.wait_within(2_500_000_000)?.is_none()
+            assert lan_pid(root)? == pid && is_running("$root/desk.lan-pid")?
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+            // It was asked to stop, and got the time to do so.
+            assert log(root)?.ends_with("\nlan: paired and done\nstopped\n")
+            assert !is_running("$root/desk.lan-pid")?
+            // Nothing was set up for pairing on the way.
+            assert hako.open_home("$root/desk")?.v != hako.PAIRED_LAYOUT
+            assert !std.sys.Fs.exists("$root/desk/minip2p.key")? && !std.sys.Fs.exists("$root/desk/pairs")?
+        }?
+    }
+}
+
+test "without --lan nothing looks for hako-paired" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let daemon = start(root, "$root/desk", hako_program())?
+            defer finish(move daemon)
+            assert soon() { log(root)?.contains("in contact with box") }?
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+            assert !log(root)?.contains("lan: ") && lan_pid(root)?.is_empty()
+        }?
+    }
+}
+
+test "the program for paired devices ends however hakod ends, also in the middle of a sync" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            for how in ["", "chat"] {
+                behave(root, how)?
+                // The other program that hakod runs meanwhile hangs, and must not keep the pipes open.
+                let args: Vec<str> = ["--lan", "--hako-paired", testkit(), "--every", "1"]
+                let daemon = start_with(root, "$root/desk", testkit(), args)?
+                defer finish(move daemon)
+                assert soon() { std.sys.Fs.exists("$root/box.pid")? && !lan_pid(root)?.is_empty() }?
+                assert is_running("$root/desk.lan-pid")? && is_running("$root/box.pid")?
+                assert stop(mut daemon, KILL, 5)? is .Some(_)
+                assert soon() { !is_running("$root/desk.lan-pid")? }?
+                std.sys.Fs.remove("$root/desk.lan-pid")?
+                std.sys.Fs.remove("$root/box.pid")?
+            }
+        }?
+    }
+}
+
+test "a program for paired devices that does not stop is killed before hakod gives up" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            behave(root, "deaf")?
+            let daemon = start_lan(root, [])?
+            defer finish(move daemon)
+            assert soon() { log(root)?.contains("lan: paired and ready") }?
+            assert stop(mut daemon, TERM, 5)?.is_none() && is_running("$root/desk.lan-pid")?
+            assert daemon.wait_within(6_000_000_000)? is .Some(.Code(0))
+            assert !is_running("$root/desk.lan-pid")? && log(root)?.ends_with("\nstopped\n")
+        }?
+    }
+}
+
+test "a program for paired devices that keeps failing is started again, told once, and holds nothing up" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            behave(root, "fail")?
+            let daemon = start_lan(root, [])?
+            defer finish(move daemon)
+            assert soon() { !lan_pid(root)?.is_empty() }?
+            let first = lan_pid(root)?
+            assert soon() { lan_pid(root)? != first }?
+            let second = lan_pid(root)?
+            assert soon() { lan_pid(root)? != second }?
+            let item = save(root, "f")?
+            assert soon() { is_delivered("$root/desk", item)? }?
+            assert count_in(log(root)?, "lan: no key here\n") == 1
+            assert count_in(log(root)?, "lan: hako-paired ended (exit code 1) and will be started again\n") == 1
+
+            behave(root, "")?
+            assert soon() { log(root)?.contains("lan: paired and ready") }?
+            // One that ran for a while and then crashed is news.
+            assert daemon.wait_within(1_500_000_000)?.is_none()
+            std.sys.Process.kill(std.num.parse_u64(lan_pid(root)?)?, KILL)?
+            assert soon() { count_in(log(root)?, "lan: paired and ready") == 2 }?
+            assert log(root)?.contains("lan: hako-paired ended (signal 9) and will be started again\n")
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+            assert !is_running("$root/desk.lan-pid")?
+        }?
+    }
+}
+
+/// What hakod passed on.
+priv fn lan_lines(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in log(root)?.lines() { if line.starts_with("lan: ") { out.push(line[5..].clone()) } }
+    out
+}
+
+test "a crash that repeats is told once, and everything after it is told in full" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let crash = ["running", "in contact with box", "no key here", "hako-paired ended (exit code 1) and will be started again"]
+            behave(root, "fail\nrunning\nin contact with box")?
+            let daemon = start_lan(root, [])?
+            defer finish(move daemon)
+            for _ in 0..3 {
+                let pid = lan_pid(root)?
+                assert soon() { lan_pid(root)? != pid }?
+            }
+            assert lan_lines(root)? == crash
+
+            // It starts as the ones that crashed did, and then contact comes and goes.
+            let (lost, back) = ("could not reach box", "in contact with box")
+            behave(root, "\nrunning\n$back\n$lost\n$back\n$lost\n$back")?
+            let all: Vec<str> = []
+            for line in crash { all.push(line.clone()) }
+            for line in ["running", "$back", "$lost", "$back", "$lost", "$back", "paired and ready"] { all.push(line.clone()) }
+            assert soon() { lan_lines(root)?.contains("paired and ready") }?
+            assert lan_lines(root)? == all
+        }?
+    }
+}
+
+test "a program that recovers without saying anything new is told all the same" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            behave(root, "fail\nin contact with box\npaired and ready")?
+            let daemon = start_lan(root, [])?
+            defer finish(move daemon)
+            assert soon() { log(root)?.contains("and will be started again") }?
+            behave(root, "\nin contact with box")?
+            // These are the first lines of the run that failed, and nothing else follows.
+            assert soon() { count_in(log(root)?, "lan: in contact with box\nlan: paired and ready\n") == 2 }?
+            assert is_running("$root/desk.lan-pid")?
+        }?
+    }
+}
+
+/// Starts hakod for the desk with a log at `$root/fifo` that nobody reads. It holds both ends itself, so the log stays
+/// open and is soon full.
+priv fn start_unread(root: str, args: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let script = "mkfifo \"$$0\" && exec 3<>\"$$0\" && exec \"$$@\" >\"$$0\" 2>&1"
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", script, "$root/fifo", testkit(), "watch", program("hakod", "HAKOD_BIN")] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["HAKO_HOME=$root/desk", "PATH=/usr/bin:/bin"])
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// Waits until the stand-in has started `count` more times.
+priv fn restarts(root: str, count: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    for _ in 0..count {
+        let pid = lan_pid(root)?
+        let started = soon() { lan_pid(root)? != pid }?
+        if !started { return false }
+    }
+    true
+}
+
+/// More lines than hakod keeps, and more than fit in a pipe.
+priv fn many_lines() -> str {
+    let out = ""
+    for i in 0..5000 { out.push("line $i of a long story that nobody reads\n") }
+    out
+}
+
+test "lasting trouble is told once the log is read again, however much was left out" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            behave(root, "fail\n${many_lines()}")?
+            let daemon = start_unread(root, ["--lan", "--hako-paired", testkit(), "--hako", hako_program(), "--every", "1", "--longest", "1"])?
+            defer finish(move daemon)
+            assert soon() { !lan_pid(root)?.is_empty() }?
+            // From here on each start fails in the same way, and the box is away.
+            std.sys.Fs.rename("$root/box", "$root/away")?
+            behave(root, "fail\nthe key is damaged")?
+            assert restarts(root, 4)?
+
+            let reader = std.sys.command("cat")
+            std.sys.arg(mut reader, "$root/fifo")
+            let c = std.sys.spawn_io(reader, std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let text = std.bytes.Bytes.new()
+            assert soon() {
+                let _more = try c.read_stdout_within(mut text, 100_000_000)
+                let said = std.text.from_utf8_lossy(text)
+                said.contains("lan: the key is damaged\n") && said.contains("could not reach box")
+            }?
+            assert stop(mut daemon, TERM, 10)? is .Some(.Code(0))
+        }?
+    }
+}
+
+test "all that a program says before it ends is passed on" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            behave(root, "fail\n${many_lines()[0..50_000]}")?
+            let daemon = start_lan(root, [])?
+            defer finish(move daemon)
+            for _ in 0..3 {
+                let before = count_in(log(root)?, "hako-paired ended")
+                assert soon() { count_in(log(root)?, "hako-paired ended") > before }?
+            }
+            let runs = count_in(log(root)?, "hako-paired ended")
+            assert count_in(log(root)?, "lan: no key here\n") >= runs && count_in(log(root)?, "lan: line 1000 of a long story") >= runs
+        }?
+    }
+}
+
+test "stopping takes at most 10 seconds, also when a sync hangs and nobody reads the log" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            write_ready(root, save(root, "f")?)?
+            let lock = std.sys.Fs.open("$root/desk/lock", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .Exclusive)?
+            behave(root, "chat")?
+            let daemon = start_unread(root, ["--lan", "--hako-paired", testkit(), "--hako", testkit(), "--every", "1"])?
+            defer finish(move daemon)
+            assert soon() { std.sys.Fs.exists("$root/box.pid")? && !lan_pid(root)?.is_empty() }?
+            assert daemon.wait_within(1_000_000_000)?.is_none()
+            daemon.write_all("$TERM\n")?
+            // Half a second for the test itself.
+            assert daemon.wait_within(10_500_000_000)? is .Some(.Code(0))
+            assert !is_running("$root/desk.lan-pid")?
+        }?
+    }
+}
+
+test "a log that nobody reads holds up neither a sync nor a stop" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            behave(root, "chat")?
+            let daemon = start_unread(root, ["--lan", "--hako-paired", testkit(), "--hako", hako_program(), "--every", "1"])?
+            defer finish(move daemon)
+            assert soon() { !lan_pid(root)?.is_empty() }?
+            assert daemon.wait_within(2_000_000_000)?.is_none()
+            for name in ["first", "second"] {
+                let item = save(root, name)?
+                assert soon() { is_delivered("$root/desk", item)? }?
+            }
+            assert stop(mut daemon, TERM, 11)? is .Some(.Code(0))
+            assert !is_running("$root/desk.lan-pid")?
+        }?
+    }
+}
+
+/// Runs `program` until it ends by itself, and answers its exit code and what it said.
+priv fn run_to_end(root: str, program: str, args: Vec<str>) -> (u64, str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    // Neither of these is a place to look for programs.
+    cmd.cwd = "$root/fake"
+    cmd.env = .Some(["HAKO_HOME=$root/desk", "PATH=$root/fake"])
+    cmd.timeout_ns = 20_000_000_000
+    let out = std.sys.IoChild.close(move std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)?
+    (if out.status is .Code(n) { n.to_u64() } else { 999 }, "${out.stdout}${out.stderr}")
+}
+
+test "hako-paired is the one beside the real hakod, or the one that was named" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            let _ = hako.init_home("$root/desk", "desk")?
+            for dir in ["real", "fake"] { std.sys.Fs.create_dir_mode("$root/$dir", 448)? }
+            let _ = std.sys.Fs.copy_file(program("hakod", "HAKOD_BIN"), "$root/real/hakod")?
+            std.sys.Fs.symlink("$root/real/hakod", "$root/fake/hakod")?
+            std.sys.Fs.symlink(testkit(), "$root/fake/hako-paired")?
+
+            let (code, said) = run_to_end(root, "$root/fake/hakod", ["--lan"])?
+            let real = std.sys.Fs.resolve("$root/real")?
+            assert code == 1 && said == "hakod: --lan needs the hako-paired program, and there is none at $real/hako-paired\n"
+            let relative: Vec<str> = ["--lan", "--hako-paired", "hako-paired"]
+            let without: Vec<str> = ["--hako-paired", "$root/fake/hako-paired"]
+            for args in [relative, without] {
+                let (wrong, why) = run_to_end(root, "$root/real/hakod", args)?
+                assert wrong == 2 && why == "hakod: --hako-paired takes an absolute path, and only with --lan\n"
+            }
+            for path in ["$root/none", "$root/fake", "$root/real/hakod/none"] {
+                assert run_to_end(root, "$root/real/hakod", ["--lan", "--hako-paired", path.clone()])?.0 == 1
+            }
+            assert lan_pid(root)?.is_empty()
+
+            std.sys.Fs.symlink(testkit(), "$root/real/hako-paired")?
+            let cmd = std.sys.command(testkit())
+            for a in ["watch", "$root/fake/hakod", "--lan"] { std.sys.arg(mut cmd, a) }
+            cmd.env = .Some(["HAKO_HOME=$root/desk"])
+            let daemon = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer finish(move daemon)
+            assert soon() { !lan_pid(root)?.is_empty() }?
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+            assert !is_running("$root/desk.lan-pid")?
+        }?
+    }
+}
+
+test "what the program says is passed on line by line and whole" {
+    let (log, bell) = (Mutex.new(Backlog.new()), std.sync.Semaphore.new(0))
+    defer { let _ = Mutex.into_inner(move log) }
+    let (text, talk) = (std.bytes.Bytes.new(), Talk.new())
+    text.push_str("one\ntwo\nthr")
+    pass_lines(log, bell, mut text, mut talk)
+    assert text.to_str()? == "thr"
+    text.push_str("ee\none\n")
+    pass_lines(log, bell, mut text, mut talk)
+    assert text.is_empty()
+    for _ in 0..MAX_LAN_LINE { text.push_str("x") }
+    text.push_str("y\n")
+    pass_lines(log, bell, mut text, mut talk)
+    let lines: Vec<str> = []
+    while log.with({ mut b => b.next() }) is .Some(line) { lines.push(line) }
+    assert lines.slice(0, 4) == ["lan: one", "lan: two", "lan: three", "lan: one"]
+    assert lines.len() == 6 && lines[4].len() == MAX_LAN_LINE + 5 && lines[5] == "lan: y"
+}
+
+/// Starts `script` as hakod starts its program, and waits until it has ended without reading what it said.
+priv fn ended(script: str) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", script.clone()] { std.sys.arg(mut cmd, a) }
+    // This also decides how much one read takes.
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
+    errdefer std.sys.IoChild.abort(move c)
+    assert soon() { c.try_wait()?.is_some() }?
+    move c
+}
+
+test "the rest is read to its end, but not for ever if another process goes on writing" {
+    provide { std.sys.Host } {
+        let text = std.bytes.Bytes.new()
+        // More than one read takes, which is 4 KiB, and less than the smallest pipe holds, which can be 8 KiB. Nobody
+        // reads before the end, so with more the writer would never get there.
+        let c = ended("i=0; while [ $$i -lt 400 ]; do echo a line of twenty; i=$$((i+1)); done; echo last")?
+        defer std.sys.IoChild.abort(move c)
+        read_rest(mut c, mut text)
+        assert text.len() == 400 * 17 + 5 && text.len() > std.sys.READ_SPARE && text.len() < 8192 && text.to_str()?.ends_with("\nlast\n")
+
+        text.clear()
+        let d = ended("while :; do echo more; done & exit 0")?
+        defer std.sys.IoChild.abort(move d)
+        read_rest(mut d, mut text)
+        assert !text.is_empty() && text.len() < MAX_REST + 100_000
+
+        // One that keeps the output and is silent holds nothing up either.
+        text.clear()
+        let e = ended("sleep 60 & echo done")?
+        defer std.sys.IoChild.abort(move e)
+        let since = std.sys.Clock.now()
+        read_rest(mut e, mut text)
+        assert text.to_str()? == "done\n" && std.sys.Clock.now() - since < 5_000_000_000
+    }
+}

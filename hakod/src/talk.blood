@@ -1,0 +1,69 @@
+namespace hakod
+
+// Which lines of the program for paired devices reach the log. One that keeps failing as it starts says the same
+// each time, and that is told once.
+
+/// A run that ends within this time failed to start. Nothing is held back for longer.
+pub const START_NS: u64 = START_SECONDS * 1_000_000_000
+priv const START_SECONDS: u64 = 5
+/// A run that said more than this is not compared with the next one.
+priv const MAX_SAID: u64 = 100
+
+/// How long to wait before the next start.
+@derive(Copy)
+pub struct Restarts {
+    /// Seconds, if the next run does not go better.
+    priv wait: u64
+    /// How many starts in a row have failed.
+    priv failed: u64
+}
+
+pub fn Restarts.new(pace: Pace) -> Restarts { Restarts { wait: pace.every, failed: 0 } }
+
+/// The seconds to wait after a run that lasted `lasted_ns`. Starting is work, and a start that fails again is not told
+/// again. So from the second one on this is at least `START_SECONDS`, whatever the pace.
+pub fn Restarts.after(mut r: Restarts, pace: Pace, lasted_ns: u64) -> u64 {
+    let failed_start = lasted_ns < START_NS
+    r.failed = if failed_start { r.failed + 1 } else { 0 }
+    if !failed_start && lasted_ns >= pace.every * 1_000_000_000 { r.wait = pace.every }
+    let wait = r.wait
+    r.wait = pace.next(wait, true)
+    if r.failed > 1 { std.num.max(wait, START_SECONDS) } else { wait }
+}
+
+/// What one run said, and whether it only repeats the failed start before it.
+pub struct Talk {
+    /// All that the failed start before said, or nothing if there was none.
+    priv before: Vec<str>
+    priv said: Vec<str>
+    /// Whether everything so far is as it was before. Then none of it was told yet.
+    priv held: bool
+}
+
+pub fn Talk.new() -> Talk { Talk { before: [], said: [], held: false } }
+
+/// Answers the lines to tell now that the run said `line`.
+pub fn Talk.hear(mut t: Talk, line: str) -> Vec<str> {
+    if t.said.len() <= MAX_SAID { t.said.push(line.clone()) }
+    if !t.held { return [line.clone()] }
+    let at = t.said.len() - 1
+    if at < t.before.len() && t.before[at] == line { return [] }
+    t.let_go()
+}
+
+/// Answers the lines that were held back. From now on this run is told as it goes.
+pub fn Talk.let_go(mut t: Talk) -> Vec<str> {
+    if !t.held { return [] }
+    t.held = false
+    t.said.clone()
+}
+
+/// The run is over, and `failed_start` says how. Answers the lines that were held back, unless the whole run was
+/// the same as the one before.
+pub fn Talk.end(mut t: Talk, failed_start: bool) -> Vec<str> {
+    let out: Vec<str> = if failed_start && t.said.len() == t.before.len() { [] } else { t.let_go() }
+    t.before = if failed_start && t.said.len() <= MAX_SAID { t.said.clone() } else { [] }
+    t.said = []
+    t.held = !t.before.is_empty()
+    out
+}

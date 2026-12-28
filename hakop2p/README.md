@@ -1,6 +1,6 @@
 # Hako over MiniP2P
 
-`hakop2p` lets paired devices on a private network send each other Hako files without SSH, over [MiniP2P](https://github.com/deepso7/minip2p), where each device proves its key to the other. It is optional: the `hako` library, `hako` and `hakod` do not use it.
+`hakop2p` lets paired devices on a private network send each other Hako files without SSH, over [MiniP2P](https://github.com/deepso7/minip2p), where each device proves its key to the other. It is optional: the `hako` library, `hako` and `hakod` are built without it, and only `hakod --lan` starts its example program.
 
 **Experimental.** Build it from source, or add it to your program by commit.
 
@@ -38,7 +38,7 @@ Then check, build and test as above, without building the testkit again: the cop
 
 ## Try it
 
-`example/` is `hako-paired`, a small program that uses the package. It works on the same folder as `hako`, which still makes the folder, lists items, saves replies and removes devices. Nothing starts it for you.
+`example/` is `hako-paired`, a small program that uses the package. It works on the same folder as `hako`, which still makes the folder, lists items, saves replies and removes devices. You start it yourself, except that [`hakod --lan`](../README.md#with-paired-devices-too) runs it for you.
 
 On both devices, with `hako` from the same commit:
 
@@ -88,7 +88,7 @@ hako-paired run --lan
 
 Run this on both devices. Each picks its own address and port, finds every device that it is paired with on the same network, and follows when either address changes. It contacts at most 32 devices, also one that you pair while it runs, and takes `--every` and `--longest` too. It never pairs devices.
 
-- **One wired or Wi-Fi network with a private address is used,** and no VPN, bridge, mobile modem or virtual machine's network. A phone or modem that poses as a wired network counts as one. With several, the one with the default route is used. If that does not settle it, `run` says which addresses there are and waits.
+- **One wired or Wi-Fi network with a private address is used,** and no VPN, bridge, mobile modem or virtual machine's network. A phone or modem that poses as a wired network counts as one. With several, the one with the default route is used. If that does not settle it, `run` says which addresses there are and waits. Hako does not read the default route itself. It compares which address the system would use for two far-off places, so with unusual routes it can pick another network. Then choose with `--listen`.
 - **Only the main address of a network counts,** not further ones that it has. If `run` sees that address on several networks of this device, it says so and waits. It can miss an address with a label of its own on Linux, and a further address of a network on a Mac. So do not use `--lan` where another network of this device may have the same address.
 - **It does not know one network from another.** It goes by this device's address, so it does the same at home as in a café. Stop it, or name addresses, where you do not want this device to be seen.
 - **Everyone on that network can see this device's key and address,** because devices find each other with mDNS. mDNS goes by the chosen address and not by the hardware, so it also runs on any other network of this device that has the same address. The key is public and only paired devices are served, but others can recognise the device by it. If that matters, name addresses instead.
@@ -111,7 +111,8 @@ Run this on both devices. Each picks its own address and port, finds every devic
 - **A damaged file or reply does not hold up the rest** as long as none of it is sent. A reply that arrives damaged, or that cannot be saved here, comes again with each contact, so those are at least `--every` apart.
 - **Strangers get nothing.** A device that is not paired is cut off, and `run` tells of at most one a minute.
 - **It stays in the foreground** and installs nothing. Ctrl-C or SIGTERM stops it, as it does `serve`, and the next contact settles what was cut off. If something holds that up, such as another program that keeps the folder locked or a log that nobody reads, it exits after 10 seconds anyway. If it cannot go on by itself it exits `1`, and does not start again.
-- **`hakod` is separate.** It serves enrolled devices, and `run` only paired ones.
+- **`hakod --lan` can run it for you,** beside the enrolled devices that `hakod` syncs with. Then do not start `run` yourself.
+- **Another program can own it.** With `--until-eof` it also stops when its standard input, which has to be a pipe, is closed. The system does that however the program at the other end ends.
 
 Without `run`, `send` and `sync` exit `0` when everything is settled, `3` when a later sync has to go on, and `1` for trouble.
 
@@ -121,7 +122,7 @@ macOS may block the app that starts `hako-paired`, such as a code editor or anot
 
 ### Test `--lan`
 
-`blood test` never searches a network. `lab/` does, with devices that the test makes up in a container without a network, and it does nothing anywhere else. CI runs it on Linux, as [`ci.yml`](../.github/workflows/ci.yml) shows.
+`blood test` never searches a network. `lab/` does, also through `hakod --lan`, with devices that the test makes up in a container without a network, and it does nothing anywhere else. CI runs it on Linux, as [`ci.yml`](../.github/workflows/ci.yml) shows.
 
 ## Use it in a program
 

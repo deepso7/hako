@@ -5,7 +5,7 @@ Send a file to another of your machines, and get the result back tied to the fil
 Hako works in three ways:
 
 - **Between machines over SSH,** with the `hako` command, and with `hakod` to sync by itself.
-- **Between paired devices on a private network, without SSH,** with the optional, experimental [`hakop2p`](hakop2p/README.md) package. They can find each other on a local network by themselves.
+- **Between paired devices on a private network, without SSH,** with the optional, experimental [`hakop2p`](hakop2p/README.md) package. They can find each other on a local network by themselves. `hakod --lan` syncs with them by itself too.
 - **Between two folders on one machine,** which is an easy way to try it.
 
 It is written in [Blood](https://github.com/anomalyco/blood) 0.0.25, which is pre-alpha, so use it with files you can afford to lose.
@@ -84,15 +84,33 @@ blood build hakod.main -o build/hakod
 build/hakod
 ```
 
-- **It stays in the terminal.** Stop it with Ctrl-C or `SIGTERM`. It does not install itself, start at login or listen for connections, and it only contacts devices you have enrolled.
+- **It stays in the terminal.** Stop it with Ctrl-C or `SIGTERM`. It does not install itself or start at login. Without `--lan` it does not listen for connections either, and only contacts devices you have enrolled.
 - **It syncs every 30 seconds,** or every `--every SECONDS`. While syncs keep failing, the wait doubles up to 10 minutes, or `--longest SECONDS`. One device that is off does not slow down the others while another one answers.
 - **One runs for each Hako folder.** A second one exits `1`. You can still use `hako` meanwhile.
-- **Stopping is quick and safe.** A transfer under way is cut short, and the next sync settles it. If something else holds it up, such as a disk that hangs, it exits after 10 seconds anyway.
+- **Stopping is quick and safe.** A transfer under way is cut short, and the next sync settles it. If something else holds it up, such as a disk that hangs, it exits within 10 seconds anyway.
 - **It logs a lasting problem once,** not on every try. It never mentions expired items: `hako` lists them, and `hako sync` still tells you once.
 - **It connects to local folders and over SSH only.** A device that another program enrolled over a connection of its own stays enrolled, and `hakod` logs once that it leaves the device to that program.
 - **It uses the `hako` program beside it** for a folder on this machine, or the one named by `--hako PATH`.
+- **A log that nobody reads holds nothing up.** `hakod` goes on syncing and still stops when asked. It keeps the latest 1000 lines for a slow reader, and says how many older ones it left out. After that it logs again what is still wrong with your enrolled devices.
 
-With `--presence` it also logs when each device was last reached:
+### With paired devices too
+
+`hakod --lan` also syncs with the devices you have [paired](hakop2p/README.md) on your local network, so one program looks after all of them. Put `hako-paired` in the same folder as `hakod`, set up and pair the devices with it, and then run:
+
+```sh
+hakod --lan
+```
+
+- **It changes no setup.** It never makes a key, pairs a device or upgrades a folder. Until you have done that with `hako-paired`, the log says what is missing, and your enrolled devices are synced as usual.
+- **Devices find each other,** so there are no addresses to give. For that, everyone on the network can see this device's public key and address while `--lan` is on. Read [what that means](hakop2p/README.md#without-addresses) first, and leave `--lan` out where you do not want it.
+- **It picks the network by itself,** and has no `--listen` to change that. If this device is on several networks and you need to decide where its key and address are announced, run `hakod` without `--lan`, and beside it `hako-paired run --lan --listen ADDRESS`. An address looks [like these](hakop2p/README.md#leave-it-running).
+- **`hako-paired` runs as a program of its own,** because it links a native library. `hakod` starts it, puts what it says in the log after `lan: `, and starts it again if it ends, waiting longer each time up to `--longest`. A start that keeps failing in the same way is logged once, and tried again after 5 seconds at the earliest. Trouble there does not hold up your enrolled devices. It is still your program with your rights, so this is no protection against a harmful one.
+- **They stop together.** `hako-paired` gets 8 seconds to stop before it is killed. If `hakod` itself is killed or crashes, `hako-paired` notices and stops too.
+- **Only one program can use this device's key.** If `hako-paired` is already running for this folder, `hakod` logs that and tries again later.
+- **It runs only the `hako-paired` beside it,** wherever you start `hakod` from, and never looks on your `PATH`. `--hako-paired` names another one by its absolute path. If there is none, `hakod --lan` exits `1`.
+- **`--every` and `--longest` count for both.**
+
+With `--presence` it also logs when each enrolled device was last reached:
 
 ```text
 presence: box recently reached, 0 s ago
@@ -104,6 +122,7 @@ presence: box last reached 91 s ago
 - **"Last reached" does not mean off.** `hakod` makes no extra contact for this. A device that you only send to is contacted only when something is waiting for it, so it soon stops being recent.
 - **A device that has not answered since the start has no line,** and neither does one that you remove. Nothing is saved, so a restart begins again.
 - **The age counts from just before connecting,** so it can be a little too long. After the machine slept or its clock was changed, a device is not recent until it answers again.
+- **It covers enrolled devices only.** With `--lan`, the `lan: ` lines say when contact with a paired device works or fails, without an age.
 - **It covers contact from this side only,** and nothing else can ask `hakod` for it. If a sync fails as a whole, the devices it reached are not counted, but a different device in the place of one still is.
 
 ## Trust
@@ -165,7 +184,7 @@ blood test --timeout 240
 
 The longer timeout matters on macOS, where flushing to disk is slower and Blood's 30-second default is too short for some tests.
 
-Build before testing: some tests run these three programs, or the ones named by `$HAKO_BIN`, `$HAKOD_BIN` and `$HAKOD_TESTKIT_BIN`. They also use `cat`, `pkill`, `sh`, `sleep` and `tail`, and need about 1 GB in `$TMPDIR`. A simulated disk covers write errors, a full disk and power cuts. The tests check the `ssh` command and run its remote half in a local shell, but they do not connect over SSH.
+Build before testing: some tests run these three programs, or the ones named by `$HAKO_BIN`, `$HAKOD_BIN` and `$HAKOD_TESTKIT_BIN`. They also use `cat`, `mkfifo`, `pkill`, `sh`, `sleep` and `tail`, and need about 1 GB in `$TMPDIR`. A simulated disk covers write errors, a full disk and power cuts. The tests check the `ssh` command and run its remote half in a local shell, but they do not connect over SSH.
 
 The rules, the folder and the conversation are a library, `hako`, in `core/`. The command is a separate package, `hako.cli`, at the root. It adds the arguments, the text and the exit codes. The library never prints: it tells typed events, and `Stdio` is not among its permissions.
 
@@ -197,9 +216,12 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 |---|---|
 | `round.blood` | What to log about a sync, and how long to wait for the next one |
 | `presence.blood` | When each device last answered, and when to log that |
+| `log.blood` | Writing the log without holding anything up |
+| `lan.blood` | Starting `hako-paired`, passing on what it says, and stopping it |
+| `talk.blood` | Leaving out a failed start that only repeats the one before |
 | `main.blood` | The options, the lock, the loop and stopping |
 
-`hakod/testkit/` is a program for those tests and the ones of `hakop2p/example` only. It ends a program whose test died, and stands in for a `hako` that hangs.
+`hakod/testkit/` is a program for those tests and the ones of `hakop2p/example` only. It ends a program whose test died, and stands in for a `hako` that hangs and for `hako-paired`.
 
 `hakop2p/` is a project of its own, because it links a native library. Its [README](hakop2p/README.md) says how to use and test it.
 
