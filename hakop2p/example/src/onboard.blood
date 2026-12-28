@@ -116,7 +116,7 @@ priv fn who_text(id: str, key: str) -> str {
 /// Asks for a code, shows what is in it, and pairs with that device once the user has compared it and agreed. Only
 /// for a device that has no pairing here yet: `pair` changes what one may do.
 priv fn accept_code(home: str, device: hako.Device, terms: Terms) -> u8
-    needs { minip2p.Native, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, Terminal }
     fails { std.sys.IoError, hako.Problem } {
     hako.check_device_name(terms.name)?
     need_terminal("accept")?
@@ -134,12 +134,44 @@ priv fn accept_code(home: str, device: hako.Device, terms: Terms) -> u8
         complain("nothing was paired")
         return 1
     }
+    pair_confirmed(home, device, mine, offer.card, terms, seen.held)?
+    say(answer)
+    0
+}
+
+/// Pairs as the user agreed to, and fails too if it was saved for a key or ID that this device does not have any more.
+priv fn pair_confirmed(home: str, device: hako.Device, mine: hako.Identity, card: hako.Card, terms: Terms, held: [hako.Item])
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
     if hakop2p.identity_at(key_path(home))?.key != mine.key || hako.open_home(home)?.id != device.id {
         fail hako.Problem { code: .Conflict, text: "the key or ID of this device changed meanwhile. Nothing was paired" }
     }
-    save_reviewed(home, mine, offer.card, terms, seen.held)?
-    say(answer)
-    0
+    save_reviewed(home, mine, card, terms, held)?
+    check_own(home, device, mine, terms.name)?
+}
+
+/// Whether this device still has the key and ID that `name` was just paired with. The library does not compare them
+/// while it saves, so both may have changed until then, and still may after this.
+///
+/// Only tells, and never undoes the pairing: another program may have saved it anew by now. It also still counts for a
+/// program that was started with the old key, because a node keeps its key until it is closed. It looks at nothing
+/// else, so that trouble with another device's record does not make a good pairing look bad.
+priv fn check_own(home: str, device: hako.Device, mine: hako.Identity, name: str)
+    needs { minip2p.Native, std.sys.Fs } fails { hako.Problem } {
+    let kept = "Nothing was taken back, and a program that still runs with the old key can go on using the pairing"
+    let how = "Stop such programs and see to it that this device has the right key. Then \"hako-paired pair\" with the card, ID and key of $name saves it for the key that is there, in place of this one"
+    let trouble = try {
+        if hakop2p.identity_at(key_path(home))?.key != mine.key {
+            "$name was saved, but for a key that this device had before. $kept. $how"
+        } else if hako.open_home(home)?.id != device.id {
+            "$name was saved, but the ID of this device has changed. Nothing was taken back. The other device needs the new ID, so use what \"hako-paired code\" prints now"
+        } else {
+            return
+        }
+    } catch {
+        hako.Problem { text, .. } => "$name was saved, but the key and ID of this device cannot be read now: $text. $kept. $how"
+        std.sys.IoError { kind, path } => "$name was saved, but the key and ID of this device cannot be read now: ${hako.printable(path)}: ${hako.storage_reason(kind)}. $kept. $how"
+    }
+    fail hako.Problem { code: .Conflict, text: trouble }
 }
 
 priv fn review_text(home: str, offer: Offer, terms: Terms, seen: Review) -> str
@@ -189,7 +221,7 @@ priv fn look_up(home: str, device: hako.Device, mine: hako.Identity, card: hako.
 }
 
 priv fn paired_already(name: str) -> hako.Problem {
-    hako.Problem { code: .Conflict, text: "$name is paired here already. Nothing was changed. \"hako peer remove $name\" ends that, and also forgets how to reach it if it is enrolled" }
+    hako.Problem { code: .Conflict, text: "$name is paired here already. Nothing was changed. \"hako devices\" shows how, and \"hako-paired pair\" changes what it may do, or renews it for a new key of this device" }
 }
 
 /// Saves the pairing if everything still is as the user saw it. Never tries again: what changed needs a new answer.
@@ -202,7 +234,7 @@ priv fn save_reviewed(home: str, mine: hako.Identity, card: hako.Card, terms: Te
         hako.pair_new(home, mine, card, consent, [i.id.clone() for i in held])?
     } catch {
         hako.Problem { code, text } if code == .Conflict => {
-            fail hako.Problem { code, text: "$text. Something here is not as it was shown, so nothing was paired. If accept says the same when you start again, an older pairing is in the way. \"hako devices\" shows it, and \"hako peer remove NAME\" ends it" }
+            fail hako.Problem { code, text: "$text. That is not as it was shown. Start again to see what is kept now. \"hako devices\" shows what is paired and enrolled" }
         }
         // The record may have been put in place before the disk failed.
         std.sys.IoError { kind, path } => fail hako.Problem {

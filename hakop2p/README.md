@@ -56,15 +56,17 @@ hako-paired accept --name box --allow send,collect
 
 **Before you paste, look at what you copied:** exactly one line of plain text that starts with `hakop2p1:`, from the other device itself, with nothing after it. Never put a code into a command for the shell, which could run what is in it. `accept` throws away further lines that come with a paste, but only as far as it can. Lines of a paste that is long, slow or cut off, or that come after `accept` has ended or was killed, can still reach your shell, which may run them.
 
-`accept` then shows the whole ID and key. **Compare both with what the other device itself shows,** on its own screen or over SSH to it. Capital and small letters differ. If they are the same, type `yes` with the number that `accept` asks for. Anything else pairs nothing. The code holds no secret, but someone who can change it on the way could put in a key of their own, and only comparing shows that. The number is new each time and only keeps text that was typed or pasted before from answering. It says nothing about the other device.
+`accept` then shows the whole ID and key. **Compare both with what the other device itself shows,** on its own screen or over SSH to it. Capital and small letters differ. If they are the same, type `yes` with the number that `accept` asks for. Anything else pairs nothing. The code holds no secret, but someone who can change it on the way could put in a key of their own, and only comparing shows that. What was typed or pasted before that question is thrown away first, and if that is not possible `accept` does not ask. The number is random, for the case that something still arrives late, and says nothing about the other device. If you paused the terminal with Ctrl-S, `accept` goes on after Ctrl-Q.
 
 - **Both sides accept.** Until then nothing travels. It can be done while `run` is running.
 - **Without `--allow` the other device may do nothing here.** You can still send files to it, if it allows that.
 - **The name, platform, type and abilities in a code are only claims.** You choose the name to use here, and the rest changes nothing.
 - **`accept` is only for a device that is not paired here yet,** and changes no pairing. If files or replies for its ID are already here, it lists them, and you agree to exactly those. Files may then be sent to it, and it can collect the replies only with `collect`. What was saved for one key still goes to nobody else. If one cannot be read, it names that one and stops, because nobody can tell whom it is for.
-- **If something changes while it asks, nothing is paired.** Start again and look anew. If the same comes again, an older pairing is in the way. `hako devices` shows it, and `hako peer remove` ends it. That also forgets how to reach the device over SSH. Only after a disk error may the device be paired although it failed, and then it says where to look.
+- **If something changes while it asks, nothing is paired.** Start again to see what is there now. `hako devices` shows what is paired and enrolled. Only after a disk error may the device be paired although it failed, and then it says where to look.
 
 A code is plain text of at most 256 characters, so any program that draws QR codes can show it. Hako does not draw or scan them.
+
+**If the key of this device is replaced at the very moment that `accept` or `pair` saves,** the pairing can end up with the old key. Both look again afterwards. If the key or ID has changed or cannot be read, they say so and exit `1`, but take nothing back, because another program may have saved the pairing anew by then. A program that still runs with the old key can go on using that pairing. So stop it, see to it that the right key is there, and then use `pair`, which saves the pairing for that key instead.
 
 #### In a script
 

@@ -1,0 +1,90 @@
+namespace hakop2p.example
+
+// What a question does with input that came before it, on a terminal that is made up.
+
+priv struct Fake {
+    /// What the terminal was told, in this order: "f" to forget the input before a number was shown, "F" after that.
+    log: str = ""
+    output_left: Option<u64> = .Some(0)
+    forgets: bool = true
+    watched: bool = true
+    /// Whether more input comes all the time.
+    endless: bool = false
+}
+
+priv layer FakeTerminal(fake: view Mutex<Fake>): Terminal needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    fn forget_input() -> bool {
+        let asked = try { std.sys.Stdio.Capture.stderr_text()?.contains("type yes") } catch { std.Malformed { .. } => true }
+        let old = std.bytes.Bytes.new()
+        if fake.with({ mut f => f.forgets }) { let _read: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut old) }
+        fake.with { mut f =>
+            f.log.push(if !(f.output_left is .Some(0)) { "HANGS" } else if asked { "F" } else { "f" })
+            f.forgets
+        }
+    }
+    fn output_left() -> Option<u64> { fake.with { mut f => f.output_left } }
+    fn wait(timeout_ns: u64) -> Waited {
+        fake.with { mut f => if !f.watched { Waited.Unknown } else if f.endless { .Input } else { .Nothing } }
+    }
+}
+
+/// Asks on the terminal `start`, where the right answer is waiting already, or only clears it. Answers how that went,
+/// what was shown, what the terminal was told, and how long it took.
+priv fn on_fake(start: Fake, asks: bool) -> (str, str, str, u64)
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let number = try { 1000 + std.rand.below(9000)? } catch { std.os.Errno { .. } => 0 }
+    std.sys.Stdio.Capture.feed_text("yes $number\n")
+    let fake = Mutex.new(start.clone())
+    let since = std.sys.Clock.now()
+    let went = provide { FakeTerminal(fake) } { if asks { ask_pair() } else { clear_only() } }
+    let took = std.sys.Clock.now() - since
+    let Fake { log, .. } = Mutex.into_inner(move fake)
+    let shown = std.sys.Stdio.Capture.stderr_text()?
+    // Otherwise the waiting answer is not the right one, and the test shows nothing.
+    if shown.contains("type yes") && !shown.contains("type yes $number ") { return ("the test has another number", shown, log, took) }
+    (went, shown, log, took)
+}
+
+priv fn ask_pair() -> str needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, Terminal } {
+    try {
+        if confirm("the review\n", "pair")? { "agreed" } else { "no" }
+    } catch {
+        hako.Problem { text, .. } => text
+        std.sys.IoError { .. } => "trouble"
+    }
+}
+
+priv fn clear_only() -> str needs { std.sys.Clock, Terminal } {
+    drop_input()
+    ""
+}
+
+test "an answer that waits before the question never counts, even if it is the right one" {
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        let (went, shown, log, _) = on_fake(Fake {}, true)?
+        assert went == "no" && log == "ff" && shown.starts_with("the review\nTo pair, type yes ")
+    }
+}
+
+test "nothing is asked if earlier input cannot be thrown away, and to find that out never takes long" {
+    let broken = [
+        Fake { forgets: false }, Fake { watched: false }, Fake { endless: true }, Fake { output_left: .Some(7) }, Fake { output_left: .None },
+    ]
+    for f in broken {
+        provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+            let (went, shown, log, took) = on_fake(f, true)?
+            assert went.contains("could not be thrown away") && went.contains("Nothing was changed")
+            assert shown == "the review\n" && !log.contains("HANGS") && took < 5 * SECOND
+        }
+    }
+}
+
+test "input is thrown away at once, even if nobody can see whether more comes" {
+    // While output is held back it is not tried, because that could take for ever.
+    for (f, want) in [(Fake { watched: false }, "ff"), (Fake { output_left: .Some(7) }, "")] {
+        provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+            let (_, _, log, took) = on_fake(f, false)?
+            assert log == want && took < 5 * SECOND
+        }
+    }
+}

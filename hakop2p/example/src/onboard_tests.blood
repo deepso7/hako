@@ -101,6 +101,8 @@ priv fn code_of(side: Side) -> str
     r.out.trim().clone()
 }
 
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+
 /// All that the folder knows about paired devices, byte for byte.
 priv fn pairs_text(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let out = ""
@@ -148,11 +150,13 @@ test "only a terminal can answer, and only after the question" {
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
             let args = ["accept", "--name", "box"]
-            // Lines pasted behind the code answer, and so end it. The shell does not get what is left of them.
+            // Lines pasted behind the code answer nothing, and the shell does not get them.
             let shell = "\"$$0\" accept --name box; echo \"exit $$?\"; read -r x; echo \"got <$$x>\""
             let s = on_screen("/bin/sh", ["-c", shell, built("build/hako-paired")], desk.home)?
             assert Screen.shows(mut s, PASTE)
             Screen.types(mut s, "$code\nyes\nyes 1234\ntouch $root/ran\n")
+            assert Screen.shows(mut s, QUESTION) && Screen.runs_on(mut s, SECOND / 2)
+            Screen.types(mut s, "no\n")
             assert Screen.shows(mut s, "exit 1")
             Screen.types(mut s, "mine\n")
             assert Screen.end(move s).out.contains("got <mine>") && pairs_text(desk.home)? == ""
@@ -194,11 +198,167 @@ test "nothing that was pasted behind a code is left for the shell, also after a 
                 for rest in ["\x04marker\n", "marker\n\x04\x04marker\nmarker", "${many}marker\n${many}marker\n", "marker"] {
                     let s = on_screen("/bin/sh", ["-c", shell.clone(), built("build/hako-paired")], desk.home)?
                     assert Screen.shows(mut s, PASTE)
-                    Screen.types(mut s, "$first$rest")
+                    if first.starts_with(code) {
+                        // Behind the code, and again behind the answer.
+                        Screen.types(mut s, "$code\n$rest")
+                        assert Screen.shows(mut s, QUESTION)
+                        Screen.types(mut s, "${first[code.len() + 1..]}$rest")
+                    } else {
+                        Screen.types(mut s, "$first$rest")
+                    }
                     assert Screen.shows(mut s, "exit 1")
                     Screen.types(mut s, "mine\n")
                     assert Screen.end(move s).out.contains("got <mine>") && pairs_text(desk.home)? == ""
                 }
+            }
+        }?
+    }
+}
+
+test "a terminal that was paused with Ctrl-S holds up only the text, and nothing typed meanwhile is left for the shell" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            let code = code_of(box)?
+            let shell = "\"$$0\" accept --name box; echo \"exit $$?\"; read -r x; echo \"got <$$x>\""
+            for agrees in [false, true] {
+                let s = on_screen("/bin/sh", ["-c", shell.clone(), built("build/hako-paired")], desk.home)?
+                assert Screen.shows(mut s, PASTE)
+                Screen.types(mut s, "$code\n")
+                assert Screen.shows(mut s, QUESTION)
+                let answer = if agrees { "yes ${Screen.number(s)}" } else { "no" }
+                Screen.types(mut s, "\x13$answer\nmarker\nmarker")
+                // Pairing does not wait for the text, and the program does.
+                for _ in 0..100 {
+                    assert Screen.runs_on(mut s, 20_000_000)
+                    if is_there("${desk.home}/pairs/box.json") { break }
+                }
+                assert (is_there("${desk.home}/pairs/box.json")) == agrees && !Screen.text(s).contains("exit ")
+                // Ctrl-Q goes on.
+                Screen.types(mut s, "\x11")
+                assert Screen.shows(mut s, if agrees { "exit 0" } else { "exit 1" }) && Screen.is_plain(s)
+                assert Screen.text(s).contains(if agrees { "Paired box, on this side only" } else { "nothing was paired" })
+                Screen.types(mut s, "mine\n")
+                assert Screen.end(move s).out.contains("got <mine>")
+            }
+        }?
+    }
+}
+
+/// Does `what` when `path` is opened for the `nth` time, as another program would.
+layer Meanwhile(home: str, path: str, nth: u64, what: str): std.sys.Fs needs { std.sys.Fs } {
+    let uses: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn open(at: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if at == path && uses.fetch_add(1, .Relaxed) + 1 == nth {
+            if what.contains("new key") { std.sys.Fs.rename("$home/next.key", key_path(home))? }
+            if what.contains("no key") { std.sys.Fs.remove(key_path(home))? }
+            if what.contains("new ID") { std.sys.Fs.rename("$home/next.json", "$home/device.json")? }
+            if what.contains("other pairing") { std.sys.Fs.rename("$home/next.pairing", "$home/pairs/box.json")? }
+        }
+        std.sys.Fs.open(at, how)?
+    }
+    ..
+}
+
+/// Pairs the desk with the box while `what` happens, as `accept` does or as a script does with `pair`. Answers why it
+/// failed, or "" if it did not.
+priv fn pair_meanwhile(desk: Side, box: Side, scripted: bool, path: str, nth: u64, what: str) -> str
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let home = desk.home.clone()
+    provide { Meanwhile(home, path, nth, what), std.sys.Stdio.Capture } {
+        try {
+            let (device, card) = (hako.open_home(home)?, hako.read_card(std.sys.Fs.read_text("${box.home}.card")?)?)
+            if scripted {
+                let consent = hako.Consent { name: "box", id: box.id.clone(), identity: link_key(box.key) }
+                let _ = pair(home, device, "${box.home}.card", ["send"], 0, consent)?
+                assert_said(std.sys.Stdio.Capture.stdout_text()?.contains("Paired box"))?
+            } else {
+                pair_confirmed(home, device, link_key(desk.key), card, Terms { name: "box", accept: true, collect: false }, [])?
+            }
+            ""
+        } catch {
+            hako.Problem { text, .. } => if std.sys.Stdio.Capture.stdout_bytes().is_empty() { text } else { "it said that all is well" }
+            std.Malformed { .. } => "not text"
+            e => fail e
+        }
+    }
+}
+
+priv fn assert_said(said: bool) fails { hako.Problem } { if !said { fail hako.Problem { text: "it did not say that it paired" } } }
+
+test "a key or ID that changes while a pairing is saved is told, and what another program saved then stays" {
+    provide { std.sys.Host, minip2p.Native } {
+        for scripted in [false, true] {
+            // `accept` looks at the key once more before it saves, and `pair` when it starts. After saving, both look again.
+            for (path, nth, what, said) in [
+                ("lock", 1u64, "", ""),
+                ("lock", 1, "new key", "for a key that this device had before"), ("lock", 1, "new ID", "the ID of this device has changed"),
+                ("lock", 1, "no key", "cannot be read now: there is no key"),
+                ("minip2p.key", 2, "new key, other pairing", "for a key that this device had before"),
+                ("minip2p.key", 2, "other pairing", ""),
+            ] {
+                std.test.with_temp_dir("hakop2p") { root =>
+                    let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+                    hakop2p.make_key("${desk.home}/next.key")?
+                    let next = hakop2p.identity_at("${desk.home}/next.key")?
+                    let text = std.text.from_utf8_lossy(std.sys.Fs.read("${desk.home}/device.json")?)
+                    std.sys.Fs.write("${desk.home}/next.json", std.bytes.of_str(text.replace(desk.id, SAMPLE_ID)))?
+                    // The same device under the same name, but with other rights and for the new key.
+                    let theirs = std.json.encode(hako.Pairing {
+                        v: hako.LAYOUT, name: "box", id: box.id.clone(), identity: link_key(box.key), mine: next, collect: true,
+                    })
+                    std.sys.Fs.write("${desk.home}/next.pairing", std.bytes.of_str(theirs))?
+
+                    let went = pair_meanwhile(desk, box, scripted, "${desk.home}/$path", nth, what)?
+                    if said.is_empty() { assert went.is_empty() } else { assert went.contains("box was saved, but") && went.contains(said) }
+                    assert !went.contains("peer remove") && (said.is_empty() || went.contains("Nothing was taken back"))
+                    let now = std.text.from_utf8_lossy(std.sys.Fs.read("${desk.home}/pairs/box.json")?)
+                    if what.contains("other pairing") { assert now == theirs } else { assert now.contains(desk.key) && now.contains(r#""accept":true"#) }
+                    if what.is_empty() {
+                        // Trouble with other records says nothing about this one.
+                        for dir in ["pairs", "peers", "out/$SAMPLE_ID"] {
+                            std.sys.Fs.make_dir_all("${desk.home}/$dir")?
+                            std.sys.Fs.write("${desk.home}/$dir/${if dir.len() > 5 { "item" } else { "far" }}.json", b"damaged")?
+                        }
+                        check_own(desk.home, hako.open_home(desk.home)?, link_key(desk.key), "box")?
+                    }
+                }?
+            }
+        }
+    }
+}
+
+test "a program that runs with the old key goes on using a pairing that was saved for it, until `pair` renews that" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            assert run_paired(box.home, pair_args("${desk.home}.card", "desk", desk.id, desk.key))?.code == 0
+            hakop2p.make_key("${desk.home}/next.key")?
+            std.sys.Fs.write("$root/file", b"file")?
+            while_serving(desk.home) { at =>
+                let send = ["send", "$root/file", "--to", "desk", "--at", at.clone(), "--listen", LOOPBACK]
+                assert pair_meanwhile(desk, box, false, "${desk.home}/lock", 1, "new key")?.contains("can go on using the pairing")
+                assert run_paired(box.home, send)?.out.contains("Delivered file") && count(desk.home, .In)? == 1
+                // What the message says to do.
+                assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0
+                assert run_paired(box.home, send)?.code == 3 && count(desk.home, .In)? == 1
+            }?
+        }?
+    }
+}
+
+test "a card or code that could not be written is no success" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let desk = set_up(root, "desk")?
+            for what in ["card", "code"] {
+                let cmd = std.sys.command("/bin/sh")
+                // The reader is gone long before the program writes.
+                for a in ["-c", "(sleep 1; \"$$0\" $what 2>\"$$1.err\"; echo $$? >\"$$1\") | :", built("build/hako-paired"), "$root/exit"] { std.sys.arg(mut cmd, a) }
+                cmd.env = .Some(["HAKO_HOME=${desk.home}", "PATH=/usr/bin:/bin"])
+                let _ = end_of(move std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)?
+                assert std.sys.Fs.read("$root/exit")? == b"1\n" && std.text.from_utf8_lossy(std.sys.Fs.read("$root/exit.err")?).contains("<stdout>")
             }
         }?
     }
@@ -302,7 +462,7 @@ test "accepting a code never changes a pairing that is there" {
             let r = run_accept(desk.home, code, ["box"], "yes #\n")?
             assert r.code == 1 && !r.out.contains(QUESTION) && r.out.contains("box is paired here already") && pairs_text(desk.home)? == before
             let renamed = run_accept(desk.home, code.replace(box.id, SAMPLE_ID), ["again"], "yes #\n")?
-            assert renamed.code == 1 && renamed.out.contains("already belongs to box") && renamed.out.contains("\"hako peer remove NAME\" ends it")
+            assert renamed.code == 1 && renamed.out.contains("already belongs to box") && renamed.out.contains("\"hako devices\"") && !renamed.out.contains("peer remove")
             assert pairs_text(desk.home)? == before
             // A script still replaces that one too.
             assert run_paired(desk.home, args)?.code == 0 && hako.list_paired(desk.home, hakop2p_identity(desk.home)?)?.len() == 1

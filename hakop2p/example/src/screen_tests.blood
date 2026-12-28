@@ -81,6 +81,12 @@ fn Screen.is_plain(s: Screen) -> bool needs { std.os.Libc } {
     asked.is_ok() && v.load_u32_le(at) & all == all
 }
 
+/// Whether the program goes on running for `wait_ns`.
+fn Screen.runs_on(mut s: Screen, wait_ns: u64) -> bool {
+    let ended = try s.child.wait_within(wait_ns)
+    ended is .Ok(e) && e.is_none()
+}
+
 /// Sends a signal to the program, and to nothing else.
 fn Screen.signals(s: Screen, signal: i32) needs { std.sys.Process } {
     let _sent: Result<(), std.os.Errno> = try std.sys.Process.kill(s.child.pid().to_u64(), signal)

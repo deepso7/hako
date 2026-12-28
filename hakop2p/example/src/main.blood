@@ -111,7 +111,7 @@ pub enum Paired {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, minip2p.Native, std.os.Libc, hakop2p.Links.System } {
+    provide { std.sys.Host, std.tasks.PoolTasks, minip2p.Native, std.os.Libc, hakop2p.Links.System, Terminal.System } {
         std.sys.Process.ignore_sigpipe()
         cli.run<Paired> { command =>
             try {
@@ -146,7 +146,7 @@ priv fn key_path(home: str) -> str { "$home/minip2p.key" }
 priv fn run(command: Paired) -> u8
     needs {
         minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random,
-        std.sys.Signals, std.sys.Process, std.tasks.Tasks, hakop2p.Links, std.os.Libc,
+        std.sys.Signals, std.sys.Process, std.tasks.Tasks, hakop2p.Links, Terminal,
     }
     fails { std.sys.IoError, hako.Problem, std.Malformed } {
     let home = home_path()?
@@ -161,12 +161,13 @@ priv fn run(command: Paired) -> u8
         }
         .Card => {
             let mine = hakop2p.identity_at(key_path(home))?
-            say(std.json.encode(hako.make_card(home, mine)?))
+            // Without it nothing was done, so this is no success if it cannot be written.
+            std.sys.Stdio.write_out("${std.json.encode(hako.make_card(home, mine)?)}\n")?
             0
         }
         .Code(kind) => {
             let mine = hakop2p.identity_at(key_path(home))?
-            say(make_code(home, mine, kind ?? "other")?)
+            std.sys.Stdio.write_out("${make_code(home, mine, kind ?? "other")?}\n")?
             // Not part of the code, so that a program can read that alone.
             std.sys.Stdio.eprintln("Compare these with what the other device shows before you type yes there:\n${who_text(device.id, mine.key).trim_end()}")
             0
@@ -264,6 +265,7 @@ priv fn pair(home: str, device: hako.Device, path: str, allow: [str], agreed: u6
     let card = hako.read_card(std.sys.Fs.read_text(path)?)?
     // Exactly those that were counted, so that nothing which came since is released.
     save_again(home, mine, card, hako.Consent { accept, collect, ..consent.clone() }, [i.id.clone() for i in held])?
+    check_own(home, device, mine, consent.name)?
     say("Paired ${consent.name}. ${may_text(accept, collect)}")
     tell_who(device, mine)
     0
