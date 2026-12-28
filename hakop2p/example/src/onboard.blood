@@ -183,7 +183,7 @@ priv fn look_up(home: str, device: hako.Device, mine: hako.Identity, card: hako.
     }
     let held = hako.held_items(home, card.id)?
     if held.len() > MAX_SHOWN {
-        fail hako.Problem { code: .NotAllowed, text: "${held.len()} files and replies are kept here for the ID on this code, too many to show. Nothing was paired. Look at them with hako, and if the device may get them all, use \"hako-paired pair\" with --held ${held.len()}" }
+        fail hako.Problem { code: .NotAllowed, text: "${held.len()} files and replies are kept here for the ID on this code, too many to show. Nothing was paired. Look at them with hako, which can show them under an earlier name of the device, and if it may get them all, use \"hako-paired pair\" with --held ${held.len()}" }
     }
     Review { enrolled, held }
 }
@@ -206,7 +206,7 @@ priv fn save_reviewed(home: str, mine: hako.Identity, card: hako.Card, terms: Te
         }
         // The record may have been put in place before the disk failed.
         std.sys.IoError { kind, path } => fail hako.Problem {
-            text: "${hako.printable(path)}: ${hako.storage_reason(kind)}. ${terms.name} may be paired now or not. Do not just try again: look with \"hako devices\". \"hako peer remove ${terms.name}\" ends the pairing",
+            text: "${hako.printable(path)}: ${hako.storage_reason(kind)}. ${terms.name} may be paired now or not. Do not just try again: look with \"hako devices\"",
         }
         _ => ?
     }

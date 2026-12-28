@@ -259,7 +259,7 @@ priv fn pair(home: str, device: hako.Device, path: str, allow: [str], agreed: u6
     // An ID is only a claim until its owner confirms it, and pairing can hand these over.
     let held = hako.held_items(home, consent.id)?
     if !held.is_empty() && held.len() != agreed {
-        fail hako.Problem { code: .NotAllowed, text: "${held.len()} unsettled items here are for the ID ${hako.printable(consent.id)}, and it could get them once it is paired. Nothing was paired. Look at them with hako, and if that is all right, add --held ${held.len()}. That says how many, not which, so look again if time has passed" }
+        fail hako.Problem { code: .NotAllowed, text: "${held.len()} unsettled items here are for the ID ${hako.printable(consent.id)}, and it could get them once it is paired. Nothing was paired. Look at them with hako, which can show them under an earlier name of the device, and if it may have them all, add --held ${held.len()}. That says how many, not which, so look again if time has passed" }
     }
     let card = hako.read_card(std.sys.Fs.read_text(path)?)?
     // Exactly those that were counted, so that nothing which came since is released.
@@ -278,7 +278,7 @@ priv fn save_again(home: str, mine: hako.Identity, card: hako.Card, consent: hak
     } catch {
         // The record may be in place already, and a power cut could still take it back.
         std.sys.IoError { kind, path } => fail hako.Problem {
-            text: "${hako.printable(path)}: ${hako.storage_reason(kind)}. ${consent.name} may be paired like this now, or be as it was before. Run the same command again until it succeeds, or end the pairing with \"hako peer remove ${consent.name}\"",
+            text: "${hako.printable(path)}: ${hako.storage_reason(kind)}. ${consent.name} may already be paired as you asked, or be as it was before, and a power cut could still change that. Do not just repeat the command, because other items may be here by now. Look at the pairing with \"hako devices\", and at all that is kept with \"hako\", which can show items for this device under an earlier name. Go on only if it may have every one of them, with --held and their number as it is then",
         }
         _ => ?
     }

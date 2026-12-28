@@ -77,9 +77,11 @@ hako-paired pair box.card --name box --id ID --key KEY --allow send,collect
 
 `setup` prints the ID and key too. Do not copy them from the card, because `pair` is there to compare the two.
 
-If files or replies for that ID are already here, `pair` says how many and stops, because the device could get them once it is paired. Look at them with `hako`, and add `--held` with that number if it may have them. It then pairs only if exactly the items that it counted are still the ones here. If one came or went at that moment, it changes nothing and fails.
+If files or replies for that ID are already here, `pair` says how many and stops, because the device could get them once it is paired. Look at them with `hako`, and add `--held` with that number if it may have them all. `hako` lists everything that is kept here, but by name and not by ID. What was saved for this device under an earlier name can show that name. With the right number, `pair` goes on only if exactly the items that it counted are still the ones here. If one came or went at that moment, it changes nothing and fails.
 
-**`--held` says how many, not which.** If one item was delivered and another saved since you looked, the number is the same and the new one is released too. So look right before you run it, or use `accept`, where you agree to exactly the items that it lists. After a disk error the device may be paired or not. Run the same command again until it succeeds.
+**`--held` says how many, not which.** If one item was delivered and another saved since you looked, the number is the same and the new one is released too. So look right before you run it, or use `accept`, where you agree to exactly the items that it lists.
+
+**After a disk error, do not just repeat the command,** and never let a script do that. The device may already be paired as you asked, or be as it was before, and a power cut could still change that. Look at the pairing with `hako devices`, and at everything that is kept with `hako`, because other items may be here by now. Go on only if the device may have every one that is for it, with `--held` and their number as it is then.
 
 On the box, and then on the desk:
 

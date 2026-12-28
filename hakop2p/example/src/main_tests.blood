@@ -329,7 +329,7 @@ test "pairing by a script releases only the very items that it counted" {
     }
 }
 
-test "after a disk error a script is told to run again, and that settles it" {
+test "after a disk error nobody is told to repeat the command blindly, and a new look can settle it" {
     provide { std.sys.Host } {
         for paired in [false, true] {
             std.test.with_temp_dir("hakop2p") { root =>
@@ -348,8 +348,10 @@ test "after a disk error a script is told to run again, and that settles it" {
                         hako.Problem { text, .. } => text
                     }
                 }
-                assert why.contains("may be paired like this now, or be as it was before") && why.contains("Run the same command again")
-                save_again(home, mine, card, consent, [])?
+                assert why.contains("may already be paired as you asked, or be as it was before") && why.contains("Do not just repeat the command")
+                assert why.contains("\"hako devices\"") && why.contains("under an earlier name") && why.contains("--held and their number as it is then")
+                assert !why.contains("until it succeeds") && !why.contains("peer remove")
+                save_again(home, mine, card, consent, [i.id.clone() for i in hako.held_items(home, card.id)?])?
                 assert hako.list_paired(home, mine)?[0].accept
             }?
         }
