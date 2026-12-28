@@ -113,7 +113,7 @@ test "a host lets in only the device it paired, for what it allowed, until it is
             let all = hako.list_devices(a, .Some(link_key("KeyA")))?
             assert all.mine.id == id && all.known.len() == 1 && all.unusable.is_empty()
             assert all.known[0].enrolled.is_some() && all.known[0].paired.is_some()
-            assert all.known[0].standing == .Current
+            assert all.known[0].standing == .Current && all.known[0].reach is .Custom && all.known[0].may_send
             assert !all.note_paired(link_key("KeyA"), link_key("KeyC"), .Offline)
             assert all.note_paired(link_key("KeyA"), link_key("KeyB"), .Reached { ago_ns: 0 })
             assert all.known[0].paired_presence is .Reached { .. } && all.known[0].enrolled_presence is .Unknown

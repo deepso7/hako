@@ -42,11 +42,51 @@ test "devices are listed without contact, and never said to be there or off" {
 }
 
 test "offline is said only when a program found that out" {
-    assert presence_text(.Unknown) == "presence unknown" && presence_text(.Offline) == "offline"
+    assert presence_text(.Unknown) == "presence unknown" && presence_text(.Offline) == "offline at the last try"
     assert presence_text(.Reached { ago_ns: 91_500_000_000 }) == "last reached 91 s ago"
 }
 
 test "what a record says about its place cannot disguise a line" {
     let p = Peer { v: LAYOUT, name: "box", id: ITEM, transport: "x\ny", address: "a\u{1b}[2Kb", send: true, back: true }
     assert place_text(p) == "over x?y at a?[2Kb"
+}
+
+test "a place or pairing that cannot work is told, and one of another program is not an error" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            let home = "$root/desk"
+            let desk = init_home(home, "desk")?
+            let far = Peer { v: LAYOUT, name: "far", id: ITEM, transport: "example.link", address: "x", send: true, back: false }
+            let record = "$home/peers/far.json"
+            std.sys.Fs.write(record, std.bytes.of_str(std.json.encode(far)))?
+            let custom = run_hako(home, ["devices"], "")?
+            assert custom.code == 0 && custom.err == "" && custom.out.ends_with(
+                "  enrolled over example.link at x; presence unknown\n  only a program with that transport can reach it there, not hako or hakod\n  with such a program, this device may only send files\n",
+            )
+            for bad in [
+                Peer { transport: "ssh", address: "-oProxyCommand=x", ..far.clone() },
+                Peer { transport: "ssh", remote_dir: "/a b", ..far.clone() }, Peer { transport: "p2p", ..far.clone() },
+            ] {
+                std.sys.Fs.write(record, std.bytes.of_str(std.json.encode(bad)))?
+                let r = run_hako(home, ["devices"], "")?
+                assert r.code == 1 && r.out.contains("; cannot be used: ")
+                assert r.out.ends_with("\n  this device may not send files or collect replies\n")
+                // A sync says the same, before it starts anything.
+                let sync = run_hako(home, ["sync"], "")?
+                assert sync.code == 1 && sync.err.starts_with("hako: skipped far: ")
+            }
+
+            std.sys.Fs.remove(record)?
+            std.sys.Fs.write("$home/device.json", std.bytes.of_str(std.json.encode(Device { v: PAIRED_LAYOUT, ..desk })))?
+            std.sys.Fs.make_dir_all("$home/pairs")?
+            let key = Identity { transport: "example.link", key: "KeyOfDesk" }
+            for who in [key.clone(), Identity { transport: "example.other", key: "KeyOfFar" }] {
+                let p = Pairing { v: LAYOUT, name: "far", id: ITEM, identity: who.clone(), mine: key.clone(), accept: true, collect: true }
+                std.sys.Fs.write("$home/pairs/far.json", std.bytes.of_str(std.json.encode(p)))?
+                let r = run_hako(home, ["devices"], "")?
+                assert r.code == 1 && r.out.contains("; the pairing does not count\n  this device may not send files")
+                assert r.out.contains("  it may not send files or collect replies here\n  conflict: the two keys of the pairing ")
+            }
+        }?
+    }
 }

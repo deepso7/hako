@@ -142,3 +142,125 @@ test "a pairing with an earlier key is listed, and never as one that counts" {
         }
     }
 }
+
+/// What `admit` and `contact_paired` say about the pairing with `d`, before any contact.
+priv fn is_admitted(d: KnownDevice) -> bool needs { std.sys.Fs } fails { Problem } {
+    let .Some(p) = d.paired else { fail Problem { text: "${d.name} is not paired" } }
+    try {
+        admit("/desk", Guest { mine: p.mine.clone(), who: p.identity.clone() })?.id == d.id
+    } catch {
+        Problem { .. } | std.sys.IoError { .. } => false
+    }
+}
+
+test "a pairing whose two keys cannot meet never counts, whether or not the key is known" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        put_pairing("fine", BOX, KEY)?
+        put_pairing("self", REPLY, OWN_KEY)?
+        put_pairing("mixed", ITEM, "KeyOfMixed")?
+        let mixed = std.sys.Fs.read_text("/desk/pairs/mixed.json")?
+        let other = Identity { transport: "example.other", key: "KeyOfMixed" }
+        put_text("/desk/pairs/mixed.json", std.json.encode(Pairing { identity: other, ..std.json.decode<Pairing>(mixed)? }))?
+        // Enrolled as well, which is a way of its own.
+        put_peer(known_as("mixed", ITEM))?
+        for mine in [Option<Identity>.None, .Some(identity_of(OWN_KEY)), .Some(identity_of("NewKey"))] {
+            let all = list_devices("/desk", mine)?
+            assert all.known.len() == 3 && all.unusable.is_empty()
+            for (name, id) in [("self", REPLY), ("mixed", ITEM)] {
+                let d = known(all, name, id)?
+                assert d.standing == .Refused && d.clashes == [Clash.Ends] && !is_admitted(d)?
+                assert d.may_send == (name == "mixed") && d.may_collect == d.may_send
+                let .Some(p) = d.paired else { fail Problem { text: "not paired" } }
+                assert !note_keys(mut all, p.mine, p.identity, .Reached { ago_ns: 0 })
+                assert known(all, name, id)?.paired_presence is .Unknown
+            }
+            let fine = known(all, "fine", BOX)?
+            assert fine.clashes.is_empty() && is_admitted(fine)?
+            // Presence never makes a pairing count that is with another key than the one given.
+            assert note_keys(mut all, identity_of(OWN_KEY), identity_of(KEY), .Offline) == (fine.standing != .OldKey)
+        }
+    }
+}
+
+test "an enrolment is usable only where a sync would take it, or a program's own transport might" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        let ssh = Peer { transport: "ssh", address: "me@far.example", ..known_as("box", BOX) }
+        let cases: Vec<(Peer, str)> = [
+            (known_as("box", BOX), "built in"), (ssh.clone(), "built in"),
+            (Peer { remote_dir: "/opt/hako", ..ssh.clone() }, "built in"),
+            (Peer { address: "-oProxyCommand=x", ..ssh.clone() }, "invalid"),
+            (Peer { address: "", ..ssh.clone() }, "invalid"),
+            (Peer { remote_dir: "/opt/$$(x)", ..ssh.clone() }, "invalid"),
+            (Peer { remote_dir: "opt", ..ssh.clone() }, "invalid"),
+            (Peer { transport: "p2p", ..ssh.clone() }, "invalid"), (Peer { transport: "", ..ssh.clone() }, "invalid"),
+            (Peer { transport: "a b", ..ssh.clone() }, "invalid"),
+            (Peer { transport: "example.link", ..ssh.clone() }, "custom"),
+            // Only that transport knows what its addresses look like.
+            (Peer { transport: "example.link", address: "-x y", ..ssh }, "custom"),
+        ]
+        for (peer, want) in cases {
+            put_peer(peer)?
+            let all = list_devices("/desk", .None)?
+            let d = known(all, "box", BOX)?
+            let got = match d.reach {
+                .BuiltIn => "built in"
+                .Custom => "custom"
+                .Invalid { .. } => "invalid"
+            }
+            assert got == want && all.unusable.is_empty()
+            let syncs = try {
+                let _ = peer_command("/x/hako", peer)?
+                true
+            } catch {
+                Problem { .. } => false
+            }
+            assert syncs == (want == "built in")
+            assert d.may_send == (want != "invalid") && d.may_collect == d.may_send
+            assert note_peer(mut all, peer, .Offline) == (want != "invalid")
+        }
+        // What a program's own transport may do is still only what was allowed.
+        put_peer(Peer { transport: "example.link", send: false, ..known_as("box", BOX) })?
+        assert !list_devices("/desk", .None)?.known[0].may_send
+    }
+}
+
+test "a pairing still counts beside an enrolment that nobody can use, within what that allows" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        put_pairing("box", BOX, KEY)?
+        put_peer(Peer { transport: "ssh", address: "-x", back: false, ..known_as("box", BOX) })?
+        let d = known(list_devices("/desk", .Some(identity_of(OWN_KEY)))?, "box", BOX)?
+        assert d.reach is .Invalid { .. } && d.standing == .Current && d.may_send && !d.may_collect
+        let old = known(list_devices("/desk", .Some(identity_of("NewKey")))?, "box", BOX)?
+        assert old.standing == .OldKey && !old.may_send
+    }
+}
+
+test "presence is refused for a pairing that does not count, and makes none count" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        put_pairing("box", BOX, KEY)?
+        put_pairing("self", DESK, "KeyOfSelf")?
+        let cases: Vec<(Option<Identity>, Standing, bool)> = [
+            (.None, .Unchecked, true), (.Some(identity_of(OWN_KEY)), .Current, true),
+            (.Some(identity_of("NewKey")), .OldKey, false),
+        ]
+        for (mine, standing, taken) in cases {
+            for presence in [Presence.Offline, .Reached { ago_ns: 0 }] {
+                let all = list_devices("/desk", mine)?
+                // The new key was never paired with either, so it proves nothing about them.
+                for key in [KEY, "KeyOfSelf"] { assert !note_keys(mut all, identity_of("NewKey"), identity_of(key), presence) }
+                assert note_keys(mut all, identity_of(OWN_KEY), identity_of(KEY), presence) == taken
+                assert !note_keys(mut all, identity_of(OWN_KEY), identity_of("KeyOfSelf"), presence)
+                let (box, own) = (known(all, "box", BOX)?, known(all, "self", DESK)?)
+                assert box.standing == standing && !(box.paired_presence is .Unknown) == taken
+                assert own.standing == .Refused && own.paired_presence is .Unknown
+            }
+        }
+    }
+}

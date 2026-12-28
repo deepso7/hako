@@ -4,19 +4,21 @@ namespace hako
 // does not know who is there. A program that does know adds that with `note_enrolled` and `note_paired`,
 // which `outside/` tests; the tests in this package are of the rules behind them.
 
-/// What a program knows about reaching a device in one way. Kept nowhere.
+/// What a program learned about reaching a device in one way, since it started. Kept nowhere, and never taken
+/// from a time in the folder.
 @derive(Copy)
 pub enum Presence {
     /// Nobody said anything, which is not the same as `Offline`.
     Unknown
-    /// It answered as this very device, that long ago. The older, the less it says about now.
+    /// The program saw it answer as this very device, that long ago. This does not say that a connection is open
+    /// now, and the older it is, the less it says.
     Reached { ago_ns: u64 }
-    /// Someone just tried this way, and it did not answer.
+    /// The program's last try this way failed. That can be minutes ago, and another way may still work.
     Offline
 }
 
-/// Why a device cannot be told apart from another one, or from this one, by its records. Enrolling and
-/// pairing refuse this, but a restored or edited folder can hold it.
+/// What is wrong between the records of a device and others, or within its pairing. Enrolling and pairing
+/// refuse this, but a restored or edited folder can hold it.
 @derive(Copy, Eq)
 pub enum Clash {
     /// Another device has the same name.
@@ -27,6 +29,19 @@ pub enum Clash {
     Key
     /// It has this device's own ID.
     Own
+    /// The two keys of its pairing are the same, or not from the same transport, so it does not count.
+    Ends
+}
+
+/// Who can use the place in an enrolment, as far as the record tells.
+pub enum Reach {
+    /// Hako itself, for a folder on this machine or over SSH.
+    BuiltIn
+    /// Only a program with a `Transport` of this name, whose `check` has the last word. The `hako` command and
+    /// `hakod` pass over it. The record is not damaged.
+    Custom
+    /// Nobody. The SSH settings are not valid, or the transport's name is not one that a program can use.
+    Invalid { reason: str }
 }
 
 /// Whether a pairing counts, as far as the records and the key given to `list_devices` can tell.
@@ -39,7 +54,7 @@ pub enum Standing {
     Current
     /// It is with another key of this device, so it allows nothing until both sides pair again.
     OldKey
-    /// It clashes with another record, so it allows nothing.
+    /// It allows nothing, whatever the key: `Clash.Key`, `Clash.Own` or `Clash.Ends` says why.
     Refused
 }
 
@@ -49,21 +64,24 @@ pub struct KnownDevice {
     pub name: str
     pub id: str
     pub enrolled: Option<Peer>
+    /// Means nothing without an enrolment.
+    pub reach: Reach = .BuiltIn
     pub enrolled_presence: Presence = .Unknown
     /// What it may do here, but only as far as `standing` says that this counts.
     pub paired: Option<Pairing>
     /// Means nothing without a pairing.
     pub standing: Standing = .Unchecked
     pub paired_presence: Presence = .Unknown
-    /// Whether this device may send files to it. An enrolment decides, for a pairing too. With only a pairing
-    /// that is `Unchecked`, this holds only if that is `Current`.
+    /// Whether this device may send files to it in one way at least. What an enrolment forbids is forbidden for
+    /// a pairing too. False if `reach` is `Invalid` and no pairing counts. If the only way is a pairing that is
+    /// `Unchecked`, this holds only if that is `Current`.
     pub may_send: bool
     /// The same for collecting replies. The other device still decides what it hands over.
     pub may_collect: bool
     pub clashes: Vec<Clash> = []
 }
 
-/// A record that cannot be used, so not even its device is known.
+/// A record that cannot be read or does not count, so not even its device is known.
 pub struct UnusableRecord {
     pub name: str
     /// Whether it is a pairing, and not an enrolment.
@@ -80,7 +98,8 @@ pub struct Devices {
 }
 
 /// The devices that are enrolled, paired or both, with what is allowed. Changes nothing. A record that
-/// cannot be used is listed as that and does not hide the others. Every presence is `Unknown`.
+/// cannot be used is listed as that and does not hide the others. Every presence is `Unknown`. As elsewhere,
+/// only a file called NAME.json, with a valid device name, is taken for a record.
 ///
 /// `mine` is this device's own identity, as for `list_paired`, which leaves out pairings with an earlier key.
 /// Here they are listed as `OldKey`. Without `mine` nothing tells them apart, and they are `Unchecked`.
@@ -90,7 +109,7 @@ pub fn list_devices(home: str, mine: Option<Identity>) -> Devices needs { std.sy
         let reason = try {
             if read_peer(home, name)? is .Some(p) {
                 out.known.push(KnownDevice {
-                    name: p.name.clone(), id: p.id.clone(), enrolled: .Some(p.clone()), paired: .None,
+                    name: p.name.clone(), id: p.id.clone(), enrolled: .Some(p.clone()), reach: reach_of(p), paired: .None,
                     may_send: p.send, may_collect: p.back,
                 })
             }
@@ -104,7 +123,7 @@ pub fn list_devices(home: str, mine: Option<Identity>) -> Devices needs { std.sy
     for name in pairing_names(home)? {
         let reason = try {
             if out.mine.v != PAIRED_LAYOUT { fail Problem { text: "this folder has not been upgraded for pairing" } }
-            if read_pairing(home, name)? is .Some(p) { add_pairing(home, mut out.known, p) }
+            if read_pairing(home, name)? is .Some(p) { add_pairing(mut out, p) }
             continue
         } catch {
             Problem { text, .. } => text
@@ -115,27 +134,36 @@ pub fn list_devices(home: str, mine: Option<Identity>) -> Devices needs { std.sy
     out.known.sort_by { a, b => if a.name == b.name { a.id.cmp(b.id) } else { a.name.cmp(b.name) } }
     out.unusable.sort_by { a, b => a.name.cmp(b.name) }
     find_clashes(mut out)
-    judge_pairings(mut out.known, mine)
+    judge_ways(mut out.known, mine)
     out
 }
 
-priv fn add_pairing(home: str, mut known: Vec<KnownDevice>, p: Pairing) needs { std.sys.Fs } {
-    for d in mut known {
-        if d.name == p.name && d.id == p.id {
-            d.paired = .Some(p.clone())
+/// Checked as a sync checks it, without starting anything.
+priv fn reach_of(p: Peer) -> Reach {
+    if is_other_transport(p.transport) { return .Custom }
+    try {
+        let _ = peer_command("", p)?
+        .BuiltIn
+    } catch {
+        Problem { text, .. } => .Invalid { reason: text }
+    }
+}
+
+/// Decides as `enrolled_as` does: an enrolment under this name that cannot be read, or is for another
+/// device, forbids sending and collecting.
+priv fn add_pairing(mut all: Devices, p: Pairing) {
+    let barred = all.unusable.any { r => !r.paired && r.name == p.name }
+    for i in 0..all.known.len() {
+        if all.known[i].name != p.name || all.known[i].enrolled.is_none() { continue }
+        if all.known[i].id == p.id {
+            all.known[i].paired = .Some(p.clone())
             return
         }
+        barred = true
     }
-    // An enrolment under this name that cannot be read, or is for another device, forbids both.
-    let (may_send, may_collect) = try {
-        let route = enrolled_as(home, p)?
-        (may_send(route), may_collect(route))
-    } catch {
-        Problem { .. } => (false, false)
-        std.sys.IoError { .. } => (false, false)
-    }
-    known.push(KnownDevice {
-        name: p.name.clone(), id: p.id.clone(), enrolled: .None, paired: .Some(p.clone()), may_send, may_collect,
+    all.known.push(KnownDevice {
+        name: p.name.clone(), id: p.id.clone(), enrolled: .None, paired: .Some(p.clone()), may_send: !barred,
+        may_collect: !barred,
     })
 }
 
@@ -149,17 +177,30 @@ priv fn find_clashes(mut all: Devices) {
         if others.any({ o => o.id == d.id }) { clashes.push(.Id) }
         if others.any({ o => has_same_key(o, d) }) { clashes.push(.Key) }
         if d.id == all.mine.id { clashes.push(.Own) }
+        if d.paired is .Some(p) && !can_meet(p) { clashes.push(.Ends) }
         all.known[i].clashes = clashes
     }
 }
 
-/// As `admit`, `serve_peer` and `sync_paired_over` decide.
-priv fn judge_pairings(mut known: Vec<KnownDevice>, mine: Option<Identity>) {
+priv fn can_meet(p: Pairing) -> bool {
+    try {
+        check_ends(p.mine, p.identity)?
+        true
+    } catch {
+        Problem { .. } => false
+    }
+}
+
+/// As `sync_all`, `admit`, `serve_peer` and `sync_paired_over` decide.
+priv fn judge_ways(mut known: Vec<KnownDevice>, mine: Option<Identity>) {
     for i in 0..known.len() {
         let standing = standing_of(known[i], mine)
         known[i].standing = standing
-        // An enrolment does not depend on it.
-        if known[i].enrolled.is_none() && (standing == .OldKey || standing == .Refused) {
+        let enrolled = known[i].enrolled.is_some() && !(known[i].reach is .Invalid { .. })
+        // A device can be let in with a key from one of the built-in ways, but not contacted.
+        let paired = known[i].paired is .Some(p) && !is_built_in(p.identity.transport)
+            && standing != .OldKey && standing != .Refused
+        if !enrolled && !paired {
             known[i].may_send = false
             known[i].may_collect = false
         }
@@ -168,7 +209,7 @@ priv fn judge_pairings(mut known: Vec<KnownDevice>, mine: Option<Identity>) {
 
 priv fn standing_of(d: KnownDevice, mine: Option<Identity>) -> Standing {
     let .Some(p) = d.paired else { return .Unchecked }
-    if d.clashes.contains(.Key) || d.clashes.contains(.Own) { return .Refused }
+    if d.clashes.contains(.Key) || d.clashes.contains(.Own) || d.clashes.contains(.Ends) { return .Refused }
     let .Some(m) = mine else { return .Unchecked }
     // The key of one transport says nothing about a pairing over another one.
     if m.transport != p.mine.transport { return .Unchecked }
@@ -180,8 +221,8 @@ priv fn has_same_key(a: KnownDevice, b: KnownDevice) -> bool {
 }
 
 /// Notes what is known about reaching the enrolled device `peer`, as it was enrolled when that was learned.
-/// Answers false, and notes nothing, if it is not enrolled with that ID at that place any more. It says
-/// nothing about a pairing with the same device.
+/// Answers false, and notes nothing, if it is not enrolled with that ID at that place any more, or
+/// the place is `Invalid`. It says nothing about a pairing with the same device.
 pub fn Devices.note_enrolled(mut all: Devices, peer: Peer, presence: Presence) -> bool {
     note_peer(mut all, peer, presence)
 }
@@ -198,12 +239,13 @@ priv fn note_peer(mut all: Devices, peer: Peer, presence: Presence) -> bool {
 
 priv fn is_enrolled_like(d: KnownDevice, peer: Peer) -> bool {
     let .Some(e) = d.enrolled else { return false }
+    if d.reach is .Invalid { .. } { return false }
     e.id == peer.id && e.transport == peer.transport && e.address == peer.address && e.remote_dir == peer.remote_dir
 }
 
 /// As `note_enrolled`, for the paired device with the key `remote`. Both keys are what the transport proved,
-/// and `mine` is this device's own. Answers false if exactly these two are not paired, or the key is not
-/// that of one device only.
+/// and `mine` is this device's own. Answers false if exactly these two are not paired, or the pairing is
+/// `OldKey` or `Refused`. A pairing that is `Unchecked` stays so, whatever is noted.
 pub fn Devices.note_paired(mut all: Devices, mine: Identity, remote: Identity, presence: Presence) -> bool {
     note_keys(mut all, mine, remote, presence)
 }
@@ -219,5 +261,5 @@ priv fn note_keys(mut all: Devices, mine: Identity, remote: Identity, presence: 
 
 priv fn is_paired_by(d: KnownDevice, mine: Identity, remote: Identity) -> bool {
     let .Some(p) = d.paired else { return false }
-    is_same(p.identity, remote) && is_same(p.mine, mine) && !d.clashes.contains(.Key)
+    is_same(p.identity, remote) && is_same(p.mine, mine) && d.standing != .OldKey && d.standing != .Refused
 }
