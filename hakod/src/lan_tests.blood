@@ -358,12 +358,13 @@ test "what the program says is passed on line by line and whole" {
     assert lines.len() == 6 && lines[4].len() == MAX_LAN_LINE + 5 && lines[5] == "lan: y"
 }
 
-/// Starts `script`, and waits until it has ended without reading what it said.
+/// Starts `script` as hakod starts its program, and waits until it has ended without reading what it said.
 priv fn ended(script: str) -> std.sys.IoChild
     needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
     let cmd = std.sys.command("/bin/sh")
     for a in ["-c", script.clone()] { std.sys.arg(mut cmd, a) }
-    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    // This also decides how much one read takes.
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
     errdefer std.sys.IoChild.abort(move c)
     assert soon() { c.try_wait()?.is_some() }?
     move c
@@ -372,10 +373,12 @@ priv fn ended(script: str) -> std.sys.IoChild
 test "the rest is read to its end, but not for ever if another process goes on writing" {
     provide { std.sys.Host } {
         let text = std.bytes.Bytes.new()
-        let c = ended("i=0; while [ $$i -lt 1500 ]; do echo a line of twenty; i=$$((i+1)); done; echo last")?
+        // More than one read takes, which is 4 KiB, and less than the smallest pipe holds, which can be 8 KiB. Nobody
+        // reads before the end, so with more the writer would never get there.
+        let c = ended("i=0; while [ $$i -lt 400 ]; do echo a line of twenty; i=$$((i+1)); done; echo last")?
         defer std.sys.IoChild.abort(move c)
         read_rest(mut c, mut text)
-        assert text.len() == 1500 * 17 + 5 && text.to_str()?.ends_with("\nlast\n")
+        assert text.len() == 400 * 17 + 5 && text.len() > std.sys.READ_SPARE && text.len() < 8192 && text.to_str()?.ends_with("\nlast\n")
 
         text.clear()
         let d = ended("while :; do echo more; done & exit 0")?
