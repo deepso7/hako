@@ -25,6 +25,8 @@ priv const MAX_FRESH_CALLS: u64 = 8
 /// How many may wait on all checked connections, and again on all others, so that neither takes the places of
 /// the other. Together that is 2 MiB.
 priv const MAX_ALL_CALLS: u64 = 64
+/// Where a node is that is on no network. Only this machine can reach it there.
+priv const NOWHERE: str = "/ip4/127.0.0.1/udp/0/quic-v1"
 /// How many refused devices are kept for `serve_next` to name.
 priv const MAX_REFUSED: u64 = 16
 
@@ -42,6 +44,10 @@ pub linear struct Node {
     priv fresh: Vec<u64>
     /// Devices that were cut off and not reported yet.
     priv refused: Vec<hako.Identity>
+    /// Only for a node that follows the local network.
+    priv lan: Option<Lan>
+    /// How many tasks may hold the name of a connection, dial or stream.
+    priv users: u64
 }
 
 /// One conversation.
@@ -74,6 +80,11 @@ priv struct Dial {
 pub fn open_node(key_path: str, listen: str) -> Shared<Mutex<Node>>
     needs { minip2p.Native, std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
     if !is_route(listen, true) { fail hako.Problem { text: "$listen is not a private address to listen on" } }
+    open_on(key_path, listen, .None)?
+}
+
+priv fn open_on(key_path: str, listen: str, move lan: Option<Lan>) -> Shared<Mutex<Node>>
+    needs { minip2p.Native, std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
     let (key_file, seed) = open_key(key_path)?
     errdefer std.sys.Fs.close_quiet(move key_file)
     try {
@@ -88,7 +99,9 @@ pub fn open_node(key_path: str, listen: str) -> Shared<Mutex<Node>>
     errdefer endpoint.close()
     let (route, key) = address_of(endpoint)?
     let batch = minip2p.Batch.with_capacity(BATCH)
-    std.sync.Shared.new_mutex(Node { endpoint, key_file, route, key, batch, talks: [], dials: [], fresh: [], refused: [] })
+    std.sync.Shared.new_mutex(Node {
+        endpoint, key_file, route, key, batch, talks: [], dials: [], fresh: [], refused: [], lan, users: 0,
+    })
 }
 
 /// Lets go of the node. The last task to do so cuts off what is under way.
@@ -186,6 +199,7 @@ priv fn Node.turn(mut n: Node) -> bool needs { minip2p.Native } fails { minip2p.
         if !n.endpoint.poll(mut n.batch)? { break }
         worked = true
         n.take_events()?
+        note_mdns(mut n)?
     }
     // Calls that ended before anyone answered them.
     let i: u64 = 0
@@ -313,6 +327,8 @@ priv fn pause(node: Shared<Mutex<Node>>, since: u64, timeout_ns: u64) -> bool
     needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     // Waiting ends at once in a cancelled task, so this would only spin.
     if std.tasks.scope_cancelled() { fail std.sys.io_of(std.os.EINTR, "") }
+    // Nothing more comes to an address that is gone.
+    if node.with_mutex({ mut n => is_stale(n) }) { fail std.sys.io(.BrokenPipe, "the network changed") }
     let due = try {
         node.with_mutex { mut n =>
             let idle = n.talks.is_empty() && n.dials.is_empty() && n.fresh.is_empty()
@@ -320,7 +336,10 @@ priv fn pause(node: Shared<Mutex<Node>>, since: u64, timeout_ns: u64) -> bool
             if n.turn()? { 0 } else { std.num.min(n.endpoint.timeout_ns()? ?? slice, slice) }
         }
     } catch {
-        e => fail native_error(e)
+        e => {
+            node.with_mutex { mut n => note_failure(mut n) }
+            fail native_error(e)
+        }
     }
     let passed = std.sys.Clock.now() - since
     if passed >= timeout_ns { return false }
@@ -342,15 +361,15 @@ priv fn pause(node: Shared<Mutex<Node>>, since: u64, timeout_ns: u64) -> bool
 
 // Conversations
 
-/// Asks MiniP2P for a connection to the key that `address` ends in. `.None` when it took too long.
-priv fn connect(node: Shared<Mutex<Node>>, address: str, timeout_ns: u64) -> Option<Dial>
+/// Asks MiniP2P for a connection to the key that all `addresses` end in. `.None` when it took too long.
+priv fn connect(node: Shared<Mutex<Node>>, addresses: [str], timeout_ns: u64) -> Option<Dial>
     needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let since = std.sys.Clock.now()
     let id = try {
         node.with_mutex { mut n =>
             // First, so that a connection that died meanwhile is not taken for a live one.
             let _ = n.turn()?
-            let id = n.endpoint.connect(address)?
+            let id = n.endpoint.connect_any(addresses)?
             n.dials.push(Dial { id })
             id
         }

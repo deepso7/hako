@@ -1,0 +1,327 @@
+namespace hakop2p
+
+// None of these reaches a network. `lab/` tests what does, with network namespaces of its own.
+
+priv const BOX_KEY: str = "12D3KooWJatRgqPZcndEGCQzzrpCDqGmXytCG8F235RZAgMJ9uzb"
+
+priv fn link(name: str, ip: str, real: bool) -> Link { Link { name: name.clone(), ip: ip.clone(), prefix: 24, real } }
+
+/// The address that is chosen, or nothing.
+priv fn chosen(links: [Link], wanted: Option<str>, routed: Option<str>) -> str {
+    match choose(links, wanted, routed) {
+        .On(l) => l.ip.clone()
+        .Off { .. } => ""
+    }
+}
+
+test "one private address of a real network is used, and never a guess" {
+    let wifi = link("wlan0", "192.168.1.5", true)
+    let wired = link("eth0", "10.0.0.5", true)
+    let others: Vec<Link> = [
+        link("docker0", "172.17.0.1", false), link("tun0", "10.8.0.2", false), link("tailscale0", "100.89.1.2", false),
+        link("eth9", "203.0.113.5", true), link("lo", "127.0.0.1", true), Link { prefix: 32, ..link("eth8", "10.1.1.1", true) },
+        Link { prefix: 0, ..link("eth7", "10.1.1.2", true) },
+    ]
+    assert chosen(others, .None, .Some("10.8.0.2")) == ""
+    let one = others.clone()
+    one.push(wifi.clone())
+    // Also while the default route goes through a VPN.
+    for routed in [Option<str>.None, .Some("10.8.0.2"), .Some("192.168.1.5")] { assert chosen(one, .None, routed) == "192.168.1.5" }
+    let two = one.clone()
+    two.push(wired.clone())
+    assert chosen(two, .None, .Some("10.0.0.5")) == "10.0.0.5" && chosen(two, .None, .Some("192.168.1.5")) == "192.168.1.5"
+    for routed in [Option<str>.None, .Some("10.8.0.2")] {
+        assert choose(two, .None, routed) is .Off(why) && why.contains("192.168.1.5, 10.0.0.5")
+    }
+    // What the user chose may be virtual, but has to be here and private.
+    assert chosen(two, .Some("172.17.0.1"), .Some("10.0.0.5")) == "172.17.0.1"
+    for ip in ["192.168.1.6", "127.0.0.1", "203.0.113.5"] { assert chosen(two, .Some(ip.clone()), .None) == "" }
+}
+
+test "only addresses that a device on this very network can have are dialed" {
+    let here = link("eth0", "192.168.1.5", true)
+    let good = "/ip4/192.168.1.9/udp/4001/quic-v1"
+    assert usable(here, [good.clone(), good.clone()]) == [good.clone()]
+    for ip in ["192.168.2.9", "192.168.1.5", "192.168.1.0", "192.168.1.255", "10.0.0.9", "127.0.0.1", "8.8.8.8", "0.0.0.0", "224.0.0.251", "169.254.1.1"] {
+        assert usable(here, ["/ip4/$ip/udp/4001/quic-v1"]).is_empty()
+    }
+    for at in [
+        "", "/lan", "/ip4/192.168.1.9/tcp/4001", "/ip4/192.168.1.9/udp/0/quic-v1", "/ip4/192.168.1.9/udp/4001/quic-v1/webtransport",
+        "$good/p2p/$BOX_KEY", "$good/p2p/$BOX_KEY/p2p-circuit", "/dns4/box.local/udp/4001/quic-v1", "/ip6/fd00::9/udp/4001/quic-v1",
+    ] {
+        assert usable(here, [at.clone()]).is_empty()
+    }
+    assert is_neighbor(Link { prefix: 16, ..here.clone() }, "192.168.2.9") && !is_neighbor(Link { prefix: 25, ..here.clone() }, "192.168.1.200")
+}
+
+test "netmasks and the address of a found device are read exactly" {
+    for (mask, bits) in [("255.255.255.0", 24u64), ("255.255.240.0", 20), ("255.255.255.255", 32), ("0.0.0.0", 0), ("255.0.255.0", 8)] {
+        assert prefix_of(ip_bits(mask)) == bits
+    }
+    assert found_key("/lan/p2p/$BOX_KEY") == .Some(BOX_KEY)
+    for at in ["/lan", "/lan/p2p/", "/lan/p2p/$BOX_KEY/p2p/$BOX_KEY", "/ip4/10.0.0.1/udp/1/quic-v1/p2p/$BOX_KEY"] { assert found_key(at).is_none() }
+}
+
+test "only wired and Wi-Fi hardware counts on Linux, and no modem" {
+    let start = "INTERFACE=x\nIFINDEX=2\n"
+    assert is_ethernet("1\n", start) && is_ethernet("1\n", "DEVTYPE=wlan\n$start")
+    for kind in ["wwan", "bridge", "vlan", "gadget", "bond", "wlan2"] { assert !is_ethernet("1\n", "DEVTYPE=$kind\n$start") }
+    // Loopback, InfiniBand, a modem without Ethernet frames, a tunnel, and nothing.
+    for kind in ["772\n", "32\n", "519\n", "65534\n", "", "11"] { assert !is_ethernet(kind, start) }
+}
+
+test "the system tells the address, mask and holders of loopback" {
+    provide { std.sys.Host, std.os.Libc, Links.System } {
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        let .Some(l) = read_link(fd.borrow().raw_fd(), if std.os.target() is .Linux { "lo" } else { "lo0" }) else {
+            fail hako.Problem { text: "loopback cannot be read" }
+        }
+        assert l.ip == "127.0.0.1" && l.prefix == 8
+        assert Links.holders("127.0.0.1")? == 1 && Links.holders("192.0.2.77")? == 0
+        assert read_link(fd.borrow().raw_fd(), "none").is_none()
+        // On macOS this reached the last interface, and loopback was among them.
+        if std.os.target() is .MacOs {
+            assert mac_main_ips(fd.borrow().raw_fd()) is .Some(ips) && ips.filter({ ip => ip == "127.0.0.1" }).len() == 1
+        }
+    }
+}
+
+test "this machine's networks can be read" {
+    provide { std.sys.Host, std.os.Libc, Links.System } {
+        for l in Links.list()? {
+            assert !l.name.is_empty() && l.prefix <= 32 && ip_bits(l.ip) > 0
+            // A real one has a mask that was read from the right place.
+            assert !l.real || l.prefix >= 8
+            assert Links.holders(l.ip)? >= 1
+        }
+    }
+}
+
+/// A machine with the networks that a test says. One called `broken` stands for a system that does not tell.
+priv layer Pretend(links: view Mutex<Vec<Link>>, asked: view Mutex<u64>): Links {
+    fn list() -> Vec<Link> fails { std.sys.IoError } {
+        asked.with { mut n => n += 1 }
+        let all = links.with { mut l => l.clone() }
+        if all.any({ l => l.name == "broken" }) { fail std.sys.io(.Other(5), "") }
+        all.filter { l => l.name != "down" }
+    }
+    fn holders(ip: str) -> u64 fails { std.sys.IoError } { links.with { mut l => l.filter({ x => x.ip == ip }).len() } }
+    /// The first network leads everywhere, and one called `half` only to the first address asked for.
+    fn source_to(ip: str) -> Option<str> {
+        links.with { mut l =>
+            if l.is_empty() || (l[0].name == "half" && ip != "192.0.2.1") { Option<str>.None } else { .Some(l[0].ip.clone()) }
+        }
+    }
+    fn leads_out(name: str, ours: Spot, theirs: Spot) -> bool { links.with { mut l => !l.is_empty() && l[0].name == name } }
+}
+
+/// Moves on to the next look at the networks.
+priv fn look_again(node: Shared<Mutex<Node>>)
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock, Links } fails { std.sys.IoError, hako.Problem } {
+    std.sys.Clock.sleep(std.time.nanos(LOOK_NS + 10_000_000))
+    follow_lan(node)?
+}
+
+test "a node without a usable network dials nobody, keeps its key and waits" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (path, home) = ("$root/key", "$root/home")
+            make_key(path)?
+            let _ = hako.init_home(home, "desk")?
+            hako.upgrade_for_pairing(home)?
+            let links: Mutex<Vec<Link>> = Mutex.new([])
+            defer { let _ = Mutex.into_inner(move links) }
+            let asked = Mutex.new(0u64)
+            defer { let _ = Mutex.into_inner(move asked) }
+            provide { Pretend(links, asked) } {
+                for bad in ["/ip4/127.0.0.1/udp/0/quic-v1", "/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/8.8.8.8/udp/1/quic-v1", ""] {
+                    let opened: Option<()> = try { close_node(open_lan_node(path, .Some(bad.clone()))?) }
+                    assert opened.is_none()
+                }
+                let node = open_lan_node(path, .None)?
+                defer close_node(move node)
+                assert lan_state(node).route.is_none() && lan_state(node).trouble is .Some(why) && why.contains("no wired")
+                assert node_route(node).starts_with("/ip4/127.0.0.1/")
+                let box = hako.Identity { transport: TRANSPORT, key: BOX_KEY }
+                assert find_routes(node, box).is_empty()
+                let lost: Option<Vec<str>> = provide { OwnWay } { try { dialable(node, "$FOUND/p2p/$BOX_KEY")? } }
+                assert lost.is_none() && trouble_with(path) == .Some(hako.Code.Conflict)
+                // It looks at its networks only now and then, however often it is asked.
+                for _ in 0..50 { follow_lan(node)? }
+                assert asked.with({ mut n => n }) <= 2
+
+                // This machine cannot listen there, so the node stays where it was and tries again.
+                links.with { mut l => l.push(link("eth0", "10.255.255.77", true)) }
+                for _ in 0..2 {
+                    look_again(node)?
+                    assert lan_state(node).route.is_none() && lan_state(node).trouble is .Some(why) && why.contains("cannot use")
+                }
+                assert node_identity(node).key == identity_at(path)?.key && trouble_with(path) == .Some(hako.Code.Conflict)
+            }
+        }?
+    }
+}
+
+test "a node moves only when nobody holds a connection of the old endpoint" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (path, home) = ("$root/key", "$root/home")
+            make_key(path)?
+            let _ = hako.init_home(home, "desk")?
+            hako.upgrade_for_pairing(home)?
+            let links: Mutex<Vec<Link>> = Mutex.new([])
+            defer { let _ = Mutex.into_inner(move links) }
+            let asked = Mutex.new(0u64)
+            defer { let _ = Mutex.into_inner(move asked) }
+            provide { Pretend(links, asked) } {
+                let node = open_lan_node(path, .None)?
+                defer close_node(move node)
+                let before = node_route(node)
+                assert enter(node)
+                node.with_mutex { mut n => note_failure(mut n) }
+                follow_lan(node)?
+                assert node_route(node) == before && !enter(node)
+                // Whoever waits stops at once, and nobody else begins.
+                let waited: Option<bool> = try pause(node, std.sys.Clock.now(), 1_000_000_000)
+                assert waited.is_none() && serve_next(node, home, 1_000_000_000)?.is_none()
+                leave(node)
+                follow_lan(node)?
+                assert node_route(node) != before && enter(node)
+                leave(node)
+                assert serve_next(node, home, 1_000_000)?.is_none() && node.with_mutex({ mut n => n.users }) == 0
+            }
+        }?
+    }
+}
+
+test "where a device proved its key is tried although nobody finds it, but only on that network" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            make_key("$root/key")?
+            let node = open_on("$root/key", NOWHERE, .Some(Lan { key_path: "$root/key", ip: .None, port: 0, link: .Some(link("eth0", "192.168.1.5", true)) }))?
+            defer close_node(move node)
+            let (box, other) = (hako.Identity { transport: TRANSPORT, key: BOX_KEY }, node_identity(node))
+            let at = "/ip4/192.168.1.9/udp/4001/quic-v1"
+            node.with_mutex { mut n =>
+                if n.lan.clone() is .Some(lan) {
+                    lan.verified.push(Verified { key: BOX_KEY, route: at.clone() })
+                    n.lan = .Some(move lan)
+                }
+            }
+            provide { AnyWay } { assert routes_out(node, box.key) == ([at.clone()], false) && routes_out(node, other.key) == ([], false) }
+            assert provide { AnyWay } { dialable(node, "$FOUND/p2p/$BOX_KEY")? } == ["$at/p2p/$BOX_KEY"]
+            node.with_mutex { mut n => note_choice(mut n, .On(link("eth0", "192.168.7.5", true)), 0) }
+            provide { AnyWay } { assert routes_out(node, box.key).0.is_empty() }
+            node.with_mutex { mut n => note_choice(mut n, .Off { why: "gone" }, 0) }
+            provide { AnyWay } { assert routes_out(node, box.key).0.is_empty() }
+            assert lan_state(node).trouble == .Some("gone")
+        }?
+    }
+}
+
+test "an address that another network has too is not used, and a node that has it leaves" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            make_key("$root/key")?
+            let here = link("eth0", "192.168.1.5", true)
+            // Also when the other one is a tunnel, or down.
+            for other in [link("tun0", "192.168.1.5", false), link("down", "192.168.1.5", false), link("broken", "10.0.0.1", true)] {
+                let links: Mutex<Vec<Link>> = Mutex.new([here.clone(), other.clone()])
+                defer { let _ = Mutex.into_inner(move links) }
+                let asked = Mutex.new(0u64)
+                defer { let _ = Mutex.into_inner(move asked) }
+                provide { Pretend(links, asked) } {
+                    let was = Lan { key_path: "$root/key", ip: .None, port: 0, link: .Some(here.clone()) }
+                    let node = open_on("$root/key", NOWHERE, .Some(move was))?
+                    defer close_node(move node)
+                    let before = node_route(node)
+                    assert lan_state(node).route.is_some()
+                    follow_lan(node)?
+                    // Its endpoint was replaced by one that only this machine can reach.
+                    assert lan_state(node).route.is_none() && node_route(node) != before && node_route(node).starts_with("/ip4/127.0.0.1/")
+                    let .Some(why) = lan_state(node).trouble else { fail hako.Problem { text: "no reason" } }
+                    assert why.contains(if other.name == "broken" { "cannot read" } else { "several networks of this device have" })
+                }
+            }
+        }?
+    }
+}
+
+test "a device is not dialed where another network leads, and a route to one place is no default route" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            make_key("$root/key")?
+            let was = Lan {
+                key_path: "$root/key", ip: .None, port: 0, link: .Some(link("eth0", "192.168.1.5", true)),
+                verified: [Verified { key: BOX_KEY, route: "/ip4/192.168.1.9/udp/4001/quic-v1" }],
+            }
+            // Its endpoint is on loopback, and that stands for its own address here.
+            let node = open_on("$root/key", NOWHERE, .Some(move was))?
+            defer close_node(move node)
+            for (first, leads) in [(link("eth0", "127.0.0.1", true), true), (link("tun0", "10.8.0.2", false), false)] {
+                let links: Mutex<Vec<Link>> = Mutex.new([first.clone()])
+                defer { let _ = Mutex.into_inner(move links) }
+                let asked = Mutex.new(0u64)
+                defer { let _ = Mutex.into_inner(move asked) }
+                provide { Pretend(links, asked), OwnWay } {
+                    let why: str = try {
+                        let _ = dialable(node, "$FOUND/p2p/$BOX_KEY")?
+                        ""
+                    } catch {
+                        hako.Lost { reason } => reason
+                    }
+                    assert if leads { why == "" } else { why.contains("does not go to it straight") }
+                    assert default_ip() == .Some(first.ip.clone())
+                    links.with { mut l => l[0].name = "half" }
+                    assert default_ip().is_none()
+                }
+            }
+        }?
+    }
+}
+
+/// An answer with these attributes, for a route of this type.
+priv fn answer_of(kind: u8, attributes: [(u16, Vec<u8>)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for b in [0u8, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 32, 0, 0, 254, 0, 253, kind, 0, 0, 0, 0] { out.push_byte(b) }
+    for (what, value) in attributes { push_attribute(mut out, what, value) }
+    out.set(0, out.len().to_u8())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "only a clear answer about a straight way counts as one" {
+    let (dst, oif): ((u16, Vec<u8>), (u16, Vec<u8>)) = ((1, [10, 77, 0, 1]), (4, [3, 1, 0, 0]))
+    let good = answer_of(1, [dst.clone(), oif.clone(), (7, [10, 77, 0, 2])])
+    assert route_answer(good) == .Some(259)
+    // Cut short anywhere, or longer than it says.
+    for cut in 0..good.len() { assert route_answer(good[0..cut]).is_none() }
+    let longer = good.clone()
+    longer.push(0)
+    assert route_answer(longer).is_none()
+    // Local, broadcast, blackhole, unreachable and prohibited.
+    for kind in [0u8, 2, 3, 6, 7, 8] { assert route_answer(answer_of(kind, [oif.clone()])).is_none() }
+    // Over another device, or many, or wrapped into something else.
+    for what in [5u16, 9, 18, 19, 21, 22] { assert route_answer(answer_of(1, [oif.clone(), (what, [10, 77, 0, 9])])).is_none() }
+    assert route_answer(answer_of(1, [dst.clone()])).is_none() && route_answer(answer_of(1, [oif.clone(), oif.clone()])).is_none()
+    assert route_answer(answer_of(1, [(4, [0, 0, 0, 0])])).is_none() && route_answer(answer_of(1, [(4, [3])])).is_none()
+    // An error, an answer to another question, and one about IPv6.
+    for (at, value) in [(4u64, 2u8), (8, 2), (16, 10)] {
+        let other = good.clone()
+        other[at] = value
+        assert route_answer(other).is_none()
+    }
+}
+
+test "a route is asked for with both addresses and ports" {
+    let q = route_question(Spot { ip: "10.77.0.2", port: 4001 }, Spot { ip: "10.77.0.1", port: 258 })
+    assert q.len() == 68 && low_first(q.view_range(0, 4)) == 68 && low_first(q.view_range(4, 6)) == 26
+    assert std.bytes.eq(q.view_range(28, 68), [
+        8u8, 0, 1, 0, 10, 77, 0, 1, 8, 0, 2, 0, 10, 77, 0, 2, 5, 0, 27, 0, 17, 0, 0, 0, 6, 0, 28, 0, 15, 161, 0, 0, 6, 0, 29, 0, 1, 2, 0, 0,
+    ])
+    provide { std.sys.Host, std.os.Libc, Links.System } {
+        // This device's own address is no other device, and loopback is not the interface `none`.
+        let (a, b) = (Spot { ip: "127.0.0.1", port: 4001 }, Spot { ip: "127.0.0.1", port: 4002 })
+        if std.os.target() is .Linux { assert linux_way(a, b).is_none() && !Links.leads_out("none", a, b) } else { assert Links.leads_out("lo0", a, b) }
+    }
+}

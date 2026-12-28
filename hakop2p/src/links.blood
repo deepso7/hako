@@ -1,0 +1,374 @@
+namespace hakop2p
+
+// Which network this device is on. All that differs between Linux and macOS is here.
+
+/// One network interface that is up, with its main IPv4 address.
+pub struct Link {
+    pub name: str
+    pub ip: str
+    /// How many leading bits of `ip` name the network.
+    pub prefix: u64
+    /// Hardware for a wired or Wi-Fi network, and not a VPN, a bridge, a virtual machine's network or a mobile
+    /// modem. A modem or phone that poses as a wired network cannot be told apart.
+    pub real: bool
+}
+
+/// One end of a UDP conversation.
+pub struct Spot {
+    pub ip: str
+    pub port: u64
+}
+
+/// This device's networks. Sends nothing.
+pub service Links default Links.System {
+    fn list() -> Vec<Link> fails { std.sys.IoError }
+    /// How many interfaces have the address `ip`, also those that are down. 0 when that cannot be told.
+    fn holders(ip: str) -> u64 fails { std.sys.IoError }
+    /// The own address that this device would use to reach `ip`, if there is a way.
+    fn source_to(ip: str) -> Option<str>
+    /// Whether UDP packets between these two would now leave by the interface `name`, and straight to `theirs`. On
+    /// macOS it only tells whether they would have the address of `ours`, which other interfaces can use too.
+    fn leads_out(name: str, ours: Spot, theirs: Spot) -> bool
+}
+
+/// What the system says.
+pub layer Links.System: Links needs { std.os.Libc, std.sys.Net, std.sys.Fs } {
+    fn list() -> Vec<Link> fails { std.sys.IoError } { list_links()? }
+    fn holders(ip: str) -> u64 fails { std.sys.IoError } { count_holders(ip)? }
+    fn source_to(ip: str) -> Option<str> { source_ip(ip) }
+    fn leads_out(name: str, ours: Spot, theirs: Spot) -> bool {
+        if !(std.os.target() is .Linux) { return source_ip(theirs.ip) == .Some(ours.ip.clone()) }
+        let (index, way) = (linux_index(name), linux_way(ours, theirs))
+        index is .Some(i) && way == .Some(i)
+    }
+}
+
+/// The one address to use, or why there is none.
+priv enum Choice {
+    On(Link)
+    Off { why: str }
+}
+
+/// With several networks the default route decides, and without one nobody does: a wrong guess would show this
+/// device to the wrong network. `wanted` is the address that the user chose, on any kind of interface.
+priv fn choose(links: [Link], wanted: Option<str>, routed: Option<str>) -> Choice {
+    let found: Vec<Link> = []
+    for l in links {
+        if !is_lan(l.ip) || l.prefix < 8 || l.prefix > 30 || found.any({ f => f.ip == l.ip }) { continue }
+        if if wanted is .Some(ip) { l.ip == ip } else { l.real } { found.push(l.clone()) }
+    }
+    if found.len() == 1 { return .On(found[0].clone()) }
+    if found.is_empty() {
+        return .Off { why: if wanted is .Some(ip) { "no network that is up has $ip as its main address" } else { "no wired or Wi-Fi network with a private address" } }
+    }
+    for f in found { if routed == .Some(f.ip.clone()) { return .On(f.clone()) } }
+    let ips: Vec<str> = []
+    for f in found { ips.push(f.ip.clone()) }
+    .Off { why: "this device is on several networks, so choose one of its addresses: ${std.text.join(ips, ", ")}" }
+}
+
+/// As `choose`, for this device now. MiniP2P looks for devices on every interface that has the address, so it has
+/// to be on one alone.
+priv fn choose_now(wanted: Option<str>) -> Choice needs { Links } fails { std.sys.IoError } {
+    let choice = choose(Links.list()?, wanted, default_ip())
+    let .On(link) = choice else { return choice }
+    match Links.holders(link.ip)? {
+        1 => .On(link.clone())
+        0 => .Off { why: "cannot tell which networks have the address ${link.ip}" }
+        _ => .Off { why: "several networks of this device have the address ${link.ip}" }
+    }
+}
+
+/// The own address on the default route. No route is for the addresses in these two networks, which are only for
+/// documentation, so a way to both is the default one. A route to just one of them does not count.
+priv fn default_ip() -> Option<str> needs { Links } {
+    let first = Links.source_to("192.0.2.1")
+    if first == Links.source_to("198.51.100.1") { first } else { .None }
+}
+
+/// Whether `ip` can be another device on the network of `link`.
+priv fn is_neighbor(link: Link, ip: str) -> bool {
+    if !is_lan(ip) || ip == link.ip { return false }
+    let (mine, theirs) = (ip_bits(link.ip), ip_bits(ip))
+    let size = 1u64 << (32 - link.prefix)
+    // The first and last address of a network belong to no device.
+    theirs / size == mine / size && theirs % size != 0 && theirs % size != size - 1
+}
+
+/// Private and not loopback.
+priv fn is_lan(ip: str) -> bool { is_private(ip) && !ip.starts_with("127.") }
+
+/// `ip` as a number. It has to be a valid one.
+priv fn ip_bits(ip: str) -> u64 {
+    let out: u64 = 0
+    for part in ip.split(".") { out = out * 256 + (number(part, 255) ?? 0) }
+    out
+}
+
+// The system
+
+priv const UP_AND_RUNNING: u32 = 0x41
+/// More interfaces than this are not looked at on macOS.
+priv const MAX_INDEX: i32 = 4096
+priv const MAC_ENXIO: i32 = 6
+priv const MAC_EADDRNOTAVAIL: i32 = 49
+
+priv fn list_links() -> Vec<Link> needs { std.os.Libc, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let names = if std.os.target() is .Linux { linux_names()? } else { mac_names() }
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let out: Vec<Link> = []
+    for name in names {
+        let .Some(l) = read_link(raw, name) else { continue }
+        let real = if std.os.target() is .Linux { is_linux_hardware(name) } else { is_wired_or_wifi(raw, name) }
+        out.push(Link { real, ..l })
+    }
+    out
+}
+
+priv fn linux_names() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("/sys/class/net")? { out.push(e.name.clone()) }
+    out
+}
+
+/// macOS gives these names to wired and Wi-Fi networks, and to a few others.
+priv fn mac_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..32 { out.push("en$i") }
+    out
+}
+
+/// What the system says of the interface, if it is up and has an address.
+priv fn read_link(raw: i32, name: str) -> Option<Link> needs { std.os.Libc } {
+    let linux = std.os.target() is .Linux
+    // SIOCGIFFLAGS, SIOCGIFADDR and SIOCGIFNETMASK
+    let flags = ask(raw, name, if linux { 0x8913 } else { 0xc020_6911 }, "")?
+    if flags.load_u32_le(16) & UP_AND_RUNNING != UP_AND_RUNNING { return .None }
+    let ip = ask(raw, name, if linux { 0x8915 } else { 0xc020_6921 }, "")?
+    let mask = ask(raw, name, if linux { 0x891b } else { 0xc020_6925 }, "")?
+    .Some(Link { name: name.clone(), ip: ip_in(ip), prefix: prefix_of(ip_bits(ip_in(mask))), real: false })
+}
+
+priv fn is_linux_hardware(name: str) -> bool needs { std.sys.Fs } {
+    let dir = "/sys/class/net/$name"
+    try {
+        std.sys.Fs.exists("$dir/device")? && is_ethernet(std.sys.Fs.read_text("$dir/type")?, std.sys.Fs.read_text("$dir/uevent")?)
+    } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed { .. } => false
+    }
+}
+
+/// `kind` is ARPHRD_ETHER for wired and Wi-Fi networks, and for much else that then says in `uevent` what it is,
+/// such as a modem.
+priv fn is_ethernet(kind: str, uevent: str) -> bool {
+    if kind.trim() != "1" { return false }
+    for line in uevent.lines() { if line.starts_with("DEVTYPE=") && line.trim() != "DEVTYPE=wlan" { return false } }
+    true
+}
+
+/// Not seen are, on Linux, an address that was given a label of its own, and on macOS one that is not the main
+/// address of an interface.
+priv fn count_holders(ip: str) -> u64 needs { std.os.Libc, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let count: u64 = 0
+    if std.os.target() is .Linux {
+        for name in linux_names()? { if ask(raw, name, 0x8915, ip) is .Some(v) && ip_in(v) == ip { count += 1 } }
+    } else {
+        for found in mac_main_ips(raw) ?? [] { if found == ip { count += 1 } }
+    }
+    count
+}
+
+/// The main address of every macOS interface, whatever its name, or `.None` if some may be missing.
+/// IP_MULTICAST_IFINDEX chooses an interface by its number for this socket alone, and IP_MULTICAST_IF tells its
+/// address. Nothing is sent.
+priv fn mac_main_ips(raw: i32) -> Option<Vec<str>> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    for i in 1..=MAX_INDEX {
+        let trouble: Option<i32> = try {
+            let _ = std.os.Libc.setsockopt(raw, 0, 66, std.os.SockOpt { value: i }, 4)?
+            let v = std.os.SockValue { bytes: [0; 128] }
+            let n = std.os.SockLen { len: 4 }
+            let _ = std.os.Libc.getsockopt(raw, 0, 9, mut v, mut n)?
+            out.push("${v.bytes[0]}.${v.bytes[1]}.${v.bytes[2]}.${v.bytes[3]}")
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code)
+        }
+        match trouble {
+            .None => {}
+            // It has no IPv4 address.
+            .Some(code) if code == MAC_EADDRNOTAVAIL => {}
+            // There is none with this number, nor with a higher one.
+            .Some(code) if code == MAC_ENXIO => return .Some(out)
+            .Some(_) => return .None
+        }
+    }
+    .None
+}
+
+priv fn ip_in(v: std.os.SockValue) -> str { "${v.bytes[20]}.${v.bytes[21]}.${v.bytes[22]}.${v.bytes[23]}" }
+
+/// The number of leading ones.
+priv fn prefix_of(mask: u64) -> u64 {
+    let n: u64 = 0
+    while n < 32 && (mask >> (31 - n)) & 1 == 1 { n += 1 }
+    n
+}
+
+/// macOS's SIOCGIFFUNCTIONALTYPE: 2 is wired, and 3 is Wi-Fi with an access point.
+priv fn is_wired_or_wifi(raw: i32, name: str) -> bool needs { std.os.Libc } {
+    let .Some(t) = ask(raw, name, 0xc020_69ad, "") else { return false }
+    let kind = t.load_u32_le(16)
+    kind == 2 || kind == 3
+}
+
+/// Asks about one interface with a `struct ifreq`: a name of 16 bytes, and then room for the answer. `.None` if
+/// the interface is gone or has no such value. With `ip` it is about that address of the interface, if it has it.
+priv fn ask(raw: i32, name: str, request: u64, ip: str) -> Option<std.os.SockValue> needs { std.os.Libc } {
+    if name.is_empty() || name.len() > 15 { return .None }
+    let v = std.os.SockValue { bytes: [0; 128] }
+    for i in 0..name.len() { v.bytes[i] = name.byte(i) }
+    if !ip.is_empty() {
+        // AF_INET and the address. Only Linux is asked this way.
+        v.bytes[16] = 2
+        let parts = ip.split(".")
+        for i in 0..4 { v.bytes[20 + i] = (number(parts[i], 255) ?? 0).to_u8() }
+    }
+    try {
+        let _ = std.os.Libc.ioctl(raw, request, mut v)?
+        .Some(v)
+    } catch {
+        std.os.Errno { .. } => .None
+    }
+}
+
+/// Connecting a UDP socket only looks up the route. No packet leaves.
+priv fn source_ip(ip: str) -> Option<str> needs { std.os.Libc, std.sys.Net } {
+    try {
+        let fd = std.sys.dial_udp(.V4 { ip: std.sys.Ipv4Addr.parse(ip)?, port: 9 })?
+        defer std.sys.Net.close_quiet(move fd)
+        let a = std.os.sockaddr_in(0, 0)
+        let n = std.os.SockLen { len: 128 }
+        let _ = std.os.Libc.getsockname(fd.borrow().raw_fd(), mut a, mut n)?
+        match std.os.sockaddr_decode(a, n.len)? {
+            .V4 { ip: mine, .. } => .Some(mine.text())
+            .V6 { .. } => .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.os.Errno { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+// Linux's routes
+
+priv const NETLINK_ROUTE: i32 = 0
+priv const RTM_NEWROUTE: u64 = 24
+priv const RTM_GETROUTE: u16 = 26
+/// The two headers of a route message.
+priv const ROUTE_START: u64 = 28
+priv const MAX_ANSWER: u64 = 4096
+
+/// SIOCGIFINDEX
+priv fn linux_index(name: str) -> Option<u64> needs { std.os.Libc, std.sys.Net } {
+    try {
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        if ask(fd.borrow().raw_fd(), name, 0x8933, "") is .Some(v) { .Some(v.load_u32_le(16).to_u64()) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// The number of the interface by which Linux now sends UDP packets from `ours` straight to `theirs`, by all its rules
+/// and for this user. It is not enough to look which address of this device it would use, because a VPN can use the
+/// address of another network. `.None` without such a way, or without a clear answer. Nothing is sent, and nothing waits:
+/// Linux has answered by the time that the question is written.
+priv fn linux_way(ours: Spot, theirs: Spot) -> Option<u64> needs { std.os.Libc } {
+    try {
+        let fd = std.os.from_raw(std.os.Libc.socket(16, 3 | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK, NETLINK_ROUTE)?)
+        defer std.os.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        let question = route_question(ours, theirs)
+        if std.os.Libc.write(raw, question)?.to_u64() != question.len() { return .None }
+        let answer = Vec.filled<u8>(MAX_ANSWER, 0)
+        let count = std.os.Libc.read(raw, mut answer)?.to_u64()
+        route_answer(answer[0..std.num.min(count, MAX_ANSWER)])
+    } catch {
+        std.os.Errno { .. } => .None
+    }
+}
+
+priv fn route_question(ours: Spot, theirs: Spot) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    // AF_INET, and both addresses whole.
+    for b in [2u8, 32, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0] { body.push_byte(b) }
+    // RTA_DST, RTA_SRC, RTA_IP_PROTO, RTA_SPORT and RTA_DPORT
+    push_attribute(mut body, 1, bytes_of(ip_bits(theirs.ip), 4))
+    push_attribute(mut body, 2, bytes_of(ip_bits(ours.ip), 4))
+    push_attribute(mut body, 27, [17u8])
+    push_attribute(mut body, 28, bytes_of(ours.port, 2))
+    push_attribute(mut body, 29, bytes_of(theirs.port, 2))
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((16 + body.len()).to_u32())
+    out.push_u16_le(RTM_GETROUTE)
+    // NLM_F_REQUEST, the number of the question, and this program's own port.
+    out.push_u16_le(1)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_bytes(body)
+    out
+}
+
+priv fn push_attribute(mut out: std.bytes.Bytes, kind: u16, value: [u8]) {
+    out.push_u16_le((4 + value.len()).to_u16())
+    out.push_u16_le(kind)
+    out.push_bytes(value)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+/// The last `count` bytes of `n`, the highest first.
+priv fn bytes_of(n: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count { out.push(((n >> (8 * (count - 1 - i))) & 255).to_u8()) }
+    out
+}
+
+/// The interface in an answer that is one whole route to a single device, without another device in between.
+priv fn route_answer(a: [u8]) -> Option<u64> {
+    // RTN_UNICAST is 1. Others are refusals, and this device's own addresses.
+    if a.len() < ROUTE_START || low_first(a[0..4]) != a.len() || low_first(a[4..6]) != RTM_NEWROUTE { return .None }
+    if low_first(a[8..12]) != 1 || a[16] != 2 || a[23] != 1 { return .None }
+    let index: Option<u64> = .None
+    let at = ROUTE_START
+    while at < a.len() {
+        if at + 4 > a.len() { return .None }
+        let (size, kind) = (low_first(a[at..at + 2]), low_first(a[at + 2..at + 4]))
+        if size < 4 || at + size > a.len() { return .None }
+        match kind {
+            // RTA_OIF
+            4 => {
+                if size != 8 || index.is_some() { return .None }
+                index = .Some(low_first(a[at + 4..at + 8]))
+            }
+            // RTA_GATEWAY, RTA_MULTIPATH, RTA_VIA, RTA_NEWDST, RTA_ENCAP_TYPE and RTA_ENCAP
+            5 | 9 | 18 | 19 | 21 | 22 => return .None
+            _ => {}
+        }
+        at += (size + 3) / 4 * 4
+    }
+    if index == .Some(0) { .None } else { index }
+}
+
+priv fn low_first(b: [u8]) -> u64 {
+    let out: u64 = 0
+    for i in 0..b.len() { out += b[i].to_u64() << (8 * i) }
+    out
+}

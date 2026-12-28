@@ -43,12 +43,14 @@ pub enum Paired {
         @cli.Command(value_name: "ADDRESS")
         listen: str
     }
-    /// Answers paired devices, delivers what is saved for the named ones and collects their replies, until you stop it
+    /// Answers paired devices, delivers what is saved for them and collects their replies, until you stop it
     Run {
-        /// This device's own private address
+        /// Finds every paired device on the local network by itself, and needs no address
+        lan: bool
+        /// This device's own private address. With --lan it is picked for you
         @cli.Command(value_name: "ADDRESS")
-        listen: str
-        /// A paired device and where it runs. Repeat it for more devices
+        listen: Option<str>
+        /// A paired device and where it runs. Repeat it for more devices. Not with --lan
         @cli.Command(value_name: "NAME=ADDRESS")
         peer: Vec<str>
         /// Seconds between contacts with a device [default: 30]
@@ -93,7 +95,7 @@ pub enum Paired {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, minip2p.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, minip2p.Native, std.os.Libc, hakop2p.Links.System } {
         std.sys.Process.ignore_sigpipe()
         cli.run<Paired> { command =>
             try {
@@ -128,7 +130,7 @@ priv fn key_path(home: str) -> str { "$home/minip2p.key" }
 priv fn run(command: Paired) -> u8
     needs {
         minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random,
-        std.sys.Signals, std.sys.Process, std.tasks.Tasks,
+        std.sys.Signals, std.sys.Process, std.tasks.Tasks, hakop2p.Links,
     }
     fails { std.sys.IoError, hako.Problem, std.Malformed } {
     let home = home_path()?
@@ -153,18 +155,22 @@ priv fn run(command: Paired) -> u8
             let node = hakop2p.open_node(key_path(home), listen)?
             defer hakop2p.close_node(move node)
             say("serving ${device.name} at ${hakop2p.node_route(node)}")
-            let asked = serve_until_stopped(node, home, [], Pace { every: 0, longest: 0 })?
+            let asked = serve_until_stopped(node, home, .Nobody, Pace { every: 0, longest: 0 })?
             let code: u8 = if asked { 0 } else { 1 }
             say_or_exit("stopped", code)
             code
         }
-        .Run { listen, peer, every, longest } => {
+        .Run { lan, listen, peer, every, longest } => {
             let pace = pace_of(every, longest)?
-            let node = hakop2p.open_node(key_path(home), listen)?
+            if lan && !peer.is_empty() { fail hako.Problem { text: "--lan finds every paired device, so leave out --peer" } }
+            if !lan && listen.is_none() { fail hako.Problem { text: "run needs --lan, or --listen ADDRESS and --peer NAME=ADDRESS" } }
+            // Before anything is announced. With --peer, naming the devices reads them.
+            if lan { let _ = hako.list_paired(home, hakop2p.identity_at(key_path(home))?)? }
+            let node = if lan { hakop2p.open_lan_node(key_path(home), listen)? } else { hakop2p.open_node(key_path(home), listen ?? "")? }
             defer hakop2p.close_node(move node)
-            let routes = routes_of(home, hakop2p.node_identity(node), peer)?
-            say("running ${device.name} at ${hakop2p.node_route(node)}")
-            let asked = serve_until_stopped(node, home, routes, pace)?
+            let whom: Whom = if lan { .Found } else { .Named(routes_of(home, hakop2p.node_identity(node), peer)?) }
+            say("running ${device.name}${if lan { "" } else { " at ${hakop2p.node_route(node)}" }}")
+            let asked = serve_until_stopped(node, home, whom, pace)?
             let code: u8 = if asked { 0 } else { 1 }
             say_or_exit("stopped", code)
             code
@@ -179,7 +185,7 @@ priv fn run(command: Paired) -> u8
             // First, so that nothing is saved when another program is using the key.
             let node = hakop2p.open_node(key_path(home), listen)?
             defer hakop2p.close_node(move node)
-            send_file(node, home, Route { name: to.clone(), at: at.clone() }, file)?
+            send_file(node, home, Route { name: to.clone(), at: .Some(at.clone()) }, file)?
         }
         .Sync { with, at, listen } => {
             let node = hakop2p.open_node(key_path(home), listen)?
@@ -255,7 +261,7 @@ priv fn send_file(node: Shared<Mutex<hakop2p.Node>>, home: str, to: Route, file:
     let remote = find_paired(home, mine, to.name)?
     let item = hako.save_paired(home, mine, remote, file)?.item
     say("Saved ${item.id}  ${item.name}")
-    contact(node, home, remote, to.at)?
+    contact(node, home, remote, to.at ?? "")?
 }
 
 /// One contact. Answers 0 when everything is settled, 3 when a later sync has to go on, and 1 for trouble.
@@ -314,43 +320,62 @@ priv fn contact(node: Shared<Mutex<hakop2p.Node>>, home: str, remote: hako.Ident
     if failed { 1 } else if waiting { 3 } else { 0 }
 }
 
-/// Also keeps contact with the devices in `routes`, if there are any. A conversation that is under way when it
+/// Also keeps contact with the devices that `whom` says. A conversation that is under way when it
 /// stops is cut off, and the next sync settles it. Answers whether it was stopped, and did not end by itself.
 /// If something does not end within `GRACE_NS`, it ends the whole program instead.
-priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, routes: [Route], pace: Pace) -> bool
+priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, whom: Whom, pace: Pace) -> bool
     needs {
         minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals,
-        std.sys.Process, std.tasks.Tasks,
+        std.sys.Process, std.tasks.Tasks, hakop2p.Links,
     }
     fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.SignalWatcher.close(move signals)?
     let ended = std.sync.Atomic.new(false)
-    let (running, quiet) = (std.sync.Atomic.new(routes.len() + 1), std.sync.WaitFlag.new())
+    // This task counts too, until it starts no others.
+    let (running, quiet) = (std.sync.Atomic.new(2u64), std.sync.WaitFlag.new())
     defer std.sync.WaitFlag.close(move quiet)
     let heard: Mutex<Vec<Heard>> = Mutex.new([])
     defer { let _ = Mutex.into_inner(move heard) }
+    let crew = Mutex.new(Crew { active: [], waiting: [], missing: 0 })
+    defer { let _ = Mutex.into_inner(move crew) }
+    if whom is .Named(routes) { add_to_crew(crew, routes) }
     let trouble: Option<std.sys.IoError> = scope {
         let work = fork {
-            serve_for_ever(node, home, heard, !routes.is_empty())
+            serve_for_ever(node, home, heard, whom)
             ended.store(true, .Release)
             if running.fetch_sub(1, .AcqRel) == 1 { quiet.notify_all() }
         }
         let contacts = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for i in 0..routes.len() {
+        if whom is .Found {
+            let _ = running.fetch_add(1, .AcqRel)
             contacts.push_linear(fork {
-                keep_contact(node, home, routes[i], pace, heard)
+                // Without it the node would be left behind on an old address.
+                if !keep_on_lan(node, home, heard, crew) { ended.store(true, .Release) }
                 if running.fetch_sub(1, .AcqRel) == 1 { quiet.notify_all() }
             })
         }
         let trouble: Option<std.sys.IoError> = try {
-            while std.sys.Signals.wait(signals, .Some(500_000_000))?.is_none() && !ended.load(.Acquire) {}
+            while !ended.load(.Acquire) {
+                for _ in 0..crew.with({ mut c => std.mem.replace(mut c.missing, 0) }) {
+                    let _ = running.fetch_add(1, .AcqRel)
+                    contacts.push_linear(fork {
+                        if crew.with({ mut c => c.waiting.try_remove(0) }) is .Some(route) {
+                            keep_contact(node, home, route, pace, heard)
+                            crew.with { mut c => c.active.retain { name => name != route.name } }
+                        }
+                        if running.fetch_sub(1, .AcqRel) == 1 { quiet.notify_all() }
+                    })
+                }
+                if std.sys.Signals.wait(signals, .Some(500_000_000))?.is_some() { break }
+            }
             .None
         } catch {
             e => .Some(e)
         }
         let asked = !ended.load(.Acquire)
         std.tasks.scope_token().cancel()
+        if running.fetch_sub(1, .AcqRel) == 1 { quiet.notify_all() }
         if !quiet.wait_timeout(GRACE_NS) {
             // Without a word, because that may be what held it up.
             std.sys.Process.exit(if asked && trouble.is_none() { 0 } else { 1 })
@@ -364,21 +389,26 @@ priv fn serve_until_stopped(node: Shared<Mutex<hakop2p.Node>>, home: str, routes
     !ended.load(.Acquire)
 }
 
-/// `brief` tells nothing about calls that went well, other trouble only once in a row, and at most one stranger
-/// a minute. A new key costs a stranger nothing, so telling each one would let them fill the log.
-priv fn serve_for_ever(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<Vec<Heard>>, brief: bool)
+/// Beside contacts it tells nothing about calls that went well, other trouble only once in a row, and at most one
+/// stranger a minute. A new key costs a stranger nothing, so telling each one would let them fill the log.
+///
+/// With `Found` it goes on after the pairings could not be read, because nobody is there to start it again. Whoever
+/// called meanwhile was cut off.
+priv fn serve_for_ever(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<Vec<Heard>>, whom: Whom)
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let last = ""
+    let (brief, last) = (!(whom is .Nobody), "")
     let stranger_told: Option<u64> = .None
     while !std.tasks.scope_cancelled() {
         let served = try {
             hakop2p.serve_next(node, home, 1_000_000_000)?
         } catch {
             hako.Problem { text, .. } => {
+                if whom is .Found && wait_for_pairings(node, home) { continue }
                 complain(text)
                 return
             }
             std.sys.IoError { kind, .. } => {
+                if whom is .Found && wait_for_pairings(node, home) { continue }
                 if !std.tasks.scope_cancelled() { complain(kind.message()) }
                 return
             }
@@ -400,6 +430,13 @@ priv fn serve_for_ever(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mute
             last = ""
         }
     }
+}
+
+/// Waits a second if the pairings cannot be read. Answers false if something else is wrong.
+priv fn wait_for_pairings(node: Shared<Mutex<hakop2p.Node>>, home: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !(paired_now(node, home) is .Unreadable { .. }) { return false }
+    std.sys.Clock.sleep(std.time.millis(1_000))
+    true
 }
 
 priv fn name_of(home: str, who: hako.Identity) -> str needs { minip2p.Native, std.sys.Fs } {

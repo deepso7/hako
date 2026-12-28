@@ -13,7 +13,9 @@ pub struct Served {
 /// caller is served at a time, and it ends a conversation in which nothing moves for 30 seconds.
 ///
 /// A device that is not paired is cut off as soon as this node looks: while it waits here, and also during a
-/// conversation or a `sync_with`. Nothing it said is looked at. What a paired one may do is up to its pairing.
+/// conversation, a `sync_with` or a `sync_found`. Nothing it said is looked at. What a paired one may do is up to its pairing.
+///
+/// On a node that has to move to another address it answers `.None` early, until `follow_lan` has moved it.
 pub fn serve_next(node: Shared<Mutex<Node>>, home: str, wait_ns: u64) -> Option<Served>
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, hako.Problem } {
@@ -24,13 +26,26 @@ priv fn serve_within(node: Shared<Mutex<Node>>, home: str, wait_ns: u64, patienc
     needs { minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, hako.Problem } {
     let since = std.sys.Clock.now()
+    if !enter(node) {
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(wait_ns, HOLD_NS)))
+        return .None
+    }
+    defer leave(node)
     let mine = node_identity(node)
     while true {
         check_fresh(node, home)?
         let .Some(key) = node.with_mutex({ mut n => next_call(mut n.talks) }) else {
             // Only when no paired device waits, so that strangers do not keep it waiting.
             if node.with_mutex({ mut n => n.refused.try_remove(0) }) is .Some(who) { return .Some(refused(who)) }
-            if !pause(node, since, wait_ns)? { return .None }
+            try {
+                if !pause(node, since, wait_ns)? { return .None }
+            } catch {
+                e => {
+                    // The node has to move first.
+                    if node.with_mutex({ mut n => is_stale(n) }) { return .None }
+                    fail e
+                }
+            }
             continue
         }
         // Does nothing after a goodbye.
@@ -41,6 +56,7 @@ priv fn serve_within(node: Shared<Mutex<Node>>, home: str, wait_ns: u64, patienc
             refuse(node, key.conn, who)
             continue
         }
+        node.with_mutex { mut n => note_verified(mut n, key.conn) }
         let problem: Option<hako.Problem> = provide { Answering(node, home, key, patience_ns) } {
             try {
                 hako.serve_peer(home, mine, who)?

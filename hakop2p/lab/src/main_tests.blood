@@ -1,0 +1,32 @@
+namespace hakop2p.lab
+
+// What keeps the lab from sending anything on a real network. The rest runs only in its container.
+
+priv fn link(name: str, ip: str) -> hakop2p.Link { hakop2p.Link { name: name.clone(), ip: ip.clone(), prefix: 24, real: true } }
+
+test "the lab runs only beside its own pretended interfaces" {
+    assert is_pretended(PRETENDED)
+    assert !is_pretended([]) && !is_pretended(["lo"]) && !is_pretended(["docker0", "eth0", "lo", "wlan0"])
+    let one_more: Vec<str> = []
+    for n in PRETENDED { one_more.push(n.clone()) }
+    one_more.push("lo")
+    assert !is_pretended(one_more)
+}
+
+test "claims are forged only on a made-up device, from its own address" {
+    let names = ["lo", "eth0", "wan0", "docker0", "vpn0", "wwan0"]
+    let links = [link("eth0", "10.77.0.4"), link("wan0", "203.0.113.4")]
+    assert is_device(names, links, "10.77.0.4")
+    // Another address, another interface, and one with a real name beside the others.
+    assert !is_device(names, links, "10.77.0.5") && !is_device(names, links, "203.0.113.4") && !is_device(names, [], "10.77.0.4")
+    assert !is_device(names, [link("eth0", "192.168.1.4")], "192.168.1.4")
+    assert !is_device(["lo", "eth0", "enp3s0"], links, "10.77.0.4")
+}
+
+test "this machine is not the lab" {
+    provide { std.sys.Host } {
+        // Linux says otherwise, and macOS says nothing.
+        let refused: Option<()> = try { check_pretended()? }
+        assert refused.is_none()
+    }
+}

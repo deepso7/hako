@@ -70,10 +70,15 @@ priv fn open_key(path: str) -> (std.os.Fd, Vec<u8>) needs { std.sys.Fs } fails {
     if st.mode % 64 != 0 {
         fail hako.Problem { code: .NotAllowed, text: "others may read or change the key at $path, so it is not used" }
     }
+    (move fd, read_seed(fd, path)?)
+}
+
+/// Reads the key again from its open file `fd`.
+priv fn read_seed(fd: std.os.Fd, path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
     let seed = std.sys.Fs.read_exact_at(fd, 0, minip2p.SEED_BYTES)?
     let sum = std.sys.Fs.read_exact_at(fd, minip2p.SEED_BYTES, 32)?
     if !std.bytes.eq(sum, std.crypto.sha256(seed)) { fail damaged(path) }
-    (move fd, move seed)
+    seed
 }
 
 priv fn damaged(path: str) -> hako.Problem {

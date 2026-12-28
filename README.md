@@ -5,7 +5,7 @@ Send a file to another of your machines, and get the result back tied to the fil
 Hako works in three ways:
 
 - **Between machines over SSH,** with the `hako` command, and with `hakod` to sync by itself.
-- **Between paired devices on a private network, without SSH,** with the optional, experimental [`hakop2p`](hakop2p/README.md) package.
+- **Between paired devices on a private network, without SSH,** with the optional, experimental [`hakop2p`](hakop2p/README.md) package. They can find each other on a local network by themselves.
 - **Between two folders on one machine,** which is an easy way to try it.
 
 It is written in [Blood](https://github.com/anomalyco/blood) 0.0.25, which is pre-alpha, so use it with files you can afford to lose.
