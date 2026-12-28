@@ -152,7 +152,7 @@ priv fn pair_confirmed(home: str, mine: hako.Identity, card: hako.Card, terms: T
 priv fn check_own(home: str, device: hako.Device, mine: hako.Identity, name: str)
     needs { minip2p.Native, std.sys.Fs } fails { hako.Problem } {
     let kept = "Nothing was taken back, and a program that still runs with the old key can go on using the pairing"
-    let how = "Stop such programs and see to it that this device has the right key. Then \"hako-paired pair\" with the card, ID and key of $name saves it for the key that is there, in place of this one"
+    let how = "Stop such programs and see to it that this device has the right key. Look at the pairing with \"hako devices\", and at all that is kept with \"hako\", which can show items for $name under an earlier name. Only if you still want it, \"hako-paired pair\" puts a pairing for the key that is there in place of this one. It allows only what you give it with --allow then, and nothing without that"
     let trouble = try {
         if hakop2p.identity_at(key_path(home))?.key != mine.key {
             "$name was saved, but for a key that this device had before. $kept. $how"

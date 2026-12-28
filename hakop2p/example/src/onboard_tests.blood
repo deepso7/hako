@@ -321,6 +321,12 @@ test "a key or ID that changes while a pairing is saved is told, and what anothe
                     }
                     if said.is_empty() { assert went.is_empty() } else { assert went.contains("box was saved, but") && went.contains(said) }
                     assert !went.contains("peer remove") && (said.is_empty() || went.contains("Nothing was taken back"))
+                    if went.contains("old key") {
+                        // First to look, then to decide, and what the replacement allows has to be said anew.
+                        let steps = went.split("\"hako devices\"")
+                        assert steps.len() == 2 && !steps[0].contains("hako-paired pair") && steps[1].contains("kept with \"hako\"")
+                        assert steps[1].contains("Only if you still want it") && steps[1].contains("in place of this one") && steps[1].contains("--allow")
+                    }
                     let now = std.text.from_utf8_lossy(std.sys.Fs.read("${desk.home}/pairs/box.json")?)
                     if what.contains("other pairing") { assert now == theirs } else { assert now.contains(desk.key) && now.contains(r#""accept":true"#) }
                     if what.is_empty() {
