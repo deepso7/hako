@@ -846,15 +846,17 @@ test "a lost receipt for a paired file is settled by a retry, and never by anoth
     }
 }
 
-/// Runs another whole contact of the same two devices once `/a` has seen that the reply at `path` is not there yet.
-layer OtherSyncBeforeGet(move path: str): std.sys.Fs
+/// Runs another whole contact of the same two devices once `/a` has seen that a reply is not there yet. If the box
+/// `loses` it, its own copy of that reply is gone after that.
+layer OtherSyncBeforeGet(loses: bool): std.sys.Fs
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let looks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 
     fn exists(p: str) -> bool fails { std.sys.IoError } {
         let there = std.sys.Fs.exists(p)?
-        if p == path && looks.fetch_add(1, .Relaxed) == 0 {
+        if p.starts_with("/a/in/") && looks.fetch_add(1, .Relaxed) == 0 {
             try { let _ = meet("/a", "a", "/b", "b")? } catch { Problem { text, .. } => fail std.sys.io(.Invalid, text) }
+            if loses { std.sys.Fs.remove_tree(p.replace("/a/in/", "/b/pinned/"))? }
         }
         there
     }
@@ -879,7 +881,7 @@ test "a reply that another sync collected meanwhile is already here, and a lost 
         let sent = save_for_guest("/a", ends("a", "b"), "/f")?.item
         let _ = meet("/a", "a", "/b", "b")?
         let reply = save_reply("/b", sent.id, "/f")?.item
-        let r = provide { OtherSyncBeforeGet("/a/in/${reply.id}") } { meet("/a", "a", "/b", "b")? }
+        let r = provide { OtherSyncBeforeGet(false) } { meet("/a", "a", "/b", "b")? }
         assert r.peers[0].outcome is .Finished && r.replies.len() == 1
         assert r.replies[0].outcome is .AlreadyHere { item, original } && item.id == reply.id && original.id == sent.id
         assert count_whole("/a", .In)? == 1 && item_state("/b", reply)? is .Delivered
@@ -890,6 +892,55 @@ test "a reply that another sync collected meanwhile is already here, and a lost 
         assert again.replies.len() == 1 && again.replies[0].outcome is .AlreadyHere { .. }
         assert item_state("/b", reply)? is .Delivered && meet("/a", "a", "/b", "b")?.replies.is_empty()
     }
+}
+
+test "a reply that is here and gone from the box does not end the contact before the next one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        pair_both()?
+        put_text("/f", "content")?
+        let sent = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        let _ = meet("/a", "a", "/b", "b")?
+        for _ in 0..2 { let _ = save_reply("/b", sent.id, "/f")? }
+        // The other contact collects both. This one is refused the first, and confirms the second once more.
+        let r = provide { OtherSyncBeforeGet(true) } { meet("/a", "a", "/b", "b")? }
+        assert r.peers[0].outcome is .Finished && r.replies.len() == 2
+        assert r.replies.all({ x => x.outcome is .AlreadyHere { .. } }) && count_whole("/a", .In)? == 2
+    }
+}
+
+test "a reply that is here and refused is confirmed by the next contact if it still has to be" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        pair_both()?
+        put_text("/f", "content")?
+        let sent = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        let _ = meet("/a", "a", "/b", "b")?
+        let reply = save_reply("/b", sent.id, "/f")?.item
+        // The box fails to open its copy while its confirmation from the other contact is lost.
+        let receipt = "${sent_dir("/b", reply.id)?}/receipt.json"
+        let r = provide { OtherSyncBeforeGet(false), LosesReceipt(receipt.clone(), item_file("/b", .Pinned, reply)) } {
+            meet("/a", "a", "/b", "b")?
+        }
+        assert r.peers[0].outcome is .Finished && r.replies.len() == 1 && r.replies[0].outcome is .AlreadyHere { .. }
+        assert item_state("/b", reply)? is .Waiting { .. }
+        let next = meet("/a", "a", "/b", "b")?
+        assert next.replies.len() == 1 && next.replies[0].outcome is .AlreadyHere { .. }
+        assert item_state("/b", reply)? is .Delivered && meet("/a", "a", "/b", "b")?.replies.is_empty()
+    }
+}
+
+/// Removes `receipt` the second time that it is looked for with something in it, and fails to open `file` after that.
+layer LosesReceipt(move receipt: str, move file: str): std.sys.Fs needs { std.sys.Fs } {
+    let lost: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == receipt && std.sys.Fs.exists(receipt)? {
+            std.sys.Fs.remove(receipt)?
+            let _ = lost.fetch_add(1, .Relaxed)
+        }
+        if path == file && lost.load(.Relaxed) > 0 { fail std.sys.io(.Other { code: 5 }, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
 }
 
 test "a reply that is refused and not here has failed, and is not confirmed" {
@@ -909,16 +960,34 @@ test "a reply that is refused and not here has failed, and is not confirmed" {
     }
 }
 
-test "collecting several replies lists what this device sent once, on a disk that ignores case too" {
+/// Once `/a` has saved a reply, gives the folders of all that it sent for a key another spelling.
+layer RespelledAfterFirst: std.sys.Fs needs { std.sys.Fs } {
+    let saved: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(from, to)?
+        if !to.starts_with("/a/in/") || saved.fetch_add(1, .Relaxed) > 0 { return }
+        for e in std.sys.Fs.list("/a/pinned")? {
+            std.sys.Fs.rename("/a/pinned/${e.name}", "/moving")?
+            std.sys.Fs.rename("/moving", "/a/pinned/${std.text.ascii_upper_str(e.name)}")?
+        }
+    }
+    ..
+}
+
+test "what a reply answers is looked up afresh for each one, on a disk that ignores case too" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         pair_both()?
         put_text("/f", "content")?
-        let sent = [save_for_guest("/a", ends("a", "b"), "/f")?.item.id.clone() for _ in 0..4]
+        let sent = [save_for_guest("/a", ends("a", "b"), "/f")?.item.id.clone() for _ in 0..3]
         let _ = meet("/a", "a", "/b", "b")?
         for id in sent { let _ = save_reply("/b", id, "/f")? }
-        // Before and after the contact for what is to be sent or damaged, and once for all four originals.
-        let r = provide { CaselessFs, FewLists("/a/pinned", 3) } { meet("/a", "a", "/b", "b")? }
-        assert r.peers[0].outcome is .Finished && r.replies.len() == 4
-        assert !r.replies.any { x => !(x.outcome is .Received { .. }) }
+        let r = provide { CaselessFs, RespelledAfterFirst } { meet("/a", "a", "/b", "b")? }
+        assert r.peers[0].outcome is .Finished && r.replies.len() == 3
+        assert r.replies[0].outcome is .Received { .. }
+        assert r.replies[1].outcome is .Failed { .. } && r.replies[2].outcome is .Failed { .. }
+        assert list_entries("/a", .In)?.entries.len() == 1
+        // The other two are not confirmed, and still offered.
+        assert list_held("/b", open_home("/a")?.id)?.len() == 2
     }
 }

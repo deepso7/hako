@@ -111,7 +111,8 @@ pub fn change_allowed(home: str, was: Pairing, to: Allowed, replies: [str])
 /// or use `remove_peer`.
 ///
 /// Fails with `NotEnrolled` if there is none, and then none comes back after a power cut either. After a disk
-/// error call it again until it succeeds or says that. Contact under way ends as after `remove_peer`.
+/// error call it again with the same `was` until it succeeds or says that. Do not look the name up again for it:
+/// what is there by then can be another pairing, which the user did not mean to end. Contact under way ends as after `remove_peer`.
 pub fn end_pairing(home: str, name: str, was: Option<Pairing>)
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     drop_pairing(home, name, was)?

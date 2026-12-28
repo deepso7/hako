@@ -902,3 +902,56 @@ test "after any disk error up to the last write a grant is whole or absent, and 
         }
     }
 }
+
+/// Fails to flush the folder `dir`.
+layer Unflushable(move dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if path.display_safe() == dir { fail std.sys.io(.Other { code: 5 }, dir) }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    ..
+}
+
+test "letting a device collect relies on the receipts of replies only, and pairing on all of them" {
+    for reply in [false, true] {
+        for stored in [true, false] {
+            // A refused reply is not settled, so its receipt is not relied on.
+            if reply && !stored { continue }
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+                let was = box_pairing()?
+                let id = if reply { keep_reply()? } else { ITEM.clone() }
+                if reply { save_receipt("/desk", ITEM, true, "")? }
+                save_receipt("/desk", id, stored, "no")?
+                let before = pairs_now()?
+                provide { Unflushable("/desk/out/$id") } {
+                    let changed: Option<Option<Code>> = try change_code(was, true, true)
+                    assert (changed is .Some(.None)) == !reply && (pairs_now()? == before) == reply
+                    // Taking back never flushes them.
+                    let now = Pairing { collect: !reply, ..was.clone() }
+                    assert change_code(now, false, false)?.is_none()
+                    remove_peer("/desk", "box")?
+                    let paired: Option<Option<Code>> = try new_code("box", [])
+                    assert paired.is_none() && pairing_names("/desk")?.is_empty()
+                }
+                assert new_code("box", [])?.is_none()
+            }
+        }
+    }
+    // A file that cannot be read could be a reply, so it still stops both.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let was = box_pairing()?
+        put_text("/desk/out/$ITEM/item.json", "{")?
+        assert change_code(was, true, true)? is .Some(.Damaged)
+    }
+}
+
+test "ending a pairing again after a disk error never ends another one made meanwhile" {
+    provide { std.sys.MemFs } {
+        let was = box_pairing()?
+        let failed: Option<Option<Code>> = provide { Unflushable("/desk/pairs") } { try end_code("box", .Some(was.clone())) }
+        assert failed.is_none() && pairing_names("/desk")?.is_empty()
+        pair_box(OWN_KEY, BOX, OTHER_KEY, "box", true)?
+        let other = pairs_now()?
+        assert end_code("box", .Some(was))? is .Some(.Conflict) && pairs_now()? == other
+    }
+}

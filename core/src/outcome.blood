@@ -72,7 +72,8 @@ pub struct ReplyReport {
 pub enum ReplyOutcome {
     /// Saved here at `path`. If contact was then lost, the peer does not know yet.
     Received { item: Item, original: Item, path: str }
-    /// It was here before, and now the peer knows.
+    /// It was here before. The peer knows that now, or the next sync tells it: if another sync saved the reply while
+    /// this one was asking for it, the peer can refuse it, and nothing is confirmed then.
     AlreadyHere { item: Item, original: Item }
     /// Listed for as long as the peer offers it. `path` is where the peer says it keeps the file, or
     /// empty. It is not checked, so make it `printable` before showing it.
