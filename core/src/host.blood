@@ -57,6 +57,8 @@ pub fn pair(home: str, mine: Identity, card: Card, consent: Consent)
 /// that cannot be read is `Damaged`, as for `count_held`. `card` is what they confirmed, so do not read it
 /// anew after that.
 ///
+/// It does not notice if the device was enrolled meanwhile, or is not any more. `pair_as_seen` does.
+///
 /// It compares what is there, not what happened: a device that was paired and removed again since the user
 /// looked is not paired, so this pairs it. After a disk error the pairing may be there and count already. Look
 /// again, and then either `remove_peer` or save the same once more with `change_allowed`.
@@ -68,6 +70,35 @@ pub fn pair(home: str, mine: Identity, card: Card, consent: Consent)
 pub fn pair_new(home: str, mine: Identity, card: Card, consent: Consent, held: [str])
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     save_new_pairing(home, mine, card, consent, held)?
+}
+
+/// What is here for the device on `card`, which would be paired as `name`: show all of it to the user before
+/// `pair_as_seen`. Changes nothing, and does not take the card for confirmed. Fails as `pair_as_seen` would, so that
+/// no user is asked in vain: with `Conflict` if the name, ID or key is paired already or belongs to another device,
+/// and with `Damaged` if an enrolment, a pairing or an item cannot be read.
+pub fn look_before_pairing(home: str, mine: Identity, card: Card, name: str) -> BeforePairing
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    look_first(home, mine, card, name)?
+}
+
+/// As `pair_new`, and only if everything in `seen` is still so: the ID of this folder, how the device is enrolled or
+/// that it is not, and the held items. `seen` is what `look_before_pairing` answered for this card and name, and what
+/// the user saw. If anything differs, it fails with `Conflict` and changes nothing, so look again and ask again.
+/// Changes of other devices do not matter, as long as their records can be read and do not contradict this one.
+///
+/// All of it is compared under the lock that the pairing is saved under. As with `pair_new`, it compares what is
+/// there, not what happened: an enrolment that was removed and made again just as before is the same.
+///
+/// **It cannot tell whether `mine` is still this device's key,** because only the transport knows that. If the key
+/// can be replaced while the user is asked, read it again right before and right after this call. If it differs
+/// after it, do not report success: end the pairing with `end_pairing`, and ask again. Never take a pairing with an
+/// earlier key for harmless. A program that started before the key was replaced still proves the old one, and the
+/// device can get in there with what this pairing allows, until the pairing is ended or that program stops.
+///
+/// After a disk error do as after `pair_new`.
+pub fn pair_as_seen(home: str, mine: Identity, card: Card, consent: Consent, seen: BeforePairing)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    save_as_seen(home, mine, card, consent, seen)?
 }
 
 /// As `pair`, only if at that moment the items held for the device are exactly those with the IDs `held`, from
