@@ -63,7 +63,7 @@ hako-paired serve --listen /ip4/192.168.1.20/udp/4001/quic-v1
 hako-paired send report.pdf --to box --at /ip4/192.168.1.20/udp/4001/quic-v1 --listen /ip4/192.168.1.10/udp/0/quic-v1
 ```
 
-`hako back ID FILE` on the box saves a reply, and `hako-paired sync box --at … --listen …` on the desk collects it. `hako peer remove desk` ends a pairing.
+`hako back ID FILE` on the box saves a reply, and `hako-paired sync box --at … --listen …` on the desk collects it. `hako devices` lists the pairings with their keys and what each allows, and `hako peer remove desk` ends one.
 
 ### Leave it running
 

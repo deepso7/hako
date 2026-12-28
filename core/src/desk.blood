@@ -679,8 +679,7 @@ priv fn contact_paired(home: str, guest: Guest, address: str) -> SyncReport
     let paired = admit(home, guest)?
     check_other(device, paired.id)?
     let transport = paired.identity.transport.clone()
-    // Hako reaches these two itself, and neither proves a key to it.
-    if transport == "local" || transport == "ssh" || !is_other_address(address) {
+    if is_built_in(transport) || !is_other_address(address) {
         fail Problem { text: "the way to reach ${paired.name} is not valid" }
     }
     let route = enrolled_as(home, paired)?

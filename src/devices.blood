@@ -1,0 +1,99 @@
+namespace hako
+
+// `hako devices`. It contacts nobody, so it never says that a device is there or off. It
+// knows no key of this device either, so it never says that a pairing counts.
+
+priv fn devices(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let all = list_devices(home, .None)?
+    // The list is all that this command does, so unlike `say` it fails if it cannot be printed.
+    try {
+        std.sys.Stdio.write_out("${std.text.join(describe_devices(all), "\n")}\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { text: "could not print the list: ${kind.message()}" }
+    }
+    for f in all.unlisted {
+        complain("cannot list the ${if f.paired { "pairings" } else { "enrolments" }}, so devices may be missing: ${f.reason}")
+    }
+    for r in all.unusable {
+        complain("cannot use the ${if r.paired { "pairing" } else { "enrolment" }} of ${r.name}: ${r.reason}")
+    }
+    let bad = all.known.any { d => !d.clashes.is_empty() || (d.enrolled.is_some() && d.reach is .Invalid { .. }) }
+    if all.unusable.is_empty() && all.unlisted.is_empty() && !bad { 0 } else { 1 }
+}
+
+priv fn describe_devices(all: Devices) -> Vec<str> {
+    let out = ["${all.mine.name}  ID ${all.mine.id}  this device"]
+    for d in all.known {
+        out.push("${d.name}  ID ${d.id}")
+        let mine = "this device may ${both(d.may_send, "send files", d.may_collect, "collect replies")}"
+        if d.enrolled is .Some(p) {
+            let place = "  enrolled ${place_text(p)}"
+            match d.reach {
+                .BuiltIn => {
+                    out.push("$place; ${presence_text(d.enrolled_presence)}")
+                    out.push("  $mine")
+                }
+                .Custom => {
+                    out.push("$place; ${presence_text(d.enrolled_presence)}")
+                    out.push("  only a program with that transport can reach it there, not hako or hakod")
+                    out.push("  with such a program, $mine")
+                }
+                .Invalid(reason) => {
+                    out.push("$place; cannot be used: ${printable(reason)}")
+                    if d.paired.is_none() { out.push("  $mine") }
+                }
+            }
+        }
+        if d.paired is .Some(p) {
+            out.push("  paired by its ${p.identity.transport} key ${p.identity.key}; ${presence_text(d.paired_presence)}")
+            out.push("  paired with this device's key ${p.mine.key}; ${standing_text(d.standing)}")
+            let given = if d.standing == .Unchecked { "if it is, " } else { "" }
+            if d.enrolled.is_none() || d.reach is .Invalid { .. } { out.push("  $given$mine") }
+            let counts = d.standing == .Unchecked || d.standing == .Current
+            out.push("  ${given}it may ${both(counts && p.accept, "send files", counts && p.collect, "collect replies")} here")
+        }
+        for c in d.clashes { out.push("  conflict: ${clash_text(c)}") }
+    }
+    out
+}
+
+priv fn place_text(p: Peer) -> str {
+    let address = printable(p.address)
+    match p.transport {
+        "local" => "at $address"
+        "ssh" => if p.remote_dir.is_empty() { "over SSH at $address" } else { "over SSH at $address in ${printable(p.remote_dir)}" }
+        _ => "over ${printable(p.transport)} at $address"
+    }
+}
+
+priv fn presence_text(p: Presence) -> str {
+    match p {
+        .Unknown => "presence unknown"
+        .Reached(ago_ns) => "last reached ${ago_ns / 1_000_000_000} s ago"
+        .Offline => "offline at the last try"
+    }
+}
+
+priv fn standing_text(s: Standing) -> str {
+    match s {
+        .Unchecked => "not checked whether that is still its key"
+        .Current => "that is its key"
+        .OldKey => "that is not its key any more, so pair again"
+        .Refused => "the pairing does not count"
+    }
+}
+
+priv fn both(first: bool, a: str, second: bool, b: str) -> str {
+    if first && second { "$a and $b" } else if first { "only $a" } else if second { "only $b" } else { "not $a or $b" }
+}
+
+priv fn clash_text(c: Clash) -> str {
+    match c {
+        .Name => "another entry has the same name, or one that differs only in case"
+        .Id => "the same ID is here under another name"
+        .Key => "another pairing has the same key, so neither counts"
+        .Role => "its key and one that is recorded as this device's own are the same in two pairings"
+        .Own => "this is this device's own ID"
+        .Ends => "the two keys of the pairing are the same or not from the same transport, so it does not count"
+    }
+}

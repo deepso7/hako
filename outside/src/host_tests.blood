@@ -109,6 +109,16 @@ test "a host lets in only the device it paired, for what it allowed, until it is
             let back = call_host(a, "KeyA", "KeyB", "${hello_line(host_id)}${hako.to_line(hako.Ask { op: "list" })}")?
             assert back.code.is_none() && back.heard.contains(r#""op":"refused""#)
 
+            // One list has both ways to reach `b`, and what this host learns about one says nothing about the other.
+            let all = hako.list_devices(a, .Some(link_key("KeyA")))?
+            assert all.mine.id == id && all.known.len() == 1 && all.unusable.is_empty()
+            assert all.known[0].enrolled.is_some() && all.known[0].paired.is_some()
+            assert all.known[0].standing == .Current && all.known[0].reach is .Custom && all.known[0].may_send
+            assert !all.note_paired(link_key("KeyA"), link_key("KeyC"), .Offline)
+            assert all.note_paired(link_key("KeyA"), link_key("KeyB"), .Reached { ago_ns: 0 })
+            assert all.known[0].paired_presence is .Reached { .. } && all.known[0].enrolled_presence is .Unknown
+            assert all.note_enrolled(hako.find_peer(a, "b")?, .Offline) && all.known[0].enrolled_presence is .Offline
+
             hako.remove_peer(b, "a")?
             let gone = call_host(b, "KeyB", "KeyA", "${hello_line(id)}$ack")?
             assert gone.heard == "" && gone.code is .Some(.NotEnrolled)

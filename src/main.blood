@@ -15,6 +15,8 @@ pub enum Hako {
         /// What other machines call this one
         name: str
     }
+    /// Lists this device and those it knows, with what is allowed. Contacts nobody
+    Devices
     /// Enrols or removes another machine
     Peer { action: PeerCommand }
     /// Saves a copy of a file and delivers it
@@ -107,6 +109,7 @@ priv fn run(command: Hako) -> u8
             say("ID ${device.id}")
             0
         }
+        .Devices => devices(home)?,
         .Peer(.Add { name, local, ssh, remote_dir, allow }) => peer_add(home, name, local, ssh, remote_dir, allow)?,
         .Peer(.Remove(name)) => {
             let _ = open_home(home)?
