@@ -83,9 +83,15 @@ pub fn pair_new(home: str, mine: Identity, card: Card, consent: Consent, held: [
 /// A conversation under way notices at its next request. A pairing with an earlier key of this device
 /// can be changed too, and still does not count.
 ///
-/// Otherwise it reads only this one pairing, so damage elsewhere never keeps a permission from being taken back. After a
-/// disk error the change is there whole or not at all, but a power cut may still undo it. Look again and
-/// repeat the call with what is there now, even if that already is what you wanted.
+/// Allowing anything that was not allowed, also while the other permission is taken back, needs every enrolment and
+/// pairing to be readable and none to contradict this one, as `pair` does. Otherwise it fails with `Damaged`,
+/// `Conflict` or `NotAllowed`, and nothing is changed.
+///
+/// Taking a permission back, or saving the same once more, reads only this one pairing. So nothing elsewhere ever
+/// prevents that, but do it in a call that allows nothing new.
+///
+/// After a disk error the change is there whole or not at all, but a power cut may still undo it. Look again and repeat
+/// the call with what is there now, even if that already is what you wanted.
 pub fn change_allowed(home: str, was: Pairing, to: Allowed, replies: [str])
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     save_allowed(home, was, to, replies)?

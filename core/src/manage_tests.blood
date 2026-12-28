@@ -28,6 +28,19 @@ priv enum Meanwhile {
     ReplySaved
     /// The damaged pairing of the box was repaired.
     PairingRepaired
+    /// A folder was restored or edited: records that cannot be read, or that contradict the pairing of the box.
+    PeerDamaged
+    BoxPeerDamaged
+    OtherPairingDamaged
+    PeerOtherId
+    PeerSameId
+    PairingSameId
+    PairingSameKey
+    /// The box's key is this device's own in another pairing, or the other way round.
+    PairingKeyIsOurs
+    PairingKeyIsTheirs
+    /// Another device enrolled and one paired, with nothing in common with the box.
+    Neighbours
 }
 
 priv fn pair_box(mine: str, id: str, key: str, name: str, accept: bool)
@@ -55,6 +68,19 @@ priv fn do_meanwhile(what: Meanwhile)
         }
         .ReplySaved => { let _ = keep_reply()? }
         .PairingRepaired => pair_repaired()?,
+        .PeerDamaged => put_text("/desk/peers/far.json", "{")?,
+        .BoxPeerDamaged => put_text("/desk/peers/box.json", "{")?,
+        .OtherPairingDamaged => put_text("/desk/pairs/far.json", "{")?,
+        .PeerOtherId => put_peer(known_as("box", REPLY))?,
+        .PeerSameId => put_peer(known_as("attic", BOX))?,
+        .PairingSameId => put_pairing("attic", BOX, OTHER_KEY)?,
+        .PairingSameKey => put_pairing("attic", REPLY, KEY)?,
+        .PairingKeyIsOurs => put_raw(Pairing { mine: identity_of(KEY), ..far_pairing() })?,
+        .PairingKeyIsTheirs => put_raw(Pairing { identity: identity_of(OWN_KEY), mine: identity_of("NewKey"), ..far_pairing() })?,
+        .Neighbours => {
+            put_peer(known_as("shed", ITEM))?
+            put_raw(far_pairing())?
+        }
         .ItemDamaged => put_text("/desk/out/$ITEM/item.json", "{")?,
         .DamagedItemSaved => {
             save_item()?
@@ -752,5 +778,127 @@ test "a pairing record that is too long to be read is only removed with the whol
         while broken.len() < MAX_RECORD { broken.push(" ") }
         put_text("/desk/pairs/box.json", broken)?
         assert end_code("box", .None)?.is_none()
+    }
+}
+
+priv fn far_pairing() -> Pairing {
+    Pairing { v: LAYOUT, name: "far", id: REPLY, identity: identity_of(OTHER_KEY), mine: identity_of(OWN_KEY) }
+}
+
+/// Writes a pairing as it is, as a restored backup would.
+priv fn put_raw(p: Pairing) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_text("/desk/pairs/${p.name}.json", std.json.encode(p))?
+}
+
+test "allowing more fails beside records that are damaged or contradict it, and taking back never does" {
+    for (what, want) in [
+        (Meanwhile.PeerDamaged, Option<Code>.Some(.Damaged)), (.BoxPeerDamaged, .Some(.Damaged)),
+        (.OtherPairingDamaged, .Some(.Damaged)), (.PeerOtherId, .Some(.Conflict)), (.PeerSameId, .Some(.Conflict)),
+        (.PairingSameId, .Some(.Conflict)), (.PairingSameKey, .Some(.Conflict)), (.PairingKeyIsOurs, .Some(.Conflict)),
+        (.PairingKeyIsTheirs, .Some(.Conflict)), (.Neighbours, .None),
+    ] {
+        // From what is allowed to what should be. The last two allow one thing and take the other back.
+        for (from, to) in [
+            ((false, false), (true, false)), ((false, false), (false, true)), ((false, false), (true, true)),
+            ((false, true), (true, true)), ((true, false), (true, true)), ((true, false), (false, true)),
+            ((false, true), (true, false)),
+        ] {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+                let _ = box_pairing()?
+                let was = Pairing {
+                    id: BOX, name: "box", identity: identity_of(KEY), accept: from.0, collect: from.1, ..far_pairing()
+                }
+                put_raw(was)?
+                let before = std.sys.Fs.read_text("/desk/pairs/box.json")?
+                assert provide { JustBeforeLock(what) } { change_code(was, to.0, to.1)? } == want
+                let now = std.sys.Fs.read_text("/desk/pairs/box.json")?
+                assert (now == before) == want.is_some()
+                if want.is_none() { continue }
+
+                // Saving the same again and taking everything back do not depend on the other records.
+                let rest = rest_now("/desk/peers")?
+                assert change_code(was, from.0, from.1)?.is_none() && std.sys.Fs.read_text("/desk/pairs/box.json")? == before
+                assert change_code(was, false, false)?.is_none()
+                assert read_pairing("/desk", "box")? is .Some(p) && !p.accept && !p.collect
+                assert end_code("box", .Some(was))?.is_none() && rest_now("/desk/peers")? == rest
+            }
+        }
+    }
+}
+
+test "a pairing that contradicts itself or is with this very device is allowed nothing more" {
+    let good = Pairing { id: BOX, name: "box", identity: identity_of(KEY), ..far_pairing() }
+    let other = Identity { transport: "example.other", key: KEY }
+    for p in [
+        Pairing { id: DESK, ..good.clone() }, Pairing { identity: identity_of(OWN_KEY), ..good.clone() },
+        Pairing { identity: other, ..good.clone() },
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = box_pairing()?
+            put_raw(Pairing { accept: true, ..p.clone() })?
+            let .Some(was) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is gone" } }
+            for accept in [true, false] { assert change_code(was, accept, true)? is .Some(.NotAllowed) }
+            assert change_code(was, false, false)?.is_none()
+            let none = Pairing { accept: false, ..was.clone() }
+            assert change_code(none, true, false)? is .Some(.NotAllowed) && change_code(none, false, false)?.is_none()
+        }
+    }
+}
+
+test "a pairing with an earlier key can be allowed more, and still does not count" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let was = box_pairing()?
+        pair_box("NewKey", REPLY, OTHER_KEY, "far", true)?
+        assert change_code(was, true, true)?.is_none()
+        let mine = Option<Identity>.Some(identity_of("NewKey"))
+        let all = list_devices("/desk", mine)?
+        assert all.known.len() == 2 && known(all, "box", BOX)?.standing == .OldKey
+    }
+}
+
+test "after any disk error up to the last write a grant is whole or absent, and one that is repeated stays" {
+    for kind in ["write", "folder", "read"] {
+        for (accept, collect) in [(true, true), (false, true)] {
+            let at: u64 = 0
+            let failures: u64 = 0
+            let passes: u64 = 0
+            // Counted from when the disk was made, so the first ones do not reach the change.
+            while failures == 0 || passes < 3 {
+                at += 1
+                assert at < 400
+                for seed in 0..4 {
+                    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+                        seed_box()?
+                        upgrade_home("/box")?
+                        let far = Card { id: REPLY, identity: identity_of(OTHER_KEY), ..box_card() }
+                        save_pairing("/box", identity_of(OWN_KEY), far, agree("far", far))?
+                        save_peer("/box", known_as("shed", ITEM))?
+                        let card = Card { id: DESK, ..box_card() }
+                        save_pairing("/box", identity_of(OWN_KEY), card, Consent { accept: true, ..agree("desk", card) })?
+                        let .Some(was) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is not paired" } }
+                        std.sim.Disk.faults(match kind {
+                            "write" => std.sim.SimFsFaults { eio_at: at, space: 0 }
+                            "folder" => std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: at }
+                            _ => std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at }
+                        })
+                        let done: Option<()> = try save_allowed("/box", was, Allowed { accept, collect }, [])
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                        if done.is_none() {
+                            failures += 1
+                            passes = 0
+                            let .Some(seen) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is gone" } }
+                            assert (seen.accept && !seen.collect) || (seen.accept == accept && seen.collect == collect)
+                            save_allowed("/box", seen, Allowed { accept, collect }, [])?
+                        } else if seed == 0 {
+                            passes += 1
+                        }
+                        std.sim.Disk.crash(seed)
+                        let .Some(p) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is gone" } }
+                        assert p.accept == accept && p.collect == collect && list_pairings("/box")?.len() == 2
+                    }
+                }
+            }
+            assert failures > 0 && passes == 3
+        }
     }
 }
