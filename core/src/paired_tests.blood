@@ -104,6 +104,8 @@ priv enum Turn {
     Removed
     /// Removed, and paired again with a new key.
     Rekeyed
+    /// Removed, and another device paired with the key it had.
+    NewId
     /// It may not ask this device for anything any more, which says nothing about contacting it.
     NothingAllowed
     /// Another paired device is removed.
@@ -150,6 +152,11 @@ priv fn take_turn(turn: Turn) needs { std.sys.Fs } fails { std.sys.IoError } {
                 remove_peer("/desk", "box")?
                 let card = Card { identity: identity_of(OTHER_KEY), ..box_card() }
                 save_pairing("/desk", identity_of(OWN_KEY), card, Consent { accept: true, collect: true, ..agree("box", card) })?
+            }
+            .NewId => {
+                remove_peer("/desk", "box")?
+                let card = Card { id: REPLY, ..box_card() }
+                save_pairing("/desk", identity_of(OWN_KEY), card, agree("box", card))?
             }
             .NothingAllowed => save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?,
             .OtherRemoved => remove_peer("/desk", "far")?,

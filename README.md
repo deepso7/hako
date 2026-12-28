@@ -228,6 +228,9 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `outcome.blood` | What a call returns about each peer, item and reply |
 | `pairing.blood` | Which devices may ask this one for something, by proved key |
 | `devices.blood` | The list of all devices, enrolled and paired, with what is allowed and what is known about their presence |
+| `keeper.blood` | Whether a program keeps contact now, and which run of it |
+| `seen.blood` | Notes about who answered, taken during each contact |
+| `presence.blood` | What those notes say about now |
 | `host.blood` | What a program with its own transport calls to pair and to let paired devices in |
 
 | File in `src/` | Holds |
@@ -283,6 +286,8 @@ Add the library by commit, because its names can change from one commit to the n
 | `serve` | Answers a desk over a connection of your own |
 | `list_entries`, `item_state` | Reads the items and their last known state |
 | `list_devices` | Lists this device and the enrolled and paired ones, with permissions and conflicts. Contacts nobody |
+| `list_states` | As `list_devices`, with whether each device answers, as the programs that keep contact found out |
+| `open_keeper`, `close_keeper` | Says that your program keeps contact, so that what it finds out counts for others |
 | `note_enrolled`, `note_paired` | Adds to that list what your program knows about reaching a device. Saves nothing |
 
 `probe`, `deliver` and `sync_all` need the path of a `hako` program, and tell events to a `Report`; `Report.Silent` ignores them.
@@ -300,6 +305,11 @@ To reach a device without starting a program, provide a `Transport` and use the 
 Every report lists the expired items it met, again each time, so your program keeps its own record of what its user has seen. The command keeps its record in `notices/` in the Hako folder. The library never reads or writes that, so your program cannot use up the command's notices.
 
 `list_devices` gives every device the presence `Unknown`. A program that contacts devices can note `Reached` or `Offline`, separately for an enrolment, by its ID and place, and for a pairing, by both proved keys. Both are about contacts that your program made since it started: `Reached` says how long ago the device answered, not that a connection is open, and `Offline` that the last try this way failed, maybe minutes ago. A device that was not tried is `Unknown`. A pairing that does not count takes no presence, and noting one never makes a pairing `Current`.
+
+`list_states` fills that in by itself, and says more: a `Liveness` for each way to a device, and when it was last seen. The library notes who answered in every contact that proves it, in `seen/` in the Hako folder. Two things decide whether that says something about now:
+
+- **A program has to keep contact.** Call `open_keeper` with your transport's identity and your usual and longest wait, and hold it for as long as your program contacts its devices. Without one there is only the date. It never fails, and `keeper_trouble` says why others see nothing. What was noted before you opened it does not count.
+- **It is no permission.** Use `standing` and the calls themselves for that, never a `Liveness`. What a transport of your own proves about a device that is only enrolled is not known here, so such a device is always `Unknown`.
 
 A list can be incomplete, so look at its `unusable` and `unlisted` too.
 

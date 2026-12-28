@@ -1,0 +1,138 @@
+namespace hako
+
+// Whether devices answer, from what was noted in `seen.blood`. It adds to `list_devices` and never decides what a
+// device may do or whether a pairing counts.
+
+/// How long nothing may move in a conversation that is said to go on right now. Twice as long as it takes until a movement
+/// is noted again, so that one note that got no turn does not matter.
+priv const STILL_NS: u64 = 45 * SEC
+/// How long a try may be under way. Longer than any transport of Hako takes to connect.
+priv const TRY_NS: u64 = 60 * SEC
+/// How late a program may be with its next try before the last one that failed says nothing any more.
+priv const LATE_NS: u64 = 120 * SEC
+
+/// What is known about reaching a device in one way. All but `Unknown` rests on what happened since the program that
+/// keeps contact now was started.
+@derive(Copy, Eq)
+pub enum Liveness {
+    /// No program keeps contact, or it has found out nothing yet, or what it found out is too old, or the clock jumped
+    /// or the machine slept since. Not the same as `Offline`.
+    Unknown
+    /// A try is under way, and none has failed since the device was last reached.
+    Connecting
+    /// The last try failed, and the device was not reached for some time. It may be on all the same.
+    Offline
+    /// It proved who it is, or answered in a conversation in which it had, within three times the usual wait between
+    /// contacts. It may be gone since.
+    Recent
+    /// A conversation is open in which it proved who it is, and something moved in it within the last 45 seconds: the
+    /// greeting, an answer, or content either way. Content that was sent only shows that the connection took it. If
+    /// nothing moves for longer, as while a slow device saves a large file, this ends although the conversation goes on.
+    Connected
+}
+
+/// What is known about one way to a device. How well it proves who it is depends on the way: with a pairing by its key,
+/// over SSH by the host key and its ID, and in a folder of this machine only by the ID.
+@derive(Copy)
+pub struct RouteState {
+    pub live: Liveness = .Unknown
+    /// How long ago that last was, if it was during the run that goes on.
+    pub ago_ns: Option<u64> = .None
+    /// When it last did, also long ago and before a restart. A date to show, which says nothing about now.
+    pub last_seen: Option<std.time.Timestamp> = .None
+}
+
+pub struct DeviceState {
+    /// As `list_devices` lists it, with its presence filled in.
+    pub device: KnownDevice
+    /// `.None` if it is not enrolled.
+    pub enrolled: Option<RouteState> = .None
+    /// `.None` if it is not paired.
+    pub paired: Option<RouteState> = .None
+}
+
+pub struct DeviceStates {
+    /// This device itself, which is not in `known`.
+    pub mine: Device
+    /// By name.
+    pub known: Vec<DeviceState>
+    /// As in `Devices`. Devices may be missing because of either.
+    pub unusable: Vec<UnusableRecord>
+    pub unlisted: Vec<UnlistedFolder>
+}
+
+/// As `list_devices`, with what the programs that keep contact found out. Contacts nobody and writes nothing, so it can
+/// be called again and again, by any number of programs.
+///
+/// Nothing here says that a pairing counts: only `standing` does, and that needs `mine`. Nothing is known about a pairing
+/// that does not count, or a place that is `Invalid`.
+pub fn list_states(home: str, mine: Option<Identity>) -> DeviceStates
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let all = list_devices(home, mine)?
+    let states: Vec<(Option<RouteState>, Option<RouteState>)> = []
+    for d in all.known {
+        let enrolled: Option<RouteState> = if d.enrolled is .Some(p) {
+            .Some(if d.reach is .Invalid { .. } { RouteState {} } else { look_up(home, enrolled_way(p), .None) })
+        } else {
+            .None
+        }
+        let paired: Option<RouteState> = if d.paired is .Some(p) {
+            if d.standing == .OldKey || d.standing == .Refused {
+                .Some(RouteState {})
+            } else {
+                .Some(look_up(home, paired_way(p), .Some(p.mine.clone())))
+            }
+        } else {
+            .None
+        }
+        states.push((enrolled, paired))
+    }
+    let known: Vec<DeviceState> = []
+    for i in 0..all.known.len() {
+        let (enrolled, paired) = states[i].clone()
+        let device = all.known[i].clone()
+        if enrolled is .Some(r) { device.enrolled_presence = in_short(r) }
+        if paired is .Some(r) { device.paired_presence = in_short(r) }
+        known.push(DeviceState { device, enrolled, paired })
+    }
+    DeviceStates { mine: all.mine.clone(), known, unusable: all.unusable.clone(), unlisted: all.unlisted.clone() }
+}
+
+/// `mine` is this device's identity in the pairing.
+priv fn look_up(home: str, way: Way, mine: Option<Identity>) -> RouteState needs { std.sys.Fs, std.sys.Clock } {
+    let state = RouteState {}
+    let .Some(record) = stamp_of(home, way.paired, way.name) else { return state }
+    let seen = read_sighting(home, way, record)
+    if seen is .Some(s) && s.last is .Some(ns) { state.last_seen = .Some(std.time.Timestamp { ns }) }
+    let .Some(run) = read_run(home, way.keeper) else { return state }
+    // The program has another key by now. That only takes something away here: it is no proof of this device's key.
+    if mine is .Some(m) && !(run.mine is .Some(theirs) && is_same(m, theirs)) { return state }
+    let .Some(s) = seen else { return state }
+    if s.run != run.number { return state }
+    let now = instant()
+    state.ago_ns = age(s.reached, now)
+    state.live = live_now(s, run, is_talking(home, way, record, run.number), now)
+    state
+}
+
+priv fn live_now(s: Sighting, run: Run, talking: bool, now: Instant) -> Liveness {
+    if !s.replaced {
+        // An open conversation alone says nothing: either end may hang, or be gone, while the other one waits for it.
+        if talking && age(s.moved, now) is .Some(past) && past < STILL_NS { return .Connected }
+        if age(s.reached, now) is .Some(past) && past < run.every * 3 * SEC { return .Recent }
+    }
+    // The tries after one that failed change nothing until one works.
+    if s.failed.is_some() {
+        return if age(s.failed, now) is .Some(past) && past < run.longest * SEC + LATE_NS { .Offline } else { .Unknown }
+    }
+    if age(s.trying, now) is .Some(past) && past < TRY_NS { .Connecting } else { .Unknown }
+}
+
+/// The part of it that `Presence` can say.
+priv fn in_short(r: RouteState) -> Presence {
+    match r.live {
+        .Connected | .Recent => if r.ago_ns is .Some(ago_ns) { .Reached { ago_ns } } else { .Unknown }
+        .Offline => .Offline
+        .Connecting | .Unknown => .Unknown
+    }
+}
