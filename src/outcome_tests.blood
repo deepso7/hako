@@ -385,3 +385,27 @@ test "a box that does not let its replies be collected is a refusal, not lost co
         }?
     }
 }
+
+test "a reply waits until it is collected or expires, and a refused file stays refused" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let (desk, box) = (open_home(home)?, find_peer(home, "box")?.id)
+            save_receipt(home, put_out(root, "plain", box)?.id, false, "no")?
+            for name in ["answer", "late", "taken"] { std.sys.Fs.write("$root/$name", b"content")? }
+            let answer = save_outgoing(home, desk, "$root/answer", box, "box", .Some(ITEM))?.item.id
+            let taken = save_outgoing(home, desk, "$root/taken", box, "box", .Some(ITEM))?.item.id
+            let late = provide { std.sys.Clock.Fixed } {
+                save_outgoing(home, desk, "$root/late", box, "box", .Some(ITEM))?.item.id
+            }
+            for id in [answer, late] { save_receipt(home, id, false, "no")? }
+            save_receipt(home, taken, true, "")?
+            let out = run_hako(home, [], "")?.out
+            for line in [
+                "plain  7 B  to box  refused: no\n", "answer  7 B  to box  waiting for box to collect it\n",
+                "late  7 B  to box  expired\n", "taken  7 B  to box  collected\n",
+            ] { assert out.contains(line) }
+        }?
+    }
+}

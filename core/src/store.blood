@@ -298,7 +298,9 @@ pub fn save_peer(home: str, peer: Peer) needs { std.sys.Fs } fails { std.sys.IoE
         fail Problem { code: .NotAllowed, text: "${peer.name} has not proved its ID, so it cannot be saved as p2p" }
     }
     std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
-        check_taken(home, peer.name, peer.id, is_new_record("$home/peers", peer.name)?)?
+        let is_new = !has_record("$home/peers", peer.name)?
+        check_taken(home, peer.name, peer.id, is_new)?
+        if is_new { check_path_free("$home/peers", peer.name)? }
         write_record("$home/peers/${peer.name}.json", std.json.encode(peer))?
     }?
 }
@@ -323,17 +325,16 @@ priv fn check_taken(home: str, name: str, id: str, is_new: bool)
     }
 }
 
-/// Whether saving `name` in `dir` makes a new record. Fails if that would replace a file that is not one: a disk
-/// that ignores case also takes "box.JSON" for "box.json".
-priv fn is_new_record(dir: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    if has_record(dir, name)? { return false }
+/// Fails if saving the new record `name` in `dir` would replace a file that is not a record: a disk that ignores
+/// case also takes "box.JSON" for "box.json". Comes after `check_taken`, which knows the records: the user is told
+/// to move this file, and must never be told that of a device.
+priv fn check_path_free(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if std.sys.Fs.exists("$dir/$name.json")? {
         fail Problem {
             code: .Conflict,
             text: "$dir has a file whose name differs only in case from $name.json. Move it away first. Nothing was enrolled",
         }
     }
-    true
 }
 
 /// Forgets a device: how to reach it, and what it may ask for if it is paired.

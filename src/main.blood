@@ -171,6 +171,10 @@ priv fn status(home: str) -> u8
         }
         let state = match known {
             .Delivered => if e.item.reply_to is .Some(_) { "collected" } else { "delivered" }
+            // A reply is offered until it is collected or expires, whatever else its receipt says.
+            .Refused(_) if e.item.reply_to.is_some() => {
+                if e.item.is_expired(std.sys.Clock.wall()) { "expired" } else { "waiting for $to to collect it" }
+            }
             .Refused(reason) => "refused: $reason"
             .Expired(offered) => if offered { "expired; may have arrived" } else { "expired" }
             .Unknown(error) => {
