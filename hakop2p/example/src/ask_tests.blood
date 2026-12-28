@@ -5,7 +5,8 @@ namespace hakop2p.example
 priv struct Fake {
     /// What the terminal was told, in this order: "f" to forget the input before a number was shown, "F" after that.
     log: str = ""
-    output_left: Option<u64> = .Some(0)
+    /// Whether nothing would make it wait to forget the input.
+    free: Option<bool> = .Some(true)
     forgets: bool = true
     watched: bool = true
     /// Whether more input comes all the time.
@@ -18,11 +19,11 @@ priv layer FakeTerminal(fake: view Mutex<Fake>): Terminal needs { std.sys.Stdio,
         let old = std.bytes.Bytes.new()
         if fake.with({ mut f => f.forgets }) { let _read: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut old) }
         fake.with { mut f =>
-            f.log.push(if !(f.output_left is .Some(0)) { "HANGS" } else if asked { "F" } else { "f" })
+            f.log.push(if f.free != .Some(true) { "HANGS" } else if asked { "F" } else { "f" })
             f.forgets
         }
     }
-    fn output_left() -> Option<u64> { fake.with { mut f => f.output_left } }
+    fn is_free() -> Option<bool> { fake.with { mut f => f.free } }
     fn wait(timeout_ns: u64) -> Waited {
         fake.with { mut f => if !f.watched { Waited.Unknown } else if f.endless { .Input } else { .Nothing } }
     }
@@ -68,7 +69,7 @@ test "an answer that waits before the question never counts, even if it is the r
 
 test "nothing is asked if earlier input cannot be thrown away, and to find that out never takes long" {
     let broken = [
-        Fake { forgets: false }, Fake { watched: false }, Fake { endless: true }, Fake { output_left: .Some(7) }, Fake { output_left: .None },
+        Fake { forgets: false }, Fake { watched: false }, Fake { endless: true }, Fake { free: .Some(false) }, Fake { free: .None },
     ]
     for f in broken {
         provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
@@ -80,11 +81,42 @@ test "nothing is asked if earlier input cannot be thrown away, and to find that 
 }
 
 test "input is thrown away at once, even if nobody can see whether more comes" {
-    // While output is held back it is not tried, because that could take for ever.
-    for (f, want) in [(Fake { watched: false }, "ff"), (Fake { output_left: .Some(7) }, "")] {
+    // While something is in the way it is not tried, because that could take for ever.
+    for (f, want) in [(Fake { watched: false }, "ff"), (Fake { free: .Some(false) }, "")] {
         provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
             let (_, _, log, took) = on_fake(f, false)?
             assert log == want && took < 5 * SECOND
+        }
+    }
+}
+
+/// Signals end the first `signals` waits at once. After them `what` happens: nothing, input or a hangup.
+priv layer Interrupted(signals: u64, what: str): std.sys.Poll needs { std.sys.Poll } {
+    let waits: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if what == "failure" { fail std.sys.io(.Other(std.os.EPERM), "") }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        if waits.fetch_add(1, .Relaxed) < signals { return 0 }
+        if what == "nothing" { return std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+        out.push(std.sys.PollEvent { token: std.sys.Token { raw: 0 }, readable: true, writable: false, hangup: what == "hangup", error: false })
+        1
+    }
+    ..
+}
+
+test "a wait that a signal ends early does not count as quiet" {
+    let wait_ns: u64 = 60_000_000
+    for (what, want) in [("nothing", Waited.Nothing), ("input", .Input), ("hangup", .Unknown), ("failure", .Unknown)] {
+        provide { std.sys.Host, std.os.Libc } {
+            provide { Interrupted(3, what.clone()) } {
+                provide { Terminal.System } {
+                    let since = std.sys.Clock.now()
+                    assert Terminal.wait(wait_ns) == want
+                    assert what != "nothing" || std.sys.Clock.now() - since >= wait_ns
+                }
+            }
         }
     }
 }

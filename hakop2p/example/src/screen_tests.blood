@@ -7,6 +7,8 @@ priv linear struct Screen {
     /// Our end of the terminal. Closing it is like closing the window. The system does that too if the test process
     /// dies, and then the program gets a hangup.
     ours: std.os.Fd
+    /// The path of the other end.
+    theirs: str
     child: std.sys.IoChild
     said: std.bytes.Bytes
 }
@@ -47,7 +49,7 @@ priv fn on_screen(program: str, args: [str], home: str) -> Screen
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped()
     })?
-    Screen { ours, child, said: std.bytes.Bytes.new() }
+    Screen { ours, theirs, child, said: std.bytes.Bytes.new() }
 }
 
 /// Reads until the terminal shows `what`, or the program ended.

@@ -245,6 +245,39 @@ test "a terminal that was paused with Ctrl-S holds up only the text, and nothing
     }
 }
 
+test "another program that is held up while it writes to a paused terminal does not make `accept` hang" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let desk = set_up(root, "desk")?
+            let s = start_accept(desk.home, ["box"])?
+            let asked = Screen.shows(mut s, PASTE)
+            Screen.types(mut s, "\x13")
+            let cmd = std.sys.command("/bin/sh")
+            for a in ["-c", "echo held >\"$$0\"", s.theirs.clone()] { std.sys.arg(mut cmd, a) }
+            let writer = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })
+            // Time for it to be held up, and then for `accept` to give up clearing the input.
+            let waits = Screen.runs_on(mut s, SECOND / 2)
+            Screen.types(mut s, "not a code\nmarker\n")
+            waits = waits && Screen.runs_on(mut s, MAX_CLEAR_NS + SECOND)
+            // It waits only to say why, as any program would, and so it can be stopped.
+            Screen.signals(s, 15)
+            let stopped = !Screen.runs_on(mut s, 2 * SECOND)
+            // Goes on in any case, because on Linux nothing else would end one that hangs. The other program was held up
+            // until then, and has to be done before the terminal closes.
+            let held = if move writer is .Ok(w) {
+                let early = try w.wait_within(0)
+                Screen.types(mut s, "\x11")
+                let ended = try w.wait_within(5 * SECOND)
+                std.sys.IoChild.abort(move w)
+                early is .Ok(.None) && ended is .Ok(.Some(.Code(0)))
+            } else { false }
+            Screen.types(mut s, "\x11")
+            let code = Screen.end(move s).code
+            assert "$asked $waits $held $stopped $code" == "true true true true 143"
+        }?
+    }
+}
+
 /// Does `what` when `path` is opened for the `nth` time, as another program would.
 layer Meanwhile(home: str, path: str, nth: u64, what: str): std.sys.Fs needs { std.sys.Fs } {
     let uses: std.sync.Atomic<u64> = std.sync.Atomic.new(0)

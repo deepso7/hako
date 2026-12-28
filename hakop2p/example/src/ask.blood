@@ -76,12 +76,12 @@ priv fn wait_for_quiet(since: u64) -> bool needs { std.sys.Clock, Terminal } {
     false
 }
 
-/// Has the system forget the input that nobody read yet. That can first wait for output to leave, for as long as it
-/// takes, so it is not asked for before.
+/// Has the system forget the input that nobody read yet, once nothing is in the way of that. Gives up in time if
+/// something stays in the way, such as a terminal that is paused with Ctrl-S. Then the input stays.
 priv fn forget_input(since: u64) -> bool needs { std.sys.Clock, Terminal } {
     while true {
-        let .Some(count) = Terminal.output_left() else { return false }
-        if count == 0 { return Terminal.forget_input() }
+        let .Some(free) = Terminal.is_free() else { return false }
+        if free { return Terminal.forget_input() }
         if std.sys.Clock.now() - since >= MAX_CLEAR_NS { return false }
         std.sys.Clock.sleep(std.time.nanos(PAUSE_NS))
     }
@@ -101,13 +101,18 @@ service Terminal {
     /// Forgets all input that was not read, also a Ctrl-D and a line without an end. Reading it instead would stop at
     /// the one and miss the other.
     fn forget_input() -> bool
-    /// How many bytes of output `forget_input` would wait for, or `.None` if that cannot be told.
-    fn output_left() -> Option<u64>
+    /// Whether `forget_input` would not have to wait now, or `.None` if that cannot be told.
+    ///
+    /// On Linux it waits for output that has not left, and for any other program that is writing to the terminal. If
+    /// the terminal is paused, that can last until Ctrl-Q, and the kernel then does not even let the program be killed.
+    /// This is only a look: if the terminal is paused and another program writes to it right after this, it still
+    /// waits. The call that never does, `tcflush`, is not among those that Blood's std has.
+    fn is_free() -> Option<bool>
     /// Waits for input. A line shows only once it has its end.
     fn wait(timeout_ns: u64) -> Waited
 }
 
-layer Terminal.System: Terminal needs { std.sys.Poll, std.os.Libc } {
+layer Terminal.System: Terminal needs { std.sys.Poll, std.sys.Clock, std.os.Libc } {
     fn forget_input() -> bool {
         let v = std.os.SockValue { bytes: [0; 128] }
         if std.os.target() is .MacOs {
@@ -118,11 +123,13 @@ layer Terminal.System: Terminal needs { std.sys.Poll, std.os.Libc } {
         // TCGETS, and TCSETSF with the same settings, which forgets the input. TCFLSH takes no pointer.
         control(0x5401, mut v) && control(0x5404, mut v)
     }
-    fn output_left() -> Option<u64> {
+    fn is_free() -> Option<bool> {
         // It never waits there.
-        if std.os.target() is .MacOs { return .Some(0) }
+        if std.os.target() is .MacOs { return .Some(true) }
         let v = std.os.SockValue { bytes: [0; 128] }
-        if control(std.os.TIOCOUTQ, mut v) { .Some(v.load_u32_le(0).to_u64()) } else { .None }
+        if !control(std.os.TIOCOUTQ, mut v) { return .None }
+        // The count alone does not show a program that is held up while it writes.
+        try { .Some(v.load_u32_le(0) == 0 && takes_output()?) } catch { std.sys.IoError { .. } => .None }
     }
     fn wait(timeout_ns: u64) -> Waited { try { wait_for_input(timeout_ns)? } catch { std.sys.IoError { .. } => .Unknown } }
 }
@@ -132,11 +139,28 @@ priv fn control(request: u64, mut value: std.os.SockValue) -> bool needs { std.o
     done.is_ok()
 }
 
-priv fn wait_for_input(timeout_ns: u64) -> Waited needs { std.sys.Poll } fails { std.sys.IoError } {
+/// Whether the terminal takes output now. It does not while it is paused or another program is writing.
+priv fn takes_output() -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(0))?
+    ready.any { e => e.writable && !e.hangup && !e.error }
+}
+
+priv fn wait_for_input(timeout_ns: u64) -> Waited needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
-    let ready: Vec<std.sys.PollEvent> = []
-    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(timeout_ns))?
-    if ready.is_empty() { .Nothing } else if ready.any({ e => e.hangup || e.error }) { .Unknown } else { .Input }
+    let since = std.sys.Clock.now()
+    let passed: u64 = 0
+    // A signal ends a wait early, such as when the program goes on after Ctrl-Z. That is no quiet yet.
+    while passed < timeout_ns {
+        let ready: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(timeout_ns - passed))?
+        if !ready.is_empty() { return if ready.any({ e => e.hangup || e.error }) { .Unknown } else { .Input } }
+        passed = std.sys.Clock.now() - since
+    }
+    .Nothing
 }

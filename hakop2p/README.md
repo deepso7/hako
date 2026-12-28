@@ -58,6 +58,8 @@ hako-paired accept --name box --allow send,collect
 
 `accept` then shows the whole ID and key. **Compare both with what the other device itself shows,** on its own screen or over SSH to it. Capital and small letters differ. If they are the same, type `yes` with the number that `accept` asks for. Anything else pairs nothing. The code holds no secret, but someone who can change it on the way could put in a key of their own, and only comparing shows that. What was typed or pasted before that question is thrown away first, and if that is not possible `accept` does not ask. The number is random, for the case that something still arrives late, and says nothing about the other device. If you paused the terminal with Ctrl-S, `accept` goes on after Ctrl-Q.
 
+**Do not pause the terminal while other programs write to it, on Linux.** Then `accept` cannot throw away what was typed. It gives up after two seconds, so it does not ask, and lines from a paste can reach your shell. In the very unlikely case that the pause and the other program come right while it throws input away, it hangs, and not even `kill -9` ends it. Ctrl-Q does.
+
 - **Both sides accept.** Until then nothing travels. It can be done while `run` is running.
 - **Without `--allow` the other device may do nothing here.** You can still send files to it, if it allows that.
 - **The name, platform, type and abilities in a code are only claims.** You choose the name to use here, and the rest changes nothing.
