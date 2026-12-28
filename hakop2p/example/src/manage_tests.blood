@@ -211,6 +211,10 @@ test "kept replies are shown whole before a device may collect them, and only a 
                 let r = change_after(desk.home, "box", "send,collect", typed) {}?
                 assert r.code == 1 && r.out.contains(QUESTION) && r.out.contains("nothing was changed") && pairs_text(desk.home)? == before
             }
+            // One that would take something away too says that it did not.
+            let mixed = change_after(desk.home, "box", "collect", "no\n") {}?
+            assert mixed.code == 1 && mixed.out.contains(QUESTION) && mixed.out.contains("nothing was changed") && pairs_text(desk.home)? == before
+            assert mixed.out.contains("whole or not at all") && mixed.out.contains("still shows box with ID ${box.id} and key ${box.key}, use \"hako-paired change box --allow nothing\" first")
             // The shell gets nothing that was pasted behind the answer, also after a Ctrl-D or without an end.
             let shell = "\"$$0\" change box --allow send,collect; echo \"exit $$?\"; read -r x; echo \"got <$$x>\""
             for rest in ["marker\n", "\x04marker\n\x04marker", "marker"] {
@@ -522,19 +526,109 @@ test "ending a pairing leaves the enrolment and everything kept, and says so" {
     }
 }
 
-test "after a disk error the same command can be used again until it is certain" {
-    provide { std.sys.Host } {
+/// Adds what is said about trouble to the file `path`, which is there.
+layer Noted(move path: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn eprintln(s: str) {
+        let _kept: Result<(), std.sys.IoError> = try {
+            let before = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+            std.sys.Fs.write(path, std.bytes.of_str("$before$s\n"))?
+        }
+    }
+    ..
+}
+
+/// Changes what "box" may do to `to`, or without that unpairs it, on a disk that cannot flush the pairings. Answers why
+/// it failed, and what was said before that.
+priv fn on_bad_disk(home: str, to: Option<hako.Allowed>) -> (str, str)
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, Terminal }
+    fails { std.sys.IoError } {
+    let path = "$home.said"
+    std.sys.Fs.write(path, b"")?
+    let why = provide { PairsUnflushed, Noted(path.clone()) } {
+        try {
+            let _ = if to is .Some(a) { change_device(home, hako.open_home(home)?, "box", a)? } else { unpair(home, "box")? }
+            "it was saved"
+        } catch {
+            hako.Problem { text, .. } => text
+            _ => ?
+        }
+    }
+    (why, std.text.from_utf8_lossy(std.sys.Fs.read(path)?))
+}
+
+/// Whether the advice after a disk error is to look first, and never to repeat the command as it was.
+priv fn says_to_look(why: str) -> bool {
+    why.contains("do not just repeat this one, and let no script do that") && why.contains("\"hako devices\", which shows the whole ID and key")
+        && why.contains("Nothing is certain until a command succeeds") && why.contains("at all that is kept, with \"hako\"")
+        && why.contains("is not listed as paired any more") && why.contains("nobody can tell whose it is")
+        && !why.contains("until it succeeds") && !why.contains("same command") && !why.contains("peer remove")
+}
+
+test "after a disk error nobody is told to repeat a command, but which device it was about and to look first" {
+    provide { std.sys.Host, minip2p.Native, Flush, Terminal.System } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box, other) = (set_up(root, "desk")?, set_up(root, "box")?, set_up(root, "other")?)
+            let about = "the device with ID ${box.id} and key ${box.key}."
+            // Taking away, allowing, and both at once.
+            for (accept, collect, to) in [
+                (true, true, hako.Allowed { accept: false, collect: false }), (false, false, hako.Allowed { accept: true, collect: true }),
+                (true, false, hako.Allowed { accept: false, collect: true }),
+            ] {
+                pair_for(desk, box, accept, collect)?
+                let (why, said) = on_bad_disk(desk.home, .Some(to))?
+                assert says_to_look(why) && why.contains("may have changed or not") && why.contains(about) && why.contains("That holds for --allow nothing too")
+                assert why.contains("${may_text(accept, collect)}, as it was before") && why.contains("change it to: ${may_text(to.accept, to.collect)}.")
+                // It would be the wrong time to say what to do at once.
+                assert said == ""
+            }
+
+            pair_for(desk, box, true, true)?
+            let was = hako.list_paired(desk.home, link_key(desk.key))?[0].clone()
+            // Its owner took everything back since, and what was agreed to before does not undo that.
+            assert run_paired(desk.home, change_args("box", "nothing"))?.code == 0
+            let less = pairs_text(desk.home)?
+            let stale = try { save_change(desk.home, was, hako.Allowed { accept: true, collect: true }, [])?; "saved" } catch { hako.Problem { text, .. } => text }
+            assert stale.contains("changed meanwhile") && stale.contains("decide anew") && pairs_text(desk.home)? == less
+
+            // The name is another device by now. What was said names the old one, so that comparing shows it.
+            let (gone, _) = on_bad_disk(desk.home, .None)?
+            assert says_to_look(gone) && gone.contains("may have ended or not") && gone.contains(about) && gone.contains("once more: it is gone for good once that says that box is not paired here")
+            assert run_paired(desk.home, ["unpair", "box"])?.err.contains("box is not paired here") && pairs_text(desk.home)? == ""
+            pair_for(desk, other, false, false)?
+            let now = hako.list_devices(desk.home, .None)?.known[0].clone()
+            assert now.name == "box" && now.id == other.id && !gone.contains(other.id) && !gone.contains(other.key)
+            let replaced = pairs_text(desk.home)?
+            for what in ["change", "unpair"] {
+                let why = try {
+                    if what == "change" { save_change(desk.home, was, hako.Allowed { accept: true, collect: true }, [])? } else { end_managed(desk.home, "box", .Some(was.clone()))? }
+                    "done"
+                } catch { hako.Problem { text, .. } => text }
+                assert why.contains("paired anew with another ID or key") && pairs_text(desk.home)? == replaced
+            }
+            // A new command goes by the name alone, which is why nobody is told to repeat one.
+            assert run_paired(desk.home, ["unpair", "box"])?.out.contains(who_text(other.id, other.key))
+
+            std.sys.Fs.write("${desk.home}/pairs/box.json", b"{")?
+            let (torn, _) = on_bad_disk(desk.home, .None)?
+            assert says_to_look(torn) && torn.contains("its ID and key are not known here") && !torn.contains("This was about")
+        }?
+    }
+}
+
+test "an unpair that the disk failed still names the other pairing with that key" {
+    provide { std.sys.Host, minip2p.Native, Flush, Terminal.System } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             pair_for(desk, box, true, false)?
-            let was = hako.list_paired(desk.home, link_key(desk.key))?[0].clone()
-            let said: Vec<str> = []
-            provide { PairsUnflushed } {
-                try { save_change(desk.home, was, hako.Allowed { accept: false, collect: false }, [])? } catch { hako.Problem { text, .. } => said.push(text) }
-                try { end_managed(desk.home, "box", .Some(was.clone()))? } catch { hako.Problem { text, .. } => said.push(text) }
-            }
-            assert said.len() == 2 && said[0].contains("may have changed or not") && said[1].contains("may have ended or not")
-            assert run_paired(desk.home, ["unpair", "box"])?.err.contains("is not paired here") && pairs_text(desk.home)? == ""
+            let twin = std.sys.Fs.read_text("${desk.home}/pairs/box.json")?.replace(r#""name":"box""#, r#""name":"twin""#).replace(box.id, SAMPLE_ID)
+            std.sys.Fs.write("${desk.home}/pairs/twin.json", std.bytes.of_str(twin))?
+            let (why, said) = on_bad_disk(desk.home, .None)?
+            assert says_to_look(why) && said.contains("the pairing of twin has the same key as the one of box")
+            assert said.contains("${may_text(true, false)}. It was left as it is") && said.contains("\"hako-paired unpair twin\" ends it too")
+            assert std.sys.Fs.read_text("${desk.home}/pairs/twin.json")? == twin
+            // The next try has nothing to compare, so it could not say so any more.
+            let again = run_paired(desk.home, ["unpair", "box"])?
+            assert again.code == 1 && again.err.contains("box is not paired here") && !again.err.contains("twin")
         }?
     }
 }
