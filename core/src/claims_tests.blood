@@ -384,3 +384,122 @@ test "the new claims folder is flushed before anything is saved in it" {
         assert steps == ["make /desk/claims", "flush /desk", "create record", "flush /desk/claims"]
     }
 }
+
+test "a subscriber that saw the pairing alone still hears what the device said" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let was = claimed_box()?
+        let good = std.sys.Fs.read_text("/desk/claims/box.json")?
+        std.sys.Fs.remove("/desk/claims/box.json")?
+        let w = PresenceWatch.new("/desk", .None)
+        assert w.poll()?.len() == 1 && w.poll()?.is_empty()
+        put_text("/desk/claims/box.json", good)?
+        let news = w.poll()?
+        assert news.len() == 1 && news[0] is .Changed(d) && d.device.claims is .Some(c) && c.platform == .Linux
+        assert w.poll()?.is_empty()
+        // The same words, said on another day.
+        put_text("/desk/claims/box.json", std.json.encode(ClaimRecord { at: "2031-01-01T00:00:00Z", ..std.json.decode<ClaimRecord>(good)? }))?
+        let later = w.poll()?
+        assert later.len() == 1 && later[0] is .Changed(l) && l.device.claims is .Some(c) && c.platform == .Linux && w.poll()?.is_empty()
+        // Unreadable for a moment, and then as before.
+        provide { Unreadable("/desk/claims/box.json") } {
+            let gone = w.poll()?
+            assert gone.len() == 1 && gone[0] is .Changed(g) && g.device.claims.is_none() && w.poll()?.is_empty()
+        }
+        assert w.poll()?.len() == 1 && w.poll()?.is_empty()
+        // Paired anew at once by a program that does not know what it said.
+        drop_pairing("/desk", "box", .Some(was))?
+        pair_box(OWN_KEY, BOX, KEY, "box", false)?
+        let next = w.poll()?
+        assert next.len() == 1 && next[0] is .Changed(e) && e.device.claims.is_none()
+    }
+}
+
+test "a subscriber hears that what a device said went with its pairing, also while its enrolment cannot be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let was = claimed_box()?
+        save_peer("/desk", known_as("box", BOX))?
+        let w = PresenceWatch.new("/desk", .None)
+        assert w.poll()?.len() == 1
+        drop_pairing("/desk", "box", .Some(was))?
+        provide { Unreadable("/desk/peers/box.json") } {
+            let news = w.poll()?
+            assert news.len() == 1 && news[0] is .Changed(d) && d.paired.is_none() && d.enrolled.is_some() && d.device.claims.is_none()
+        }
+    }
+}
+
+test "nothing that a device said is shown while its pairing cannot be listed, and it is not lost" {
+    for enrolled in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let was = claimed_box()?
+            if enrolled { save_peer("/desk", known_as("box", BOX))? }
+            let w = PresenceWatch.new("/desk", .None)
+            assert w.poll()?.len() == 1
+            provide { Unlistable("/desk/pairs", .Denied) } {
+                let news = w.poll()?
+                assert news.len() == 1 && news[0] is .Changed(d) && d.paired.is_some() && d.device.paired.is_none() && d.device.claims.is_none()
+                assert w.poll()?.is_empty() && w.unlisted().len() == 1
+                assert !list_devices("/desk", .None)?.known.any({ k => k.claims.is_some() })
+                // A pairing that cannot be found is not ended, and then nothing of it is dropped either.
+                let failed = try {
+                    drop_pairing("/desk", "box", .Some(was.clone()))?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true
+                    _ => ?
+                }
+                assert failed && std.sys.Fs.exists("/desk/claims/box.json")?
+            }
+            let back = w.poll()?
+            assert back.len() == 1 && back[0] is .Changed(b) && b.device.claims.is_some()
+
+            // Ended and made anew while nobody could list it.
+            provide { Unlistable("/desk/pairs", .Denied) } { let _ = w.poll()? }
+            provide { StuckClaims } {
+                drop_pairing("/desk", "box", .Some(was))?
+                pair_box(OWN_KEY, BOX, KEY, "box", false)?
+            }
+            let anew = w.poll()?
+            assert anew.len() == 1 && anew[0] is .Changed(n) && n.device.paired.is_some() && n.device.claims.is_none()
+        }
+    }
+}
+
+test "a claims folder or an enrolment folder that cannot be listed holds up nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let was = claimed_box()?
+        // What it said is about the pairing alone, so it is still shown.
+        provide { Unlistable("/desk/peers", .Denied) } { assert box_claims()?.is_some() }
+        provide { Unlistable("/desk/claims", .Denied) } {
+            assert change_code(was, true, false)?.is_none() && box_claims()?.is_some()
+            assert end_code("box", .Some(was))?.is_none() && pairing_names("/desk")?.is_empty()
+        }
+        // It could not be deleted, and still counts for no other pairing.
+        assert std.sys.Fs.exists("/desk/claims/box.json")?
+        provide { Unlistable("/desk/claims", .Denied) } {
+            pair_box(OWN_KEY, BOX, KEY, "box", false)?
+            assert box_claims()?.is_none()
+        }
+    }
+}
+
+test "repeating a pairing by script goes on with what the device said, only while it is the same one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let was = claimed_box()?
+        let more = Consent { accept: true, ..agree("box", box_card()) }
+        save_reviewed_pairing("/desk", identity_of(OWN_KEY), box_card(), more, [ITEM])?
+        assert box_claims()?.is_some()
+        // One that is refused changes nothing.
+        let refused = try {
+            save_reviewed_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()), [])?
+            false
+        } catch {
+            Problem { code, .. } => code == .Conflict
+            _ => ?
+        }
+        assert refused && box_claims()?.is_some()
+        drop_pairing("/desk", "box", .Some(was))?
+        save_reviewed_pairing("/desk", identity_of(OWN_KEY), box_card(), more, [ITEM])?
+        assert box_claims()?.is_none()
+    }
+}
