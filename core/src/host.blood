@@ -59,9 +59,10 @@ pub fn pair(home: str, mine: Identity, card: Card, consent: Consent)
 /// looked is not paired, so this pairs it. After a disk error the pairing may be there and count already. Look
 /// again, and then either `remove_peer` or save the same once more with `change_allowed`.
 ///
-/// A pairing with an earlier key of this device is in the way too. `pair` replaces it without these checks.
-/// `remove_peer` makes room for this call, but also forgets how to reach a device enrolled under that name,
-/// such as over SSH.
+/// A pairing with an earlier key of this device is in the way too. `pair` replaces it without these checks. To
+/// make room for this call, find it with `list_devices`, which lists it as `OldKey` if given `mine`, and pass what
+/// it has in `paired` on: `end_pairing(home, known.name, known.paired)`. That keeps an enrolment. `remove_peer`
+/// makes room too, but also forgets how to reach a device enrolled under that name, such as over SSH.
 pub fn pair_new(home: str, mine: Identity, card: Card, consent: Consent, held: [str])
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     save_new_pairing(home, mine, card, consent, held)?
