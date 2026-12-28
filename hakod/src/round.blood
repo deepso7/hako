@@ -77,7 +77,8 @@ pub fn describe(r: hako.SyncReport, elsewhere: Vec<hako.Peer>) -> Vec<str> {
             .Received { item, original, path } => {
                 out.push("received ${label(item)} from ${reply.peer}, reply to ${original.name}: $path")
             }
-            .AlreadyHere { item, .. } => out.push("confirmed ${label(item)} to ${reply.peer}")
+            // Whether the peer knows by now is not said here.
+            .AlreadyHere { item, .. } => out.push("already had ${label(item)} from ${reply.peer}")
             .Failed { id, reason } => out.push("did not get reply ${hako.short_id(id)} from ${reply.peer}: $reason")
             .Expired { .. } => {}
         }
