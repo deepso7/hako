@@ -83,13 +83,18 @@ pub fn look_before_pairing(home: str, mine: Identity, card: Card, name: str) -> 
     look_first(home, mine, card, name)?
 }
 
-/// As `pair_new`, and only if everything in `seen` is still so: the ID of this folder, how the device is enrolled or
-/// that it is not, and the held items. `seen` is what `look_before_pairing` answered for this card and name, and what
-/// the user saw. If anything differs, it fails with `Conflict` and changes nothing, so look again and ask again.
-/// Changes of other devices do not matter, as long as their records can be read and do not contradict this one.
+/// As `pair_new`, and only if everything in `seen` is still so: the record of this folder with its ID, how the
+/// device is enrolled or that it is not, and the whole record of each held item, not only its ID. `seen` is what
+/// `look_before_pairing` answered for this card and name, and what the user saw. If anything differs, it fails with
+/// `Conflict` and changes nothing, so look again and ask again. Changes of other devices do not matter, as long as
+/// their records can be read and do not contradict this one.
 ///
 /// All of it is compared under the lock that the pairing is saved under. As with `pair_new`, it compares what is
 /// there, not what happened: an enrolment that was removed and made again just as before is the same.
+///
+/// Of a held item it compares the record, with the hash in it. It does not read the file to see whether that hash is
+/// still right, and does not compare which keys an item is kept for. The lock keeps out programs that take it, as
+/// Hako does, but not someone who edits the folder by hand after a record was compared.
 ///
 /// **It cannot tell whether `mine` is still this device's key,** because only the transport knows that. If the key
 /// can be replaced while the user is asked, read it again right before and right after this call. If it differs

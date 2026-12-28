@@ -253,7 +253,7 @@ priv fn save_new_pairing(home: str, mine: Identity, card: Card, consent: Consent
 priv fn look_first(home: str, mine: Identity, card: Card, name: str) -> BeforePairing
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
-    let new = agreed_pairing(home, mine, card, Consent { name: name.clone(), id: card.id.clone(), identity: card.identity.clone() })?
+    let new = pairing_for(device, mine, card, Consent { name: name.clone(), id: card.id.clone(), identity: card.identity.clone() })?
     if has_record(pairing_dir(home), name)? { fail already_paired(name) }
     check_place(home, new)?
     BeforePairing { mine: device, enrolled: enrolled_as(home, new)?, held: list_held(home, new.id)? }
@@ -262,22 +262,30 @@ priv fn look_first(home: str, mine: Identity, card: Card, name: str) -> BeforePa
 /// As `save_new_pairing`, only if this folder and the enrolment under that name are as in `seen` too.
 priv fn save_as_seen(home: str, mine: Identity, card: Card, consent: Consent, seen: BeforePairing)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
-    let new = agreed_pairing(home, mine, card, consent)?
+    let device = open_home(home)?
+    // Before anything that a changed folder would fail for another reason.
+    check_folder(device, seen.mine)?
+    let new = pairing_for(device, mine, card, consent)?
     std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
-        if std.json.encode(open_home(home)?) != std.json.encode(seen.mine) {
-            fail Problem { code: .Conflict, text: "this folder is not the one that was shown. Nothing was paired" }
-        }
+        check_folder(open_home(home)?, seen.mine)?
         if has_record(pairing_dir(home), new.name)? { fail already_paired(new.name) }
         if !is_same_peer(enrolled_as(home, new)?, seen.enrolled) {
             fail Problem { code: .Conflict, text: "how ${new.name} is enrolled has changed. Nothing was paired" }
         }
         check_place(home, new)?
-        check_held(home, new, [i.id.clone() for i in seen.held])?
+        if !confirm_shown(home, new.id, seen.held)? { fail held_changed(new.name) }
         // As for receipts: a power cut must not bring back an enrolment that was removed, or take one back that was
         // shown, once the pairing is there.
         sync_dir("$home/peers")?
         write_pairing(home, new)?
     }?
+}
+
+/// Fails unless the record of this folder says exactly what the one that was shown did.
+priv fn check_folder(now: Device, was: Device) fails { Problem } {
+    if std.json.encode(now) != std.json.encode(was) {
+        fail Problem { code: .Conflict, text: "this folder is not the one that was shown. Nothing was paired" }
+    }
 }
 
 /// Whether two enrolments, or their absence, are the same in everything that is saved.
@@ -301,16 +309,12 @@ priv fn save_reviewed_pairing(home: str, mine: Identity, card: Card, consent: Co
 /// and settling an item take it too, so nothing is added before the pairing is there.
 priv fn place_reviewed(home: str, new: Pairing, held: [str])
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
-    check_held(home, new, held)?
+    if !confirm_held(home, new.id, false, held)? { fail held_changed(new.name) }
     place_pairing(home, new)?
 }
 
-/// Fails unless exactly the items `held` are here for the device, with what `confirm_held` flushes for that.
-priv fn check_held(home: str, new: Pairing, held: [str])
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
-    if !confirm_held(home, new.id, false, held)? {
-        fail Problem { code: .Conflict, text: "what is held here for ${new.name} has changed. Nothing was paired" }
-    }
+priv fn held_changed(name: str) -> Problem {
+    Problem { code: .Conflict, text: "what is held here for $name has changed. Nothing was paired" }
 }
 
 /// Changes what a paired device may do, only if its record still says exactly what `was` does. Anything is allowed
@@ -395,7 +399,11 @@ priv fn are_exactly(items: Vec<Item>, ids: [str]) -> bool {
 /// The record for `card`, once it is the one that was confirmed and this folder may hold it.
 priv fn agreed_pairing(home: str, mine: Identity, card: Card, consent: Consent) -> Pairing
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let device = open_home(home)?
+    pairing_for(open_home(home)?, mine, card, consent)?
+}
+
+/// As `agreed_pairing`, for a folder with the record `device`.
+priv fn pairing_for(device: Device, mine: Identity, card: Card, consent: Consent) -> Pairing fails { Problem } {
     check_device_name(consent.name)?
     check_card(card)?
     if card.id != consent.id || !is_same(card.identity, consent.identity) {
@@ -586,10 +594,31 @@ priv fn confirm_held(home: str, id: str, only_replies: bool, ids: [str]) -> bool
     if only_replies { held = held.filter { i => i.reply_to.is_some() } }
     // Nothing is allowed then, so nothing has to be flushed, and a disk that fails to does not hide the reason.
     if !are_exactly(held, ids) { return false }
+    flush_settled(home, settled, only_replies)?
+    true
+}
+
+/// As `confirm_held` for files and replies, only if their whole records are as in `shown`, in any order.
+priv fn confirm_shown(home: str, id: str, shown: Vec<Item>) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let (held, settled) = sort_held(home, id)?
+    if !are_same_items(held, shown) { return false }
+    flush_settled(home, settled, false)?
+    true
+}
+
+/// No two items in `held` have the same ID, so one that is twice in `shown` leaves another one without a match.
+priv fn are_same_items(held: Vec<Item>, shown: Vec<Item>) -> bool {
+    let records: Set<str> = Set.new()
+    for i in shown { let _ = records.insert(std.json.encode(i)) }
+    held.len() == shown.len() && !held.any({ i => !records.contains(std.json.encode(i)) })
+}
+
+priv fn flush_settled(home: str, settled: Vec<(Side, Item)>, only_replies: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     for (side, item) in settled {
         if !only_replies || item.reply_to.is_some() { sync_dir(item_dir(home, side, item.id))? }
     }
-    true
 }
 
 /// The items for the device `id` that are not settled, and those that are, with where they are kept.
