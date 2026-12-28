@@ -15,7 +15,7 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       BLOOD_CC: /usr/lib/llvm-21/bin/clang
       # Run the verified download below; never fetch another version.

@@ -78,11 +78,10 @@ priv fn reach(node: Shared<Mutex<Node>>, address: str, patience_ns: u64) -> mini
     needs { minip2p.Native, std.sys.Poll, std.sys.Clock, Way } fails { hako.Lost } {
     // MiniP2P answers with a connection it already has, and that may be one the other side has dropped,
     // as when it was restarted. Nothing was said on it yet, so trying another is safe.
-    let addresses = dialable(node, address)?
     let since = std.sys.Clock.now()
     loop (tries: u64 = 1) {
         try {
-            if find_talk(node, addresses, patience_ns)? is .Some(key) { return key }
+            if find_talk(node, address, patience_ns)? is .Some(key) { return key }
         } catch {
             // The binding's own words, if it had any.
             std.sys.IoError { kind, path } => fail hako.Lost { reason: if path.is_empty() { kind.message() } else { path } }
@@ -107,13 +106,13 @@ priv fn rest(node: Shared<Mutex<Node>>, time_ns: u64)
     }
 }
 
-/// `.None` when the connection turned out to be of no use.
-priv fn find_talk(node: Shared<Mutex<Node>>, addresses: [str], patience_ns: u64) -> Option<minip2p.StreamKey>
-    needs { minip2p.Native, std.sys.Poll, std.sys.Clock } fails { hako.Lost, std.sys.IoError } {
-    let .Some(dial) = connect(node, addresses, patience_ns)? else { fail hako.Lost { reason: "it did not answer" } }
+/// `.None` when the connection turned out to be of no use. What may be dialed is looked up for each dial again.
+priv fn find_talk(node: Shared<Mutex<Node>>, address: str, patience_ns: u64) -> Option<minip2p.StreamKey>
+    needs { minip2p.Native, std.sys.Poll, std.sys.Clock, Way } fails { hako.Lost, std.sys.IoError } {
+    let .Some(dial) = connect(node, dialable(node, address)?, patience_ns)? else { fail hako.Lost { reason: "it did not answer" } }
     if dial.conn.is_none() {
         // Both sides may have dialed at once. Then this finds the connection that they kept.
-        if connect(node, addresses, patience_ns)? is .Some(second) { dial = second.clone() }
+        if connect(node, dialable(node, address)?, patience_ns)? is .Some(second) { dial = second.clone() }
     }
     let .Some(conn) = dial.conn else { fail hako.Lost { reason: dial.why.clone() } }
     let opened: Result<minip2p.StreamKey, minip2p.Error> = try {

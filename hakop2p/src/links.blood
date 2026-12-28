@@ -13,6 +13,12 @@ pub struct Link {
     pub real: bool
 }
 
+/// One end of a UDP conversation.
+pub struct Spot {
+    pub ip: str
+    pub port: u64
+}
+
 /// This device's networks. Sends nothing.
 pub service Links default Links.System {
     fn list() -> Vec<Link> fails { std.sys.IoError }
@@ -20,6 +26,9 @@ pub service Links default Links.System {
     fn holders(ip: str) -> u64 fails { std.sys.IoError }
     /// The own address that this device would use to reach `ip`, if there is a way.
     fn source_to(ip: str) -> Option<str>
+    /// Whether UDP packets between these two would now leave by the interface `name`, and straight to `theirs`. On
+    /// macOS it only tells whether they would have the address of `ours`, which other interfaces can use too.
+    fn leads_out(name: str, ours: Spot, theirs: Spot) -> bool
 }
 
 /// What the system says.
@@ -27,6 +36,11 @@ pub layer Links.System: Links needs { std.os.Libc, std.sys.Net, std.sys.Fs } {
     fn list() -> Vec<Link> fails { std.sys.IoError } { list_links()? }
     fn holders(ip: str) -> u64 fails { std.sys.IoError } { count_holders(ip)? }
     fn source_to(ip: str) -> Option<str> { source_ip(ip) }
+    fn leads_out(name: str, ours: Spot, theirs: Spot) -> bool {
+        if !(std.os.target() is .Linux) { return source_ip(theirs.ip) == .Some(ours.ip.clone()) }
+        let (index, way) = (linux_index(name), linux_way(ours, theirs))
+        index is .Some(i) && way == .Some(i)
+    }
 }
 
 /// The one address to use, or why there is none.
@@ -251,4 +265,110 @@ priv fn source_ip(ip: str) -> Option<str> needs { std.os.Libc, std.sys.Net } {
         std.os.Errno { .. } => .None
         std.Malformed { .. } => .None
     }
+}
+
+// Linux's routes
+
+priv const NETLINK_ROUTE: i32 = 0
+priv const RTM_NEWROUTE: u64 = 24
+priv const RTM_GETROUTE: u16 = 26
+/// The two headers of a route message.
+priv const ROUTE_START: u64 = 28
+priv const MAX_ANSWER: u64 = 4096
+
+/// SIOCGIFINDEX
+priv fn linux_index(name: str) -> Option<u64> needs { std.os.Libc, std.sys.Net } {
+    try {
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        if ask(fd.borrow().raw_fd(), name, 0x8933, "") is .Some(v) { .Some(v.load_u32_le(16).to_u64()) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// The number of the interface by which Linux now sends UDP packets from `ours` straight to `theirs`, by all its rules
+/// and for this user. It is not enough to look which address of this device it would use, because a VPN can use the
+/// address of another network. `.None` without such a way, or without a clear answer. Nothing is sent, and nothing waits:
+/// Linux has answered by the time that the question is written.
+priv fn linux_way(ours: Spot, theirs: Spot) -> Option<u64> needs { std.os.Libc } {
+    try {
+        let fd = std.os.from_raw(std.os.Libc.socket(16, 3 | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK, NETLINK_ROUTE)?)
+        defer std.os.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        let question = route_question(ours, theirs)
+        if std.os.Libc.write(raw, question)?.to_u64() != question.len() { return .None }
+        let answer = Vec.filled<u8>(MAX_ANSWER, 0)
+        let count = std.os.Libc.read(raw, mut answer)?.to_u64()
+        route_answer(answer[0..std.num.min(count, MAX_ANSWER)])
+    } catch {
+        std.os.Errno { .. } => .None
+    }
+}
+
+priv fn route_question(ours: Spot, theirs: Spot) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    // AF_INET, and both addresses whole.
+    for b in [2u8, 32, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0] { body.push_byte(b) }
+    // RTA_DST, RTA_SRC, RTA_IP_PROTO, RTA_SPORT and RTA_DPORT
+    push_attribute(mut body, 1, bytes_of(ip_bits(theirs.ip), 4))
+    push_attribute(mut body, 2, bytes_of(ip_bits(ours.ip), 4))
+    push_attribute(mut body, 27, [17u8])
+    push_attribute(mut body, 28, bytes_of(ours.port, 2))
+    push_attribute(mut body, 29, bytes_of(theirs.port, 2))
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((16 + body.len()).to_u32())
+    out.push_u16_le(RTM_GETROUTE)
+    // NLM_F_REQUEST, the number of the question, and this program's own port.
+    out.push_u16_le(1)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_bytes(body)
+    out
+}
+
+priv fn push_attribute(mut out: std.bytes.Bytes, kind: u16, value: [u8]) {
+    out.push_u16_le((4 + value.len()).to_u16())
+    out.push_u16_le(kind)
+    out.push_bytes(value)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+/// The last `count` bytes of `n`, the highest first.
+priv fn bytes_of(n: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count { out.push(((n >> (8 * (count - 1 - i))) & 255).to_u8()) }
+    out
+}
+
+/// The interface in an answer that is one whole route to a single device, without another device in between.
+priv fn route_answer(a: [u8]) -> Option<u64> {
+    // RTN_UNICAST is 1. Others are refusals, and this device's own addresses.
+    if a.len() < ROUTE_START || low_first(a[0..4]) != a.len() || low_first(a[4..6]) != RTM_NEWROUTE { return .None }
+    if low_first(a[8..12]) != 1 || a[16] != 2 || a[23] != 1 { return .None }
+    let index: Option<u64> = .None
+    let at = ROUTE_START
+    while at < a.len() {
+        if at + 4 > a.len() { return .None }
+        let (size, kind) = (low_first(a[at..at + 2]), low_first(a[at + 2..at + 4]))
+        if size < 4 || at + size > a.len() { return .None }
+        match kind {
+            // RTA_OIF
+            4 => {
+                if size != 8 || index.is_some() { return .None }
+                index = .Some(low_first(a[at + 4..at + 8]))
+            }
+            // RTA_GATEWAY, RTA_MULTIPATH, RTA_VIA, RTA_NEWDST, RTA_ENCAP_TYPE and RTA_ENCAP
+            5 | 9 | 18 | 19 | 21 | 22 => return .None
+            _ => {}
+        }
+        at += (size + 3) / 4 * 4
+    }
+    if index == .Some(0) { .None } else { index }
+}
+
+priv fn low_first(b: [u8]) -> u64 {
+    let out: u64 = 0
+    for i in 0..b.len() { out += b[i].to_u64() << (8 * i) }
+    out
 }

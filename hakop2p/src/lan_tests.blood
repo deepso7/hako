@@ -113,6 +113,7 @@ priv layer Pretend(links: view Mutex<Vec<Link>>, asked: view Mutex<u64>): Links 
             if l.is_empty() || (l[0].name == "half" && ip != "192.0.2.1") { Option<str>.None } else { .Some(l[0].ip.clone()) }
         }
     }
+    fn leads_out(name: str, ours: Spot, theirs: Spot) -> bool { links.with { mut l => !l.is_empty() && l[0].name == name } }
 }
 
 /// Moves on to the next look at the networks.
@@ -208,12 +209,13 @@ test "where a device proved its key is tried although nobody finds it, but only 
                     n.lan = .Some(move lan)
                 }
             }
-            assert find_routes(node, box) == [at.clone()] && find_routes(node, other).is_empty()
+            provide { AnyWay } { assert routes_out(node, box.key) == ([at.clone()], false) && routes_out(node, other.key) == ([], false) }
             assert provide { AnyWay } { dialable(node, "$FOUND/p2p/$BOX_KEY")? } == ["$at/p2p/$BOX_KEY"]
             node.with_mutex { mut n => note_choice(mut n, .On(link("eth0", "192.168.7.5", true)), 0) }
-            assert find_routes(node, box).is_empty()
+            provide { AnyWay } { assert routes_out(node, box.key).0.is_empty() }
             node.with_mutex { mut n => note_choice(mut n, .Off { why: "gone" }, 0) }
-            assert find_routes(node, box).is_empty() && lan_state(node).trouble == .Some("gone")
+            provide { AnyWay } { assert routes_out(node, box.key).0.is_empty() }
+            assert lan_state(node).trouble == .Some("gone")
         }?
     }
 }
@@ -269,12 +271,57 @@ test "a device is not dialed where another network leads, and a route to one pla
                     } catch {
                         hako.Lost { reason } => reason
                     }
-                    assert if leads { why == "" } else { why.contains("over another network") }
+                    assert if leads { why == "" } else { why.contains("does not go to it straight") }
                     assert default_ip() == .Some(first.ip.clone())
                     links.with { mut l => l[0].name = "half" }
                     assert default_ip().is_none()
                 }
             }
         }?
+    }
+}
+
+/// An answer with these attributes, for a route of this type.
+priv fn answer_of(kind: u8, attributes: [(u16, Vec<u8>)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for b in [0u8, 0, 0, 0, 24, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 32, 0, 0, 254, 0, 253, kind, 0, 0, 0, 0] { out.push_byte(b) }
+    for (what, value) in attributes { push_attribute(mut out, what, value) }
+    out.set(0, out.len().to_u8())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "only a clear answer about a straight way counts as one" {
+    let (dst, oif): ((u16, Vec<u8>), (u16, Vec<u8>)) = ((1, [10, 77, 0, 1]), (4, [3, 1, 0, 0]))
+    let good = answer_of(1, [dst.clone(), oif.clone(), (7, [10, 77, 0, 2])])
+    assert route_answer(good) == .Some(259)
+    // Cut short anywhere, or longer than it says.
+    for cut in 0..good.len() { assert route_answer(good[0..cut]).is_none() }
+    let longer = good.clone()
+    longer.push(0)
+    assert route_answer(longer).is_none()
+    // Local, broadcast, blackhole, unreachable and prohibited.
+    for kind in [0u8, 2, 3, 6, 7, 8] { assert route_answer(answer_of(kind, [oif.clone()])).is_none() }
+    // Over another device, or many, or wrapped into something else.
+    for what in [5u16, 9, 18, 19, 21, 22] { assert route_answer(answer_of(1, [oif.clone(), (what, [10, 77, 0, 9])])).is_none() }
+    assert route_answer(answer_of(1, [dst.clone()])).is_none() && route_answer(answer_of(1, [oif.clone(), oif.clone()])).is_none()
+    assert route_answer(answer_of(1, [(4, [0, 0, 0, 0])])).is_none() && route_answer(answer_of(1, [(4, [3])])).is_none()
+    // An error, an answer to another question, and one about IPv6.
+    for (at, value) in [(4u64, 2u8), (8, 2), (16, 10)] {
+        let other = good.clone()
+        other[at] = value
+        assert route_answer(other).is_none()
+    }
+}
+
+test "a route is asked for with both addresses and ports" {
+    let q = route_question(Spot { ip: "10.77.0.2", port: 4001 }, Spot { ip: "10.77.0.1", port: 258 })
+    assert q.len() == 68 && low_first(q.view_range(0, 4)) == 68 && low_first(q.view_range(4, 6)) == 26
+    assert std.bytes.eq(q.view_range(28, 68), [
+        8u8, 0, 1, 0, 10, 77, 0, 1, 8, 0, 2, 0, 10, 77, 0, 2, 5, 0, 27, 0, 17, 0, 0, 0, 6, 0, 28, 0, 15, 161, 0, 0, 6, 0, 29, 0, 1, 2, 0, 0,
+    ])
+    provide { std.sys.Host, std.os.Libc, Links.System } {
+        // This device's own address is no other device, and loopback is not the interface `none`.
+        let (a, b) = (Spot { ip: "127.0.0.1", port: 4001 }, Spot { ip: "127.0.0.1", port: 4002 })
+        if std.os.target() is .Linux { assert linux_way(a, b).is_none() && !Links.leads_out("none", a, b) } else { assert Links.leads_out("lo0", a, b) }
     }
 }

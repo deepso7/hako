@@ -62,7 +62,7 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn show_logs(root: str) needs { std.sys.Fs, std.sys.Stdio } {
-    for name in ["desk", "box", "thief"] {
+    for name in ["desk", "box", "thief", "north", "south"] {
         let text: Option<Vec<u8>> = try { std.sys.Fs.read("$root/$name.log")? }
         if text is .Some(t) { std.sys.Stdio.eprintln("$name said:\n${std.text.from_utf8_lossy(t)}") }
     }
@@ -193,13 +193,18 @@ priv fn pair(program: str, at: Device, other: Device)
 
 /// Runs the device in LAN mode.
 priv fn start(program: str, d: Device) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    start_with(program, d, "run --lan --every 20")?
+}
+
+/// Runs the device with these words, which have no spaces.
+priv fn start_with(program: str, d: Device, how: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("nsenter")
     for a in [
         "--net=$SPACES/${d.name}", "/bin/sh", "-c", "exec \"$$@\" >>${d.log} 2>&1", "sh", "env", "HAKO_HOME=${d.home}", program.clone(),
-        "run", "--lan", "--every", "20",
     ] {
         std.sys.arg(mut cmd, a)
     }
+    for a in how.split(" ") { std.sys.arg(mut cmd, a) }
     std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
 }
 
@@ -439,6 +444,7 @@ priv fn run_all(program: str, root: str)
     choose_network(program, file, desk, box)?
     forged(program, file, desk, box, thief)?
     expect(a.wait_within(1)?.is_none(), "the desk ran all the time")?
+    quiet_pair(program, root, file)?
     for d in [desk.clone(), box.clone(), thief.clone()] { expect(is_silent(d)?, "${d.name} sent nothing on its other networks, all the time")? }
     for d in [desk, box] { expect(log_of(d).lines().len() < 60, "the log of ${d.name} stays short")? }
 }
@@ -479,12 +485,12 @@ priv fn meet(program: str, root: str, file: str, desk: Device, box: Device, thie
     // The network changes in the middle of a file.
     let big = "$file-big"
     std.sys.Fs.write(big, std.rand.stream_bytes(2, 100_000_000))?
-    queue(program, desk, big, "box")?
     {
         // Without its folder's lock the box cannot finish, however fast the file comes.
         let lock = std.sys.Fs.open("${box.home}/lock", .Read)?
         defer std.sys.Fs.close_quiet(move lock)
         std.sys.Fs.lock(lock, .Exclusive)?
+        queue(program, desk, big, "box")?
         expect(is_receiving(box), "a large file is on its way")?
         for line in ["in box ip addr del $NET.33/24 dev eth0", "in box ip addr add $NET.35/24 dev eth0"] { let _ = run(line)? }
         std.sys.Clock.sleep(std.time.millis(3_000))
@@ -604,4 +610,123 @@ priv fn forged(program: str, file: str, desk: Device, box: Device, thief: Device
     std.sys.Clock.sleep(std.time.millis(15_000))
     expect(received(box)? == 7, "after its pairing ended the desk gets nothing more in")?
     expect(b.wait_within(1)?.is_none(), "and the box goes on")?
+}
+
+/// How many lines of the device's log have `what`.
+priv fn lines_with(d: Device, what: str) -> u64 needs { std.sys.Fs } { log_of(d).lines().filter({ l => l.contains(what) }).len() }
+
+/// Waits for more than `count` such lines.
+priv fn says_again(d: Device, what: str, count: u64, seconds: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..seconds * 10 {
+        if lines_with(d, what) > count { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+/// Two more devices, of which the south never calls the north. So the north alone decides when there is contact.
+priv fn quiet_pair(program: str, root: str, file: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, hako.Problem, Failed } {
+    let (first, second) = (make_space("north")?, make_space("south")?)
+    defer std.sys.IoChild.abort(move first)
+    defer std.sys.IoChild.abort(move second)
+    plug_in("north", "5")?
+    plug_in("south", "6")?
+    let (north, south) = (set_up(program, root, "north")?, set_up(program, root, "south")?)
+    pair(program, north, south)?
+    lead_astray(program, north, south)?
+    pair(program, south, north)?
+    keep_waits(program, file, north, south)?
+    for d in [north, south] { expect(is_silent(d)?, "${d.name} sent nothing on its other networks, all the time")? }
+}
+
+/// Routes and rules by which packets to the south, which is on this very network, leave the north by its VPN, or not
+/// straight. The south does not know the north, so it is found and never calls.
+priv fn lead_astray(program: str, north: Device, south: Device)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, Failed } {
+    let c = start_with(program, south, "run --lan --listen /ip4/$NET.6/udp/4001/quic-v1")?
+    defer std.sys.IoChild.abort(move c)
+    expect(says(south, "on the local network at", 10), "the south is there")?
+    let _ = run("in north ip addr del 10.99.0.5/32 dev vpn0")?
+    let _ = run("in north ip route add 10.88.0.0/24 dev vpn0 table 77")?
+    let _ = run("in north ip route add $NET.0/24 dev vpn0 table 77")?
+    for (what, add, del) in [
+        ("a VPN without an address", "route add $NET.6/32 dev vpn0", "route del $NET.6/32"),
+        ("a VPN that uses the address of this network", "route add $NET.6/32 dev vpn0 src $NET.5", "route del $NET.6/32"),
+        ("a rule for this device's address", "rule add from $NET.5 lookup 77", "rule del from $NET.5 lookup 77"),
+        ("a rule for UDP", "rule add ipproto 17 dport 4001 lookup 77", "rule del ipproto 17 dport 4001 lookup 77"),
+        ("a gateway", "route add $NET.6/32 via $NET.1", "route del $NET.6/32"),
+        ("a route to nowhere", "route add blackhole $NET.6/32", "route del $NET.6/32"),
+    ] {
+        let _ = run("in north ip $add")?
+        // Over a route to nowhere Linux does not take in what the south announces either. Then the north has to find it
+        // first, and asks who is there every 45 seconds.
+        let unheard = what == "a route to nowhere"
+        let why = if unheard { "it was not found" } else { "does not go to it straight" }
+        let (refusals, tries) = (lines_with(north, why), lines_with(north, "could not reach south"))
+        // Once in this long, so whatever is quicker was woken.
+        let n = start_with(program, north, "run --lan --every 300")?
+        defer std.sys.IoChild.abort(move n)
+        expect(says_again(north, why, refusals, 20) && is_silent(north)?, "nothing is dialed over $what")?
+        let _ = run("in north ip $del")?
+        expect(says_again(north, "could not reach south", tries + 1, if unheard { 60 } else { 40 }), "and it is once that is gone, without a long wait")?
+    }
+}
+
+/// What ends a wait early, and what does not.
+priv fn keep_waits(program: str, file: str, north: Device, south: Device)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, Failed } {
+    let (found, passive) = ("run --lan --listen /ip4/$NET.6/udp/4001/quic-v1 --every 300", "serve --listen /ip4/$NET.6/udp/4001/quic-v1")
+    {
+        let n = start_with(program, north, "run --lan --every 300")?
+        defer std.sys.IoChild.abort(move n)
+        queue(program, north, file, "south")?
+        {
+            let c = start_with(program, south, found)?
+            defer std.sys.IoChild.abort(move c)
+            expect(gets(south, 1, 60)?, "the north knows where the south is")?
+        }
+        let failed = lines_with(north, "could not reach south")
+        queue(program, north, file, "south")?
+        expect(says_again(north, "could not reach south", failed, 90), "it does not get through while the south is away")?
+        // One contact may have been under way when the file was saved, and then another follows it at once.
+        std.sys.Clock.sleep(std.time.millis(40_000))
+        // It neither calls nor announces itself, so the north cannot know that it is back.
+        let c = start_with(program, south, passive)?
+        defer std.sys.IoChild.abort(move c)
+        std.sys.Clock.sleep(std.time.millis(15_000))
+        expect(received(south)? == 1, "and waits, although the south is back")?
+        for line in ["in north ip addr del $NET.5/24 dev eth0", "in north ip addr add $NET.55/24 dev eth0"] { let _ = run(line)? }
+        expect(gets(south, 2, 40)?, "but not at a new address of its own")?
+    }
+    // After content was cut off, the least wait of 60 seconds holds, whatever changes.
+    let n = start_with(program, north, "run --lan --every 60")?
+    defer std.sys.IoChild.abort(move n)
+    let big = "$file-cut"
+    std.sys.Fs.write(big, std.rand.stream_bytes(3, 100_000_000))?
+    let cuts = lines_with(north, "lost contact with south")
+    {
+        let lock = std.sys.Fs.open("${south.home}/lock", .Read)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .Exclusive)?
+        let c = start_with(program, south, found)?
+        defer std.sys.IoChild.abort(move c)
+        queue(program, north, big, "south")?
+        expect(is_receiving(south), "another large file is on its way")?
+    }
+    for stage in std.sys.Fs.list("${south.home}/tmp")? { std.sys.Fs.remove_tree("${south.home}/tmp/${stage.name}")? }
+    expect(says_again(north, "lost contact with south", cuts, 120), "and is cut off")?
+    let since = std.sys.Clock.now()
+    let c = start_with(program, south, passive)?
+    defer std.sys.IoChild.abort(move c)
+    for line in ["in north ip addr del $NET.55/24 dev eth0", "in north ip addr add $NET.56/24 dev eth0"] { let _ = run(line)? }
+    expect(says(north, "on the local network at /ip4/$NET.56/", 15), "the north gets another address at once")?
+    while std.sys.Clock.now() - since < 50 * SECOND {
+        if !std.sys.Fs.list("${south.home}/tmp")?.is_empty() || received(south)? != 2 { fail Failed { why: "the file was sent again too early" } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    expect(gets(south, 3, 60)?, "and sends the file again only after its least wait")?
 }

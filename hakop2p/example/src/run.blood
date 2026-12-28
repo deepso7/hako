@@ -10,6 +10,8 @@ priv const LOOK_NS: u64 = SECOND
 /// A device that was just contacted may call back because of it. A call this soon after is no news, and
 /// without this rule two devices would keep each other calling.
 priv const ECHO_NS: u64 = 5 * SECOND
+/// How often it is looked up where devices were found.
+priv const FOUND_NS: u64 = 2 * SECOND
 /// Each device has a task, and so a thread, of its own.
 priv const MAX_ROUTES: u64 = 32
 
@@ -179,7 +181,7 @@ priv fn keep_on_lan(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<V
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, hakop2p.Links } {
     let (told, unreadable) = ("", "")
     let said: Vec<u64> = []
-    let (seen, place): (Vec<Seen>, Option<str>) = ([], .None)
+    let (seen, place, looked): (Vec<Seen>, Option<str>, Option<u64>) = ([], .None, .None)
     while !std.tasks.scope_cancelled() {
         try {
             hakop2p.follow_lan(node)?
@@ -209,7 +211,11 @@ priv fn keep_on_lan(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<V
                 add_to_crew(crew, found)
                 if !unreadable.is_empty() { say("the pairings can be read again") }
                 unreadable = ""
-                note_found(node, paired, mut seen, heard)
+                let time = std.sys.Clock.now()
+                if looked is .None || (looked is .Some(at) && time - at >= FOUND_NS) {
+                    looked = .Some(time)
+                    note_found(node, paired, mut seen, heard)
+                }
             }
             .Unreadable(why) => {
                 if why != unreadable && may_tell(mut said, std.sys.Clock.now()) {
@@ -223,13 +229,14 @@ priv fn keep_on_lan(node: Shared<Mutex<hakop2p.Node>>, home: str, heard: Mutex<V
     true
 }
 
-/// A device that is found at a new address counts as if it had called. Anyone on the network can cause that, so
+/// A device that is found at a new address, or at one that can be reached again, counts as if it had called. Anyone on the network can cause that, so
 /// it counts only once in `ECHO_NS`.
 priv fn note_found(node: Shared<Mutex<hakop2p.Node>>, paired: [hako.Pairing], mut seen: Vec<Seen>, heard: Mutex<Vec<Heard>>)
-    needs { minip2p.Native, std.sys.Clock } {
+    needs { minip2p.Native, std.sys.Clock, hakop2p.Links } {
     let now = std.sys.Clock.now()
     seen.retain { s => paired.any { p => p.identity.key == s.key } }
-    for p in paired {
+    for i in 0..std.num.min(paired.len(), MAX_ROUTES) {
+        let p = paired[i].clone()
         if !seen.any({ s => s.key == p.identity.key }) { seen.push(Seen { key: p.identity.key.clone(), routes: [], at: .None }) }
         let routes = hakop2p.find_routes(node, p.identity)
         for s in mut seen {

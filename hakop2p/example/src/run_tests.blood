@@ -185,8 +185,8 @@ test "a program that waits for the folder's lock still stops, whether it sends o
             std.sys.Fs.write(file, b"file")?
             queue(desk.home, file, "box")?
             while_locked(desk.home) {
-                // It only answers. If both dialed at once, the desk's first contact could fail, and then the desk
-                // waits for its lock before the box has anything.
+                // It only answers. If both dialed at once, this connection could be closed, and the box would drop its
+                // stage while the desk waits for the lock.
                 let b = spawn_paired(box.home, ["serve", "--listen", box_at.clone()])?
                 defer finish(move b)
                 let ready = std.bytes.Bytes.new()
