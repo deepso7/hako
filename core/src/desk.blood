@@ -408,7 +408,15 @@ priv fn collect_one(mut link: Link, device: Device, e: Errand, offer: Answer, mu
     check_paired(e, .Collect)?
     tell(link, Ask { op: "get", id: item.id.clone() })?
     let a = hear(mut link)?
-    if a.op == "refused" { fail Problem { text: "$from could not hand over ${item.name}: ${printable(a.reason)}" } }
+    if a.op == "refused" {
+        // Another sync of this device may have collected it since it was offered. Nothing is confirmed here: if the
+        // box refuses for another reason, that could end the contact, and the next sync does it if it is still due.
+        if confirm_stored(e.home, .In, item.id, offer.item)? {
+            add_reply(mut report, e.peer, move .AlreadyHere { item, original })
+            return
+        }
+        fail Problem { text: "$from could not hand over ${item.name}: ${printable(a.reason)}" }
+    }
     if a.op != "item" || a.item != offer.item { fail Lost { reason: "unexpected reply to get" } }
 
     let left = item.size

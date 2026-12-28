@@ -171,6 +171,10 @@ priv fn status(home: str) -> u8
         }
         let state = match known {
             .Delivered => if e.item.reply_to is .Some(_) { "collected" } else { "delivered" }
+            // A reply is offered until it is collected or expires, whatever else its receipt says.
+            .Refused(_) if e.item.reply_to.is_some() => {
+                if e.item.is_expired(std.sys.Clock.wall()) { "expired" } else { "waiting for $to to collect it" }
+            }
             .Refused(reason) => "refused: $reason"
             .Expired(offered) => if offered { "expired; may have arrived" } else { "expired" }
             .Unknown(error) => {
@@ -192,31 +196,36 @@ priv fn status(home: str) -> u8
         }
         say("${summary(e.item)}  to $to  $state")
     }
+    let names = names_by_id(sent.entries)
     for e in received.entries {
-        say("${summary(e.item)}  from ${sender_name(home, e.item)}  received${answers(home, e.item)}")
+        say("${summary(e.item)}  from ${sender_name(home, e.item)}  received${answers(names, e.item)}")
     }
     let code = report_damaged(sent, received)
     if failed { 1 } else { code }
 }
 
-/// Names the item a reply belongs to, when this device still has it.
-priv fn answers(home: str, item: Item) -> str needs { std.sys.Fs } {
+priv fn names_by_id(sent: Vec<Entry>) -> std.Map<str, str> {
+    let names: std.Map<str, str> = std.Map.new()
+    for e in sent { names.insert(e.item.id.clone(), e.item.name.clone()) }
+    names
+}
+
+/// Names the item a reply belongs to, when this device still has it. `names` was read for all replies
+/// together, because finding each on its own is slow on a disk that ignores case.
+priv fn answers(names: std.Map<str, str>, item: Item) -> str {
     let .Some(id) = item.reply_to else { return "" }
-    let original = try {
-        find_sent(home, id)?.item.name.clone()
-    } catch {
-        Problem { .. } => short_id(id)
-        std.sys.IoError { .. } => short_id(id)
-    }
-    ", reply to $original"
+    ", reply to ${names.lookup_str(id) ?? short_id(id)}"
 }
 
 priv fn inbox(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem } {
     let _ = open_home(home)?
     let received = list_entries(home, .In)?
     if received.entries.is_empty() { say("Nothing received yet") }
+    let answered: Vec<str> = []
+    for e in received.entries { if e.item.reply_to is .Some(id) { answered.push(id.clone()) } }
+    let names = names_by_id(find_all_sent(home, answered))
     for e in received.entries {
-        say("${summary(e.item)}  from ${sender_name(home, e.item)}${answers(home, e.item)}")
+        say("${summary(e.item)}  from ${sender_name(home, e.item)}${answers(names, e.item)}")
         say("  ${item_file(home, .In, e.item)}")
     }
     report_damaged(received, Listing { entries: [], damaged: [] })

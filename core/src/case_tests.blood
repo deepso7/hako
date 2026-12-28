@@ -3,13 +3,19 @@ namespace hako
 /// The path that names the same file on a disk that ignores case, such as a Mac's: the spelling that
 /// is already there wins.
 priv fn as_stored(path: str) -> str needs { std.sys.Fs } {
-    let dir = std.path.parent(path) ?? ""
+    let above = std.path.parent(path) ?? ""
     let name = std.path.file_name(path) ?? ""
-    let there = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return path.clone() }
+    if above.is_empty() || name.is_empty() { return path.clone() }
+    let dir = if above == "/" { "" } else { as_stored(above) }
+    let there = try {
+        std.sys.Fs.list(if dir.is_empty() { "/" } else { dir })?
+    } catch {
+        std.sys.IoError { .. } => return "$dir/$name"
+    }
     for e in there {
         if std.text.eq_ignore_ascii_case(e.name, name) { return "$dir/${e.name}" }
     }
-    path.clone()
+    "$dir/$name"
 }
 
 priv fn as_stored_os(path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } {
@@ -23,6 +29,8 @@ layer CaselessFs: std.sys.Fs needs { std.sys.Fs } {
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
         std.sys.Fs.open_mode_os(as_stored_os(path), how, mode)?
     }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(as_stored(dir))? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(as_stored(path))? }
     fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
         std.sys.Fs.stat_os(as_stored_os(path))?
     }
@@ -33,6 +41,10 @@ layer CaselessFs: std.sys.Fs needs { std.sys.Fs } {
     fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         std.sys.Fs.rename_os(as_stored_os(from), as_stored_os(to))?
     }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(as_stored(path), mode)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(as_stored_os(dir))? }
     ..
 }
 
@@ -124,5 +136,325 @@ test "two spellings that an earlier version enrolled can both still be changed a
         assert pair_code(box_card(), agree("Box", box_card()))? is .Some(.Conflict)
         assert remove_code("box")?.is_none() && peer_names("/desk")? == ["Box"]
         assert pair_code(box_card(), agree("Box", box_card()))?.is_none()
+    }
+}
+
+test "a file that only a disk ignoring case takes for a new record is never replaced" {
+    for file in ["box.JSON", "Box.JSON", "BOX.Json"] {
+        for dir in ["peers", "pairs"] {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                old_desk()?
+                upgrade_home("/desk")?
+                std.sys.Fs.make_dir_all("/desk/pairs")?
+                put_text("/desk/$dir/$file", "mine")?
+                provide { CaselessFs } {
+                    if dir == "peers" {
+                        assert save_code(known_as("box", BOX))? is .Some(.Conflict)
+                    } else {
+                        assert pair_code(box_card(), agree("box", box_card()))? is .Some(.Conflict)
+                        assert new_code("box", [ITEM])? is .Some(.Conflict)
+                    }
+                }
+                assert [e.name.clone() for e in std.sys.Fs.list("/desk/$dir")?] == [file.clone()]
+                assert std.sys.Fs.read_text("/desk/$dir/$file")? == "mine"
+
+                // Another name is free, and so is this one once the file is gone.
+                provide { CaselessFs } {
+                    let far = card_of(REPLY, OTHER_KEY)
+                    assert save_code(known_as("far", REPLY))?.is_none() && pair_code(far, agree("far", far))?.is_none()
+                    std.sys.Fs.remove("/desk/$dir/$file")?
+                    assert save_code(known_as("box", BOX))?.is_none()
+                    assert pair_code(box_card(), agree("box", box_card()))?.is_none()
+                }
+                assert find_peer("/desk", "box")?.id == BOX && pairing_names("/desk")?.contains("box")
+            }
+        }
+    }
+    // Where the disk tells them apart, the file is in nobody's way.
+    provide { std.sys.MemFs } {
+        old_desk()?
+        put_text("/desk/peers/box.JSON", "mine")?
+        assert save_code(known_as("box", BOX))?.is_none() && find_peer("/desk", "box")?.id == BOX
+        assert std.sys.Fs.read_text("/desk/peers/box.JSON")? == "mine"
+    }
+}
+
+/// Unlike the other sample IDs, this one has letters.
+priv const LETTERS: str = "abcdefab-cdef-4abc-8def-abcdefabcdef"
+
+/// A box with one reply for the paired desk, whose folder was renamed to `folder`.
+priv fn box_with_folder(side: Side, folder: str)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem } {
+    paired_box(true, true)?
+    std.sys.Fs.remove_tree(item_dir("/box", .Out, REPLY))?
+    let item = Item { id: LETTERS, ..parse_item(REPLY_TEXT)? }
+    let dir = new_stage("/box")?
+    put_text("$dir/file/${item.name}", "patch")?
+    if side == .Pinned {
+        let _ = make_dir(side_dir("/box", side))?
+        write_pin(dir, LETTERS, box_guest())?
+    }
+    let _ = publish("/box", side, dir, item, std.json.encode(item))?
+    respell(side, folder)?
+}
+
+/// Renames the folder of the item. In two steps, because `CaselessFs` keeps the spelling that is there.
+priv fn respell(side: Side, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(item_dir("/box", side, LETTERS), "/box/moving")?
+    std.sys.Fs.rename("/box/moving", item_dir("/box", side, folder))?
+}
+
+priv fn letters_code(side: Side) -> Option<Code> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = load_entry("/box", side, LETTERS)?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+test "an item whose folder has another spelling is not shown, and not handed over by its ID either" {
+    let list = line(Ask { op: "list" })
+    let asks: Vec<Vec<u8>> = [line(Ask { op: "get", id: LETTERS }), line(Ask { op: "ack", id: LETTERS })]
+    for side in [Side.Out, .Pinned] {
+        for folder in [LETTERS, std.text.ascii_upper_str(LETTERS), "Abcdefab-cdef-4abc-8def-abcdefabcdef"] {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, CaselessFs } {
+                box_with_folder(side, folder)?
+                let shown = [i.id.clone() for i in list_held("/box", DESK)?]
+                if folder == LETTERS {
+                    assert shown == [LETTERS] && letters_code(side)?.is_none() && say([list.clone()])? == "reply end"
+                    assert say(asks)? == "item content" && read_receipt("/box", LETTERS)? is .Some(r) && r.stored
+                } else {
+                    assert shown.is_empty() && letters_code(side)? is .Some(.NotFound) && say([list.clone()])? == "end"
+                    assert say(asks)? == "refused stopped" && read_receipt("/box", LETTERS)?.is_none()
+                }
+            }
+        }
+    }
+}
+
+test "a received item whose folder has another spelling is not confirmed or answered" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, CaselessFs } {
+        paired_box(true, true)?
+        let item = sample_item(LETTERS, "a.log", b"")
+        assert say([put_line(item)])? == "ready stored" && say([put_line(item)])? == "stored"
+        let upper = std.text.ascii_upper_str(LETTERS)
+        respell(.In, upper)?
+        // Not a refusal, so the desk keeps its copy and tries again.
+        assert inbox_names()? == "" && say([put_line(item)])? == "failed"
+        put_text("/f", "x")?
+        let answered = try {
+            let _ = save_reply("/box", LETTERS, "/f")?
+            true
+        } catch {
+            Problem { code, .. } => code != .NotFound
+            _ => ?
+        }
+        assert !answered && [e.name.clone() for e in std.sys.Fs.list("/box/in")?] == [upper]
+    }
+}
+
+test "a link in place of an item's folder is not shown, and not handed over either" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        box_with_folder(.Out, LETTERS)?
+        std.sys.Fs.rename(item_dir("/box", .Out, LETTERS), "/box/elsewhere")?
+        std.sys.Fs.symlink("/box/elsewhere", item_dir("/box", .Out, LETTERS))?
+        assert list_held("/box", DESK)?.is_empty()
+        assert say([line(Ask { op: "get", id: LETTERS })])? == "refused"
+    }
+}
+
+/// Fails to list the folder `path` more than `allowed` times.
+layer FewLists(move path: str, allowed: u64): std.sys.Fs needs { std.sys.Fs } {
+    let lists: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == path && lists.fetch_add(1, .Relaxed) >= allowed { fail std.sys.io(.Other { code: 5 }, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "one item is found without a listing where the disk tells case apart, and all of them with one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        box_with_folder(.Out, LETTERS)?
+        provide { FewLists("/box/out", 0) } { assert find_sent("/box", LETTERS)?.item.id == LETTERS }
+        provide { FewLists("/box/out", 1) } { assert list_held("/box", DESK)?.len() == 1 }
+        provide { CaselessFs, FewLists("/box/out", 1) } { assert find_sent("/box", LETTERS)?.item.id == LETTERS }
+        provide { CaselessFs, FewLists("/box/out", 1) } { assert list_held("/box", DESK)?.len() == 1 }
+    }
+}
+
+/// What saving "box" says, as a peer or as a pairing, on a disk that ignores case.
+priv fn box_trouble(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        provide { CaselessFs } {
+            if dir == "peers" {
+                save_peer("/desk", known_as("box", BOX))?
+            } else {
+                save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+            }
+        }
+        ""
+    } catch {
+        Problem { text, .. } => text
+        _ => ?
+    }
+}
+
+test "only a file that is no record is to be moved away, never a device under another spelling" {
+    for dir in ["peers", "pairs"] {
+        provide { std.sys.MemFs } {
+            old_desk()?
+            upgrade_home("/desk")?
+            let far = card_of(REPLY, OTHER_KEY)
+            if dir == "peers" {
+                save_peer("/desk", known_as("Box", REPLY))?
+            } else {
+                save_pairing("/desk", identity_of(OWN_KEY), far, agree("Box", far))?
+            }
+            let good = std.sys.Fs.read_text("/desk/$dir/Box.json")?
+            assert box_trouble(dir)? == "box differs only in case from Box, which is already enrolled"
+            put_text("/desk/$dir/Box.json", good.replace(REPLY, BOX))?
+            assert box_trouble(dir)? == "that device is already enrolled as Box"
+            put_text("/desk/$dir/Box.json", "{")?
+            assert box_trouble(dir)? == "/desk/$dir/Box.json is damaged"
+
+            std.sys.Fs.rename("/desk/$dir/Box.json", "/desk/$dir/box.JSON")?
+            let stray = box_trouble(dir)?
+            assert stray.starts_with("/desk/$dir has a file whose name differs only in case from box.json. Move it away first")
+        }
+    }
+}
+
+/// Puts something that says "stored" where a pinned item with the ID `LETTERS` would be.
+priv fn put_shadow(how: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let place = "/box/pinned/${if how == "capitals" { std.text.ascii_upper_str(LETTERS) } else { LETTERS }}"
+    let real = if how == "link" { "/box/elsewhere" } else { place.clone() }
+    std.sys.Fs.make_dir_all("/box/pinned")?
+    std.sys.Fs.make_dir_all(real)?
+    put_text("$real/receipt.json", std.json.encode(Receipt { v: LAYOUT, id: LETTERS, stored: true, reason: "", at: "" }))?
+    if how == "link" { std.sys.Fs.symlink(real, place)? }
+    if how == "copy" {
+        put_text("$real/item.json", std.sys.Fs.read_text("${item_dir("/box", .Out, LETTERS)}/item.json")?)?
+        write_pin(real, LETTERS, box_guest())?
+    }
+}
+
+/// What pairing the desk anew, or else letting the paired desk collect, fails with for a user who saw nothing.
+priv fn unseen_code(anew: bool) -> Option<Code>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    try {
+        if anew {
+            let consent = Consent { collect: true, ..agree("desk", desk_card()) }
+            save_new_pairing("/box", identity_of(OWN_KEY), desk_card(), consent, [])?
+        } else {
+            let .Some(was) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is not paired" } }
+            save_allowed("/box", was, Allowed { accept: true, collect: true }, [])?
+        }
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+priv fn check_shadow(how: str, reply: bool, anew: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, Problem, std.Malformed } {
+    box_with_folder(.Out, LETTERS)?
+    let record = "${item_dir("/box", .Out, LETTERS)}/item.json"
+    let item = parse_item(std.sys.Fs.read_text(record)?)?
+    if !reply { put_text(record, std.json.encode(Item { reply_to: .None, ..item }))? }
+    if anew {
+        remove_peer("/box", "desk")?
+    } else {
+        save_pairing("/box", identity_of(OWN_KEY), desk_card(), Consent { accept: true, ..agree("desk", desk_card()) })?
+    }
+    put_shadow(how)?
+
+    let trouble = try {
+        let _ = list_held("/box", DESK)?
+        ""
+    } catch {
+        Problem { code, text } => if code == .Damaged { text } else { "" }
+        _ => ?
+    }
+    assert trouble.contains(LETTERS) && unseen_code(anew)? is .Some(.Damaged)
+    // It is in nobody else's way, and a permission or a pairing can still be taken back.
+    assert list_held("/box", BOX)?.is_empty()
+    if !anew {
+        let .Some(was) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is gone" } }
+        save_allowed("/box", was, Allowed { accept: false, collect: false }, [])?
+        drop_pairing("/box", "desk", .Some(was))?
+    }
+    assert pairing_names("/box")?.is_empty()
+
+    // Once that is gone, the item is shown, and has to be agreed to.
+    std.sys.Fs.remove_tree("/box/pinned")?
+    assert [i.id.clone() for i in list_held("/box", DESK)?] == [LETTERS] && unseen_code(true)? is .Some(.Conflict)
+}
+
+test "an item that something in `pinned` hides stops a new permission, and never one from being taken back" {
+    for how in ["link", "copy", "capitals"] {
+        for reply in [true, false] {
+            for anew in [true, false] {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+                    if how == "capitals" {
+                        provide { CaselessFs } { check_shadow(how, reply, anew)? }
+                    } else {
+                        check_shadow(how, reply, anew)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fails to list the folder `path` the first time only.
+layer FailsFirstList(move path: str): std.sys.Fs needs { std.sys.Fs } {
+    let lists: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == path && lists.fetch_add(1, .Relaxed) == 0 { fail std.sys.io(.Other { code: 5 }, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "several items are found with one listing at most, and only by their exact IDs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        box_with_folder(.Out, LETTERS)?
+        put_text("/f", "x")?
+        let other = save_outgoing("/box", open_home("/box")?, "/f", DESK, "desk", .None)?.item.id
+        let ids = [LETTERS, other.clone(), LETTERS, REPLY, "../out/$LETTERS", std.text.ascii_upper_str(LETTERS)]
+        provide { FewLists("/box/out", 0) } { assert [e.item.id.clone() for e in find_all_sent("/box", ids)] == [LETTERS, other.clone()] }
+        provide { CaselessFs, FewLists("/box/out", 1) } {
+            assert [e.item.id.clone() for e in find_all_sent("/box", ids)] == [LETTERS, other.clone()]
+        }
+        // A listing that fails is not tried again for the next one, and finds nothing.
+        provide { CaselessFs, FailsFirstList("/box/out") } { assert find_all_sent("/box", ids).is_empty() }
+        respell(.Out, std.text.ascii_upper_str(LETTERS))?
+        provide { CaselessFs } { assert [e.item.id.clone() for e in find_all_sent("/box", ids)] == [other] }
+    }
+}
+
+test "a reply whose folder changes on the way is not confirmed" {
+    let asks: Vec<Vec<u8>> = [hello_as(DESK), line(Ask { op: "get", id: LETTERS }), line(Ask { op: "ack", id: LETTERS })]
+    for change in [Change.Nothing, .Respelled, .Linked, .Shadowed] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, CaselessFs } {
+            box_with_folder(.Out, LETTERS)?
+            // The sixth step reads the `ack`, after the greeting, the item and its content.
+            let script = new_script(asks, 5, change)
+            defer std.sync.Shared.release_mutex(move script)
+            let ended = converse_as(identity_of(KEY), script)?
+            assert said(script).contains("patch") && ended.is_none() == (change == .Nothing)
+            if change != .Nothing {
+                for dir in ["/box/out", "/box/pinned", "/box/elsewhere"] {
+                    assert !std.sys.Fs.exists("$dir/$LETTERS/receipt.json")? && !std.sys.Fs.exists("$dir/receipt.json")?
+                }
+            }
+        }
     }
 }

@@ -59,6 +59,14 @@ pub struct Pairing {
     pub collect: bool = false
 }
 
+/// What a paired device may do from now on. Both have to be said, so that neither is taken back by mistake.
+@derive(Copy)
+pub struct Allowed {
+    /// As in `Consent`.
+    pub accept: bool
+    pub collect: bool
+}
+
 /// The two ends of one connection, as its transport proved them.
 priv struct Guest {
     mine: Identity
@@ -215,6 +223,108 @@ priv fn upgrade_home(home: str) needs { std.sys.Fs } fails { std.sys.IoError, Pr
 
 priv fn save_pairing(home: str, mine: Identity, card: Card, consent: Consent)
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let new = agreed_pairing(home, mine, card, consent)?
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { => place_pairing(home, new)? }?
+}
+
+/// As `save_pairing`, only if there is no pairing to replace and exactly the items `held` are here for it.
+priv fn save_new_pairing(home: str, mine: Identity, card: Card, consent: Consent, held: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let new = agreed_pairing(home, mine, card, consent)?
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
+        if has_record(pairing_dir(home), new.name)? {
+            fail Problem { code: .Conflict, text: "${new.name} is already paired. Nothing was changed" }
+        }
+        // Saving and settling an item take the lock too, so nothing is added before the pairing is there.
+        if !are_exactly(review_held(home, new.id, false)?, held) {
+            fail Problem { code: .Conflict, text: "what is held here for ${new.name} has changed. Nothing was paired" }
+        }
+        place_pairing(home, new)?
+    }?
+}
+
+/// Changes what a paired device may do, only if its record still says exactly what `was` does. Anything is allowed
+/// anew only beside records that agree with this one, and collecting only if exactly the replies `seen` are held for it.
+priv fn save_allowed(home: str, was: Pairing, to: Allowed, seen: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
+        let device = open_home(home)?
+        let known = device.v == PAIRED_LAYOUT && has_record(pairing_dir(home), was.name)?
+        let found = if known { read_pairing(home, was.name)? } else { Option<Pairing>.None }
+        let .Some(p) = found else { fail not_paired(was.name) }
+        check_unchanged(p, was)?
+        if p.accept != was.accept || p.collect != was.collect {
+            fail Problem { code: .Conflict, text: "what ${p.name} may do has changed meanwhile, and was left like that" }
+        }
+        if (to.accept && !p.accept) || (to.collect && !p.collect) {
+            // What pairing it would check too: a folder that was restored or edited can hold records that contradict
+            // this one. Nothing else needs that, so that they never keep a permission from being taken back.
+            check_other(device, p.id)?
+            check_ends(p.mine, p.identity)?
+            check_taken(home, p.name, p.id, false)?
+            check_keys(home, p)?
+        }
+        if to.collect && !p.collect {
+            if !are_exactly(review_held(home, p.id, true)?, seen) {
+                fail Problem { code: .Conflict, text: "the replies held here for ${p.name} have changed. Nothing was changed" }
+            }
+        }
+        // Also when nothing differs: an earlier try may have failed to flush it.
+        write_record("${pairing_dir(home)}/${p.name}.json", std.json.encode(Pairing { accept: to.accept, collect: to.collect, ..p }))?
+    }?
+}
+
+/// Removes one pairing and nothing else. Without `was`, only one that does not count as it is.
+priv fn drop_pairing(home: str, name: str, was: Option<Pairing>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
+        if has_record(pairing_dir(home), name)? { check_droppable(home, name, was)? }
+        // Flushes even when there is none: the removal before this one may have failed to.
+        if !remove_record(pairing_dir(home), name)? { fail not_paired(name) }
+    }?
+}
+
+/// Fails unless the record is the pairing `was`, or, without that, is known to be of no use.
+priv fn check_droppable(home: str, name: str, was: Option<Pairing>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let found = try {
+        read_pairing(home, name)?
+    } catch {
+        // Damage does not say whose it was, so only someone who knows of the damage can mean this record.
+        Problem { code, .. } if code == .Damaged && was.is_none() => return
+        // It may be a good one that cannot be read just now.
+        std.sys.IoError { kind, .. } => fail Problem {
+            code: .Damaged,
+            text: "the pairing of $name cannot be read (${storage_reason(kind)}), so it was not removed. Try again. Removing the device altogether ends it unread, and also forgets how to reach it if it is enrolled",
+        }
+        _ => ?
+    }
+    let .Some(p) = found else { return }
+    if was is .Some(w) {
+        check_unchanged(p, w)?
+    } else if open_home(home)?.v == PAIRED_LAYOUT {
+        fail Problem { code: .Conflict, text: "the pairing of $name can be read, so look at it first. Nothing was changed" }
+    }
+}
+
+/// Fails if `p`, as it is now, is not with the same device and keys as `was`.
+priv fn check_unchanged(p: Pairing, was: Pairing) fails { Problem } {
+    if p.name != was.name || p.id != was.id || !is_same(p.identity, was.identity) || !is_same(p.mine, was.mine) {
+        fail Problem { code: .Conflict, text: "${p.name} was paired anew with another ID or key. Nothing was changed" }
+    }
+}
+
+priv fn not_paired(name: str) -> Problem {
+    Problem { code: .NotEnrolled, text: "${printable(name)} is not paired any more. Nothing was changed" }
+}
+
+priv fn are_exactly(items: Vec<Item>, ids: [str]) -> bool {
+    items.len() == ids.len() && !items.any({ i => !ids.any({ id => id == i.id }) })
+}
+
+/// The record for `card`, once it is the one that was confirmed and this folder may hold it.
+priv fn agreed_pairing(home: str, mine: Identity, card: Card, consent: Consent) -> Pairing
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     check_device_name(consent.name)?
     check_card(card)?
@@ -228,32 +338,41 @@ priv fn save_pairing(home: str, mine: Identity, card: Card, consent: Consent)
             code: .NotAllowed, text: "this folder has not been upgraded for pairing. Nothing was enrolled",
         }
     }
-    let new = Pairing {
+    Pairing {
         v: LAYOUT, name: consent.name.clone(), id: card.id.clone(), identity: card.identity.clone(),
         mine: mine.clone(), accept: consent.accept, collect: consent.collect,
     }
-    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
-        check_taken(home, new.name, new.id, !has_record(pairing_dir(home), new.name)?)?
-        for other in list_pairings(home)? {
-            // This device may have changed its key since, but a key was never both its own and another's.
-            if is_same(new.identity, other.mine) || is_same(new.mine, other.identity) {
-                fail Problem { code: .Conflict, text: "a key of this device cannot be the key of another" }
-            }
-            if is_same(new.identity, other.identity) != (new.name == other.name) {
-                fail Problem {
-                    code: .Conflict,
-                    text: if new.name == other.name {
-                        "${new.name} is already paired with a different key. Remove it first"
-                    } else {
-                        "that key already belongs to ${other.name}"
-                    },
-                }
+}
+
+/// The part of `save_pairing` that needs the lock, which the caller holds.
+priv fn place_pairing(home: str, new: Pairing) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let is_new = !has_record(pairing_dir(home), new.name)?
+    check_taken(home, new.name, new.id, is_new)?
+    if is_new { check_path_free(pairing_dir(home), new.name)? }
+    check_keys(home, new)?
+    let _ = make_dir(pairing_dir(home))?
+    sync_dir(home)?
+    write_record("${pairing_dir(home)}/${new.name}.json", std.json.encode(new))?
+}
+
+/// Fails if the keys of `new` contradict those of another pairing.
+priv fn check_keys(home: str, new: Pairing) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    for other in list_pairings(home)? {
+        // This device may have changed its key since, but a key was never both its own and another's.
+        if is_same(new.identity, other.mine) || is_same(new.mine, other.identity) {
+            fail Problem { code: .Conflict, text: "a key of this device cannot be the key of another" }
+        }
+        if is_same(new.identity, other.identity) != (new.name == other.name) {
+            fail Problem {
+                code: .Conflict,
+                text: if new.name == other.name {
+                    "${new.name} is already paired with a different key. Remove it first"
+                } else {
+                    "that key already belongs to ${other.name}"
+                },
             }
         }
-        let _ = make_dir(pairing_dir(home))?
-        sync_dir(home)?
-        write_record("${pairing_dir(home)}/${new.name}.json", std.json.encode(new))?
-    }?
+    }
 }
 
 priv fn pairing_dir(home: str) -> str { "$home/pairs" }
@@ -366,18 +485,62 @@ priv fn name_of(home: str, id: str, claimed: str) -> str needs { std.sys.Fs } {
 
 priv fn held_for(home: str, id: str) -> u64
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
-    let count: u64 = 0
+    list_held(home, id)?.len()
+}
+
+/// Fails on any record that cannot be read, whoever it is for: only the record would say so, and once it is
+/// readable again a device paired meanwhile could get the item.
+priv fn list_held(home: str, id: str) -> Vec<Item>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    sort_held(home, id)?.0
+}
+
+/// As `list_held`, before something is allowed because of it. The caller holds the lock. The process that saved a
+/// receipt may have died before it was flushed. A power cut could then take the receipt back, but not the
+/// permission, and the device would get what the user was never shown. With `only_replies`, for a permission that
+/// hands over nothing else, a disk that fails to flush the receipt of a file does not matter.
+priv fn review_held(home: str, id: str, only_replies: bool) -> Vec<Item>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let (held, settled) = sort_held(home, id)?
+    for (side, item) in settled {
+        if !only_replies || item.reply_to.is_some() { sync_dir(item_dir(home, side, item.id))? }
+    }
+    if only_replies { held.filter { i => i.reply_to.is_some() } } else { held }
+}
+
+/// The items for the device `id` that are not settled, and those that are, with where they are kept.
+priv fn sort_held(home: str, id: str) -> (Vec<Item>, Vec<(Side, Item)>)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let out: Vec<Item> = []
+    let settled: Vec<(Side, Item)> = []
     // Those for another key are counted too, because pairing with that key would release them.
     for side in [Side.Out, .Pinned] {
-        for e in list_entries(home, side)?.entries {
+        let found = list_entries(home, side)?
+        if found.damaged.get_view(0) is .Some(d) {
+            fail Problem {
+                code: .Damaged,
+                text: "the item ${d.id} cannot be read (${d.reason}), and could be for that device. Repair ${item_dir(home, side, d.id)} or move it away",
+            }
+        }
+        for e in found.entries {
             if e.item.to != id { continue }
+            // Its receipt would be read from the other place, and say nothing about this copy.
+            if sent_side(home, e.item.id)? != side {
+                fail Problem {
+                    code: .Damaged,
+                    text: "the item ${e.item.id} is in out/, and there is something under its ID in pinned/ too, perhaps in capitals. Look at both in $home and move the wrong one away",
+                }
+            }
             match item_state(home, e.item)? {
-                .Delivered | .Refused { .. } => {}
-                _ => count += 1
+                .Delivered => settled.push((side, e.item.clone()))
+                // A reply is offered until it is collected, whatever else its receipt says.
+                .Refused { .. } if e.item.reply_to.is_none() => settled.push((side, e.item.clone()))
+                // Also what expired: once the clock is set back, the device could get it after all.
+                _ => out.push(e.item.clone())
             }
         }
     }
-    count
+    (out, settled)
 }
 
 // Asking

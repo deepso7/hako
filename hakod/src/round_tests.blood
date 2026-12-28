@@ -70,6 +70,11 @@ test "a peer that keeps its replies is logged once and does not slow the syncs d
     assert describe(hako.SyncReport { peers: [peer("box", .Finished)] }, []) == ["in contact with box"]
 }
 
+test "a reply that was here before is logged as that, and not as confirmed" {
+    let r = hako.SyncReport { replies: [reply(.AlreadyHere { item: item("r"), original: item("f") })] }
+    assert describe(r, []) == ["already had 33333333 r from box"] && !is_troubled(r)
+}
+
 test "expired items are left for the command to announce" {
     let late = hako.ReplyOutcome.Expired { item: item("r"), original: item("f"), path: "" }
     let r = hako.SyncReport { sent: [sent(.Expired(true))], replies: [reply(move late)] }
