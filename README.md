@@ -140,6 +140,7 @@ presence: box last reached 91 s ago
 | `hako init --name NAME` | Sets up the Hako folder: `$HAKO_HOME`, or `~/.local/share/hako` |
 | `hako peer add NAME --ssh HOST --allow send,return` | Shows the other side's ID, asks you to confirm, then remembers it. Use `--local PATH` for a folder on this machine |
 | `hako peer remove NAME` | Stops all contact. Spell the name as you enrolled it |
+| `hako devices` | Lists this device and every one you enrolled or paired, with its ID and what is allowed. Contacts nobody |
 | `hako send FILE --to NAME` | Saves a copy, then tries to deliver it |
 | `hako sync` | Retries what is unsettled and collects replies |
 | `hako` | Lists items and their last known state |
@@ -152,6 +153,29 @@ presence: box last reached 91 s ago
 | `1` | Something failed, was refused or has expired |
 | `2` | Wrong usage; nothing changed |
 | `3` | Saved, but some of it is still waiting or unknown |
+
+### What `hako devices` shows
+
+```text
+desk  ID 0b0e…  this device
+box  ID 7d41…
+  enrolled over SSH at box; presence unknown
+  this device may send files and collect replies
+phone  ID c2a9…
+  paired by its minip2p key 12D3…; presence unknown
+  paired with this device's key 12D3…; not checked whether that is still its key
+  if it is, this device may send files and collect replies
+  if it is, it may only send files here
+```
+
+IDs and keys are shown whole; they are cut short here.
+
+- **"Presence unknown" does not mean off.** The command contacts nobody and cannot ask a running `hakod` or `hako-paired`, so it always says this.
+- **Names are the ones you gave.** What a device calls itself is not shown. One that is both enrolled and paired is listed once if name and ID are the same.
+- **A pairing counts only while this device still has the key it was made with.** `hako` does not read that key, so it says that this was not checked. Compare it with the key that `hako-paired setup` printed.
+- **Devices that share a name, an ID or a key are listed apart,** each with the conflict, and the command exits `1`. Hako refuses to make such a conflict, but a restored or edited folder can have one. `hako peer remove NAME` removes both the enrolment and the pairing with that name.
+- **A record that cannot be used is named,** the others are still listed, and the command exits `1`.
+- **Only devices you added are listed.** A desk that sends to this box over SSH is not, unless you enrolled or paired it here too.
 
 ## What to expect
 
@@ -201,6 +225,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `report.blood` | The events the desk tells while it works |
 | `outcome.blood` | What a call returns about each peer, item and reply |
 | `pairing.blood` | Which devices may ask this one for something, by proved key |
+| `devices.blood` | The list of all devices, enrolled and paired, with what is allowed and what is known about their presence |
 | `host.blood` | What a program with its own transport calls to pair and to let paired devices in |
 
 | File in `src/` | Holds |
@@ -208,6 +233,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `stdio.blood` | The box's connection over standard input and output, for `hako stdio` |
 | `print.blood` | The line printed for each event |
 | `finish.blood` | News of expired items, told once, and the exit code |
+| `devices.blood` | What `hako devices` prints |
 | `main.blood` | Commands and their output |
 
 `hakod` is a third package, in `hakod/`. It uses only the library, never the command's code.
@@ -254,6 +280,8 @@ Add the library by commit, because its names can change from one commit to the n
 | `probe_over`, `deliver_over`, `sync_all_over` | The same three over a connection of your own |
 | `serve` | Answers a desk over a connection of your own |
 | `list_entries`, `item_state` | Reads the items and their last known state |
+| `list_devices` | Lists this device and the enrolled and paired ones, with permissions and conflicts. Contacts nobody |
+| `note_enrolled`, `note_paired` | Adds to that list what your program knows about reaching a device. Saves nothing |
 
 `probe`, `deliver` and `sync_all` need the path of a `hako` program, and tell events to a `Report`; `Report.Silent` ignores them.
 
@@ -268,6 +296,10 @@ To reach a device without starting a program, provide a `Transport` and use the 
 `deliver` and `sync_all` return a `SyncReport`: one outcome for each peer, item and reply that the call handled. A call that does not fail may still have delivered nothing, so read `sent`. For example, an item whose device is no longer enrolled is listed as `Waiting` or `Unknown`, with `NotEnrolled` as the reason. A report says what that call learned and `item_state` says what is known now, so the two can differ.
 
 Every report lists the expired items it met, again each time, so your program keeps its own record of what its user has seen. The command keeps its record in `notices/` in the Hako folder. The library never reads or writes that, so your program cannot use up the command's notices.
+
+`list_devices` gives every device the presence `Unknown`. A program that contacts devices can note `Reached` or `Offline`, separately for an enrolment, by its ID and place, and for a pairing, by both proved keys. Note `Offline` only after a try that failed: a device that was not tried is `Unknown`.
+
+Pass your transport's own identity to `list_devices` if you have it. A pairing with an earlier key, which `list_paired` leaves out, is then listed with the standing `OldKey`. Without it every pairing is `Unchecked`, so do not show it as trusted.
 
 ### Letting paired devices in
 

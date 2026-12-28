@@ -1,0 +1,52 @@
+namespace hako
+
+test "devices are listed without contact, and never said to be there or off" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let home = "$root/desk"
+            let (desk, box) = (open_home(home)?.id, open_home("$root/box")?.id)
+            let place = printable(find_peer(home, "box")?.address)
+            // Neither a box that is there nor one that is gone changes a word.
+            for gone in [false, true] {
+                if gone { std.sys.Fs.remove_tree("$root/box")? }
+                let r = run_hako(home, ["devices"], "")?
+                assert r.code == 0 && r.err == ""
+                assert r.out == "desk  ID $desk  this device\nbox  ID $box\n  enrolled at $place; presence unknown\n  this device may only send files\n"
+            }
+
+            std.sys.Fs.write("$home/device.json", std.bytes.of_str(std.json.encode(Device { v: PAIRED_LAYOUT, id: desk, name: "desk" })))?
+            std.sys.Fs.make_dir_all("$home/pairs")?
+            let phone = Pairing {
+                v: LAYOUT, name: "phone", id: ITEM, accept: true,
+                identity: Identity { transport: "example.link", key: "KeyOfPhone" },
+                mine: Identity { transport: "example.link", key: "KeyOfDesk" },
+            }
+            std.sys.Fs.write("$home/pairs/phone.json", std.bytes.of_str(std.json.encode(phone)))?
+            let two = run_hako(home, ["devices"], "")?
+            assert two.code == 0 && two.out.ends_with(
+                "phone  ID $ITEM\n  paired by its example.link key KeyOfPhone; presence unknown\n  paired with this device's key KeyOfDesk; not checked whether that is still its key\n  if it is, this device may send files and collect replies\n  if it is, it may only send files here\n",
+            )
+
+            // A restored backup can bring back another device under a name that is in use.
+            let other = Pairing { name: "box", ..phone }
+            std.sys.Fs.write("$home/pairs/box.json", std.bytes.of_str(std.json.encode(other)))?
+            std.sys.Fs.write("$home/peers/bad.json", b"{")?
+            let odd = run_hako(home, ["devices"], "")?
+            assert odd.code == 1 && odd.out.contains("box  ID $box\n") && odd.out.contains("box  ID $ITEM\n")
+            assert odd.out.contains("  conflict: another device has the same name\n")
+            assert odd.out.contains("; the pairing does not count\n  this device may not send files or collect replies\n  it may not send files or collect replies here\n")
+            assert odd.err.starts_with("hako: cannot use the enrolment of bad: ")
+        }?
+    }
+}
+
+test "offline is said only when a program found that out" {
+    assert presence_text(.Unknown) == "presence unknown" && presence_text(.Offline) == "offline"
+    assert presence_text(.Reached { ago_ns: 91_500_000_000 }) == "last reached 91 s ago"
+}
+
+test "what a record says about its place cannot disguise a line" {
+    let p = Peer { v: LAYOUT, name: "box", id: ITEM, transport: "x\ny", address: "a\u{1b}[2Kb", send: true, back: true }
+    assert place_text(p) == "over x?y at a?[2Kb"
+}

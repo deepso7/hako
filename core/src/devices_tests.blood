@@ -1,0 +1,144 @@
+namespace hako
+
+priv fn known(d: Devices, name: str, id: str) -> KnownDevice fails { Problem } {
+    let found = d.known.filter { k => k.name == name && k.id == id }
+    if found.len() != 1 { fail Problem { text: "${found.len()} entries for $name" } }
+    found[0].clone()
+}
+
+/// Writes records as they are, as a restored backup would.
+priv fn put_peer(p: Peer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_text("/desk/peers/${p.name}.json", std.json.encode(p))?
+}
+
+priv fn put_pairing(name: str, id: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/desk/pairs")?
+    let p = Pairing {
+        v: LAYOUT, name: name.clone(), id: id.clone(), identity: identity_of(key), mine: identity_of(OWN_KEY), accept: true,
+    }
+    put_text("/desk/pairs/$name.json", std.json.encode(p))?
+}
+
+test "an enrolment and a pairing of one device are one entry, with what each allows" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        assert list_devices("/desk", .None)?.known.is_empty()
+        upgrade_home("/desk")?
+        save_peer("/desk", Peer { send: false, ..known_as("box", BOX) })?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), Consent { accept: true, ..agree("box", box_card()) })?
+        let far = card_of(REPLY, OTHER_KEY)
+        save_pairing("/desk", identity_of(OWN_KEY), far, agree("attic", far))?
+        save_peer("/desk", Peer { back: false, ..known_as("shed", ITEM) })?
+
+        let all = list_devices("/desk", .None)?
+        assert all.mine.id == DESK && all.unusable.is_empty()
+        // The box's card says "attic", which is only what it calls itself.
+        assert [d.name.clone() for d in all.known] == ["attic", "box", "shed"]
+        let box = known(all, "box", BOX)?
+        assert box.enrolled.is_some() && box.paired is .Some(p) && p.accept && !p.collect
+        assert !box.may_send && box.may_collect
+        let attic = known(all, "attic", REPLY)?
+        assert attic.enrolled.is_none() && attic.may_send && attic.may_collect
+        let shed = known(all, "shed", ITEM)?
+        assert shed.paired.is_none() && shed.may_send && !shed.may_collect
+        for d in all.known {
+            assert d.clashes.is_empty() && d.enrolled_presence is .Unknown && d.paired_presence is .Unknown
+        }
+    }
+}
+
+test "devices with the same name, ID or key stay apart and are marked" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        put_peer(known_as("box", BOX))?
+        put_pairing("box", REPLY, KEY)?
+        put_pairing("twin", BOX, "KeyOfTwin")?
+        put_pairing("copy", ITEM, KEY)?
+        put_pairing("self", DESK, "KeyOfSelf")?
+        let all = list_devices("/desk", .None)?
+        assert all.known.len() == 5
+        let enrolled = known(all, "box", BOX)?
+        assert enrolled.clashes == [Clash.Name, .Id] && enrolled.paired.is_none() && enrolled.may_send
+        let paired = known(all, "box", REPLY)?
+        assert paired.clashes == [Clash.Name, .Key] && paired.enrolled.is_none() && !paired.may_send && !paired.may_collect
+        assert known(all, "twin", BOX)?.clashes == [Clash.Id] && known(all, "twin", BOX)?.may_send
+        assert known(all, "copy", ITEM)?.clashes == [Clash.Key] && !known(all, "copy", ITEM)?.may_send
+        assert known(all, "self", DESK)?.clashes == [Clash.Own] && !known(all, "self", DESK)?.may_send
+        // The key does not say which of the two answered.
+        assert !note_keys(mut all, identity_of(OWN_KEY), identity_of(KEY), .Offline)
+    }
+}
+
+test "a record that cannot be used is named, and forbids what it could forbid" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        put_pairing("box", BOX, KEY)?
+        put_peer(known_as("shed", ITEM))?
+        put_text("/desk/peers/box.json", "{")?
+        put_text("/desk/pairs/far.json", "{")?
+        let all = list_devices("/desk", .None)?
+        assert all.known.len() == 2 && !known(all, "box", BOX)?.may_send && known(all, "shed", ITEM)?.may_send
+        assert [(r.name.clone(), r.paired) for r in all.unusable] == [("box", false), ("far", true)]
+        provide { Unreadable("/desk/pairs/box.json") } { assert list_devices("/desk", .None)?.unusable.len() == 3 }
+
+        // Pairings do not count in a folder whose layout was changed back.
+        put_text("/desk/device.json", std.sys.Fs.read_text("/desk/device.json")?.replace(r#""v":2"#, r#""v":1"#))?
+        let old = list_devices("/desk", .None)?
+        assert old.known.len() == 1 && old.unusable.filter({ r => r.paired }).len() == 2
+    }
+}
+
+test "presence is noted for exactly the way and the device it was learned about" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        let peer = known_as("box", BOX)
+        save_peer("/desk", peer)?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        let all = list_devices("/desk", .None)?
+        for other in [Peer { id: REPLY, ..peer.clone() }, Peer { address: "/elsewhere", ..peer.clone() }] {
+            assert !note_peer(mut all, other, .Offline)
+        }
+        for (mine, remote) in [(OWN_KEY, OTHER_KEY), ("NewKey", KEY)] {
+            assert !note_keys(mut all, identity_of(mine), identity_of(remote), .Offline)
+        }
+        assert all.known[0].enrolled_presence is .Unknown && all.known[0].paired_presence is .Unknown
+
+        assert note_keys(mut all, identity_of(OWN_KEY), identity_of(KEY), .Reached { ago_ns: 5 })
+        assert all.known[0].paired_presence is .Reached(ago) && ago == 5
+        assert all.known[0].enrolled_presence is .Unknown
+        assert note_peer(mut all, peer, .Offline)
+        assert all.known[0].enrolled_presence is .Offline && all.known[0].paired_presence is .Reached { .. }
+        // Nothing of it is saved.
+        assert list_devices("/desk", .None)?.known[0].paired_presence is .Unknown
+    }
+}
+
+test "a pairing with an earlier key is listed, and never as one that counts" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), Consent { accept: true, ..agree("box", box_card()) })?
+        put_peer(Peer { back: false, ..known_as("shed", ITEM) })?
+        put_pairing("shed", ITEM, "KeyOfShed")?
+        let cases: Vec<(Option<Identity>, Standing)> = [
+            (.None, .Unchecked), (.Some(identity_of(OWN_KEY)), .Current), (.Some(identity_of("NewKey")), .OldKey),
+            (.Some(Identity { transport: "example.other", key: OWN_KEY }), .Unchecked),
+        ]
+        for (mine, standing) in cases {
+            let all = list_devices("/desk", mine)?
+            assert all.known.len() == 2 && all.known.all({ d => d.standing == standing })
+            assert known(all, "box", BOX)?.may_send == (standing != .OldKey)
+            // The enrolment stays as it is.
+            assert known(all, "shed", ITEM)?.may_send && !known(all, "shed", ITEM)?.may_collect
+        }
+        // A clash is certain, whatever the key.
+        put_pairing("copy", REPLY, KEY)?
+        for mine in [Option<Identity>.None, .Some(identity_of(OWN_KEY))] {
+            let all = list_devices("/desk", mine)?
+            assert known(all, "box", BOX)?.standing == .Refused && known(all, "copy", REPLY)?.standing == .Refused
+        }
+    }
+}
