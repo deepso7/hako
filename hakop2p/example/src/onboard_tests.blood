@@ -56,54 +56,16 @@ test "what a device says about itself is shown only in words that this program k
     assert who_text(SAMPLE_ID, SAMPLE_KEY) == "  ID   $SAMPLE_ID\n  Key  12D3 KooW GWoe q9b6 vK3H ZBG1 zaTi NHCc vdaX 6Ki1 5p6c zijR zKNX\n"
 }
 
-/// The program on a terminal of its own, and all that the terminal showed.
-priv struct Screen {
-    p: pty.Pty
-    said: std.bytes.Bytes
-}
-
 priv const PASTE: str = "Paste the code"
 priv const QUESTION: str = "Anything else changes nothing: "
 
-priv fn on_screen(program: str, args: [str], home: str) -> Screen
-    needs { pty.PtySys } fails { std.sys.IoError } {
-    let options = pty.SpawnOptions { env: .Clear([("HAKO_HOME", home.clone()), ("PATH", "/usr/bin:/bin")]) }
-    Screen { p: pty.Pty.spawn(program, args, options)?, said: std.bytes.Bytes.new() }
-}
-
-/// Reads until the terminal shows `what`, or the program ended.
-priv fn Screen.shows(mut s: Screen, what: str) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
-    let since = std.sys.Clock.now()
-    while !s.text().contains(what) {
-        if s.p.is_eof() || std.sys.Clock.now() - since > 60 * SECOND { return false }
-        let _ = try s.p.read_within(mut s.said, std.time.millis(200))
-    }
-    true
-}
-
 /// The number to agree with. It is the last one that was asked for.
-priv fn Screen.number(s: Screen) -> str {
-    let parts = s.text().split("type yes ")
+fn Screen.number(s: Screen) -> str {
+    let parts = Screen.text(s).split("type yes ")
     if parts.len() < 2 { "none" } else { parts[parts.len() - 1][0..4].clone() }
 }
 
-/// Trouble shows in what the program does next.
-priv fn Screen.types(mut s: Screen, text: str) needs { pty.PtySys, std.os.Libc } {
-    let _sent: Result<(), std.sys.IoError> = try s.p.write_all(text)
-}
-
-priv fn Screen.text(s: Screen) -> str { std.text.from_utf8_lossy(s.said).replace("\r\n", "\n") }
-
-/// Everything that was shown, and the exit code.
-priv fn Screen.end(move s: Screen) -> Ran needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
-    let _ = s.shows("\x00")
-    let out = s.text()
-    let Screen { p, .. } = move s
-    let status = pty.Pty.close(move p)
-    Ran { code: if status.code() is .Some(n) { n.to_u64() } else { 999 }, out, err: "" }
-}
-
-priv fn start_accept(home: str, more: [str]) -> Screen needs { std.sys.Fs, pty.PtySys } fails { std.sys.IoError } {
+priv fn start_accept(home: str, more: [str]) -> Screen needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
     let args: Vec<str> = ["accept", "--name"]
     for a in more { args.push(a.clone()) }
     on_screen(built("build/hako-paired"), args, home)?
@@ -111,21 +73,21 @@ priv fn start_accept(home: str, more: [str]) -> Screen needs { std.sys.Fs, pty.P
 
 /// Pastes `code`, and types `typed` once the question is there, if it comes. "#" stands for the number asked for.
 priv fn run_accept(home: str, code: str, more: [str], typed: str) -> Ran
-    needs { std.sys.Fs, pty.PtySys, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
     accept_after(home, code, more, typed) {}?
 }
 
 /// As `run_accept`, and runs `then` while the question waits.
 priv fn accept_after(home: str, code: str, more: [str], typed: str, then: () -> () fails E) -> Ran
-    needs { std.sys.Fs, pty.PtySys, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, E } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.os.Errno, E } {
     let s = start_accept(home, more)?
     {
         errdefer { let _ = Screen.end(move s) }
-        if s.shows(PASTE) {
-            s.types("$code\n")
-            if s.shows(QUESTION) {
+        if Screen.shows(mut s, PASTE) {
+            Screen.types(mut s, "$code\n")
+            if Screen.shows(mut s, QUESTION) {
                 then()?
-                s.types(typed.replace("#", s.number()))
+                Screen.types(mut s, typed.replace("#", Screen.number(s)))
             }
         }
     }
@@ -148,7 +110,7 @@ priv fn pairs_text(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 test "only yes with the number asked for pairs, and the device may do nothing that was not allowed" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
@@ -158,17 +120,16 @@ test "only yes with the number asked for pairs, and the device may do nothing th
             ]
             for typed in wrong {
                 let r = run_accept(desk.home, code, ["box", "--allow", "send,collect"], typed)?
-                assert r.code != 0 && r.out.contains(QUESTION) && pairs_text(desk.home)? == ""
+                assert r.code == (if typed.contains("\x03") { 130 } else { 1 }) && r.out.contains(QUESTION) && pairs_text(desk.home)? == ""
                 // Ctrl-C ends the program without a word.
                 assert typed.contains("\x03") || r.out.contains("nothing was paired")
             }
             // Its terminal is closed at the question.
             let s = start_accept(desk.home, ["box"])?
-            assert s.shows(PASTE)
-            s.types("$code\n")
-            assert s.shows(QUESTION)
-            let Screen { p, .. } = move s
-            let _ = pty.Pty.close(move p)
+            assert Screen.shows(mut s, PASTE)
+            Screen.types(mut s, "$code\n")
+            assert Screen.shows(mut s, QUESTION)
+            assert Screen.close(move s) == 129
             assert pairs_text(desk.home)? == ""
 
             // The Enter key of a terminal sends the first of these.
@@ -182,7 +143,7 @@ test "only yes with the number asked for pairs, and the device may do nothing th
 }
 
 test "only a terminal can answer, and only after the question" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
@@ -190,10 +151,10 @@ test "only a terminal can answer, and only after the question" {
             // Lines pasted behind the code answer, and so end it. The shell does not get what is left of them.
             let shell = "\"$$0\" accept --name box; echo \"exit $$?\"; read -r x; echo \"got <$$x>\""
             let s = on_screen("/bin/sh", ["-c", shell, built("build/hako-paired")], desk.home)?
-            assert s.shows(PASTE)
-            s.types("$code\nyes\nyes 1234\ntouch $root/ran\n")
-            assert s.shows("exit 1")
-            s.types("mine\n")
+            assert Screen.shows(mut s, PASTE)
+            Screen.types(mut s, "$code\nyes\nyes 1234\ntouch $root/ran\n")
+            assert Screen.shows(mut s, "exit 1")
+            Screen.types(mut s, "mine\n")
             assert Screen.end(move s).out.contains("got <mine>") && pairs_text(desk.home)? == ""
 
             // A number holds for one question only.
@@ -201,12 +162,12 @@ test "only a terminal can answer, and only after the question" {
             for _ in 0..4 {
                 let s = start_accept(desk.home, ["box"])?
                 // Nothing has to be put back if it is killed at either question.
-                let plain = s.shows(PASTE) && s.p.line_mode() is .CanonicalEcho
-                s.types("$code\n")
-                plain = plain && s.shows(QUESTION) && s.p.line_mode() is .CanonicalEcho
-                let number = s.number()
-                let _ = try s.p.signal(.Terminate)
-                assert Screen.end(move s).code == 999 && plain && pairs_text(desk.home)? == ""
+                let plain = Screen.shows(mut s, PASTE) && Screen.is_plain(s)
+                Screen.types(mut s, "$code\n")
+                plain = plain && Screen.shows(mut s, QUESTION) && Screen.is_plain(s)
+                let number = Screen.number(s)
+                Screen.signals(s, 15)
+                assert Screen.end(move s).code == 143 && plain && pairs_text(desk.home)? == ""
                 if !numbers.contains(number) { numbers.push(number) }
             }
             assert numbers.len() > 1
@@ -222,7 +183,7 @@ test "only a terminal can answer, and only after the question" {
 }
 
 test "nothing that was pasted behind a code is left for the shell, also after a Ctrl-D or without an end" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
@@ -232,10 +193,10 @@ test "nothing that was pasted behind a code is left for the shell, also after a 
             for first in ["not a code\n", "$code\nno\n", "$code\n\x04", "\x04", "${std.text.repeat("a", 600)}\n"] {
                 for rest in ["\x04marker\n", "marker\n\x04\x04marker\nmarker", "${many}marker\n${many}marker\n", "marker"] {
                     let s = on_screen("/bin/sh", ["-c", shell.clone(), built("build/hako-paired")], desk.home)?
-                    assert s.shows(PASTE)
-                    s.types("$first$rest")
-                    assert s.shows("exit 1")
-                    s.types("mine\n")
+                    assert Screen.shows(mut s, PASTE)
+                    Screen.types(mut s, "$first$rest")
+                    assert Screen.shows(mut s, "exit 1")
+                    Screen.types(mut s, "mine\n")
                     assert Screen.end(move s).out.contains("got <mine>") && pairs_text(desk.home)? == ""
                 }
             }
@@ -244,7 +205,7 @@ test "nothing that was pasted behind a code is left for the shell, also after a 
 }
 
 test "a new key or ID of this device after the question was shown pairs nothing" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
@@ -267,7 +228,7 @@ test "a new key or ID of this device after the question was shown pairs nothing"
 }
 
 test "what cannot be paired is refused before any question" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let (own, code) = (code_of(desk)?, code_of(box)?)
@@ -298,7 +259,7 @@ test "what cannot be paired is refused before any question" {
 }
 
 test "a key that was swapped on the way is what the question shows" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box, thief) = (set_up(root, "desk")?, set_up(root, "box")?, set_up(root, "thief")?)
             let r = run_accept(desk.home, code_of(box)?.replace(box.key, thief.key), ["box"], "no\n")?
@@ -309,7 +270,7 @@ test "a key that was swapped on the way is what the question shows" {
 }
 
 test "accepting a code never changes a pairing that is there" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box, other) = (set_up(root, "desk")?, set_up(root, "box")?, set_up(root, "other")?)
             let (code, theirs) = (code_of(box)?, code_of(other)?)
@@ -356,7 +317,7 @@ priv fn hakop2p_identity(home: str) -> hako.Identity
 }
 
 test "an enrolled device is named as such, and never mixed up with another" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
@@ -384,7 +345,7 @@ priv fn enrol_box(desk: Side, box: Side) needs { std.sys.Fs } fails { std.sys.Io
 }
 
 test "what is kept for its ID is shown whole, and released only as it was shown" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
@@ -410,7 +371,7 @@ test "what is kept for its ID is shown whole, and released only as it was shown"
 }
 
 test "a question that would leave something out is never asked" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
@@ -432,7 +393,7 @@ priv fn put_damaged(side: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "a kept file whose record cannot be read stops pairing, because it may be for this device" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
@@ -462,7 +423,7 @@ layer PairsUnflushed: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "after a disk error the user is told to look, because the device may be paired" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let home = "$root/desk"
             let _ = hako.init_home(home, "desk")?
@@ -485,23 +446,23 @@ test "after a disk error the user is told to look, because the device may be pai
 }
 
 test "a pairing that was saved is no failure, although nobody reads what is said then" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
             let run = "(\"$$0\" accept --name box; echo \"exit $$?\" >&2) | :"
             let s = on_screen("/bin/sh", ["-c", run, built("build/hako-paired")], desk.home)?
-            assert s.shows(PASTE)
-            s.types("$code\n")
-            assert s.shows(QUESTION)
-            s.types("yes ${s.number()}\n")
+            assert Screen.shows(mut s, PASTE)
+            Screen.types(mut s, "$code\n")
+            assert Screen.shows(mut s, QUESTION)
+            Screen.types(mut s, "yes ${Screen.number(s)}\n")
             assert Screen.end(move s).out.contains("exit 0") && pairs_text(desk.home)?.contains("box.json")
         }?
     }
 }
 
 test "nothing travels until both sides accepted, and then it does without a restart" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box, third) = (set_up(root, "desk")?, set_up(root, "box")?, set_up(root, "third")?)
             assert run_accept(desk.home, code_of(box)?, ["box", "--allow", "send,collect"], "yes #\n")?.code == 0
