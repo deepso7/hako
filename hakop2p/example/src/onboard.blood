@@ -11,8 +11,6 @@ priv const MAX_CODE: u64 = 256
 /// How long the text form of an Ed25519 peer ID is, and how each one starts.
 priv const KEY_LEN: u64 = 52
 priv const KEY_START: str = "12D3KooW"
-/// The letters and digits of a key, which leave out those that look alike.
-priv const KEY_LETTERS: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 /// What a code says. Beside the ID and key, all of it is only for the user to read.
 priv struct Offer {
@@ -25,7 +23,7 @@ priv struct Offer {
 /// What is here already for the device on a code.
 priv struct Review {
     enrolled: bool
-    /// Files and replies that it could get once it is paired.
+    /// Files and replies for its ID.
     held: Vec<hako.Item>
 }
 
@@ -81,7 +79,12 @@ priv fn is_claim(s: str) -> bool {
 
 priv fn is_whole_key(s: str) -> bool {
     if s.len() != KEY_LEN || !s.starts_with(KEY_START) { return false }
-    for i in 0..s.len() { if !KEY_LETTERS.contains(s[i..i + 1]) { return false } }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= '1' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        // A key has none of these, because they look alike.
+        if !plain || c == 'I' || c == 'O' || c == 'l' { return false }
+    }
     true
 }
 
@@ -108,40 +111,52 @@ priv fn who_text(id: str, key: str) -> str {
     out
 }
 
-/// Pairs with the device on a code, once the user has compared it and typed "yes". Only for a device that has no
-/// pairing here yet: `pair` changes what one may do.
-priv fn accept_code(home: str, device: hako.Device, code: str, terms: Terms) -> u8
-    needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, hako.Problem } {
-    let offer = read_code(code)?
+/// Asks for a code, shows what is in it, and pairs with that device once the user has compared it and agreed. Only
+/// for a device that has no pairing here yet: `pair` changes what one may do.
+priv fn accept_code(home: str, device: hako.Device, terms: Terms) -> u8
+    needs { minip2p.Native, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, hako.Problem } {
+    hako.check_device_name(terms.name)?
+    need_terminal("accept")?
     let mine = hakop2p.identity_at(key_path(home))?
-    let known = look_up(home, device, mine, offer.card, terms.name)?
+    // Made now, because once the device is paired nothing may fail any more.
+    let answer = "Paired ${terms.name}, on this side only. On the other device, use accept with the code of this one:\n${make_code(home, mine, "other")?}\n${who_text(device.id, mine.key)}"
 
-    // Written in one piece, and it fails if nobody can read it. Then no answer counts.
-    let shown = "This code says it is from ${offer.card.name}: ${claims_of(offer)}. None of that is proved.\n"
-    shown.push(who_text(offer.card.id, offer.card.identity.key))
-    if known.enrolled { shown.push("${terms.name} is already enrolled here with this ID. Its settings stay, and this key would count as that device.\n") }
-    if !known.held.is_empty() {
-        shown.push("These are kept here for this ID, and the device could get them, whatever it may do here:\n")
-        for item in known.held { shown.push(held_text(item)) }
+    defer drop_input()
+    let .Some(code) = ask_line("Paste the code from the other device and press Enter: ", MAX_CODE)? else {
+        fail hako.Problem { text: "that is not one whole code. Nothing was paired" }
     }
-    shown.push("Here it will be called ${terms.name}. ${may_text(terms.accept, terms.collect)}.\n")
-    shown.push("Compare the whole ID and key with what the other device itself shows.\n")
-    shown.push("Are they the same, and do you want to pair? Only \"yes\" pairs: ")
-    std.sys.Stdio.write_out(shown)?
-    if !read_yes()? {
-        say("Nothing was paired")
+    let offer = read_code(code)?
+    let seen = look_up(home, device, mine, offer.card, terms.name)?
+    if !confirm(review_text(home, offer, terms, seen)?, "pair, if they are the same")? {
+        complain("nothing was paired")
         return 1
     }
-    save_reviewed(home, mine, offer.card, terms, known.held)?
-    say("Paired ${terms.name}, on this side only. The other device has to accept the code of this one too:")
-    say(make_code(home, mine, "other")?)
-    std.sys.Stdio.write_out(who_text(device.id, mine.key))?
+    if hakop2p.identity_at(key_path(home))?.key != mine.key || hako.open_home(home)?.id != device.id {
+        fail hako.Problem { code: .Conflict, text: "the key or ID of this device changed meanwhile. Nothing was paired" }
+    }
+    save_reviewed(home, mine, offer.card, terms, seen.held)?
+    say(answer)
     0
 }
 
-priv fn held_text(item: hako.Item) -> str {
-    let what = if item.reply_to is .Some(_) { "reply" } else { "file" }
-    "  ${hako.short_id(item.id)}  $what  ${hako.size_text(item.size)}  ${hako.printable(item.name)}\n"
+priv fn review_text(home: str, offer: Offer, terms: Terms, seen: Review) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = "This code says it is from ${offer.card.name}: ${claims_of(offer)}. None of that is proved.\n"
+    out.push(who_text(offer.card.id, offer.card.identity.key))
+    if seen.enrolled { out.push("${terms.name} is already enrolled here with this ID. Its settings stay, and this key would count as that device.\n") }
+    if !seen.held.is_empty() {
+        out.push("These are kept here for this ID. Once it is paired, files may be sent to it, and it can collect replies only if you allow that:\n")
+        for item in seen.held {
+            let what = if item.reply_to is .Some(_) { "reply" } else { "file" }
+            let pinned = std.sys.Fs.exists(hako.item_dir(home, .Pinned, item.id))?
+            let only = if pinned { "  (only for the key it was saved for)" } else { "" }
+            out.push("  ${hako.short_id(item.id)}  $what  ${hako.size_text(item.size)}  ${hako.printable(item.name)}$only\n")
+        }
+    }
+    out.push("Here it will be called ${terms.name}. ${may_text(terms.accept, terms.collect)}.\n")
+    out.push("Compare the whole ID and key with what the other device itself shows. Capital and small letters differ.\n")
+    out
 }
 
 /// What the user has to know before they are asked. Fails if pairing would replace or contradict what is here, or if
@@ -149,7 +164,6 @@ priv fn held_text(item: hako.Item) -> str {
 priv fn look_up(home: str, device: hako.Device, mine: hako.Identity, card: hako.Card, name: str) -> Review
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
     if device.v != hako.PAIRED_LAYOUT { fail hako.Problem { text: "run \"hako-paired setup --upgrade-folder\" first" } }
-    hako.check_device_name(name)?
     if card.id == device.id || card.identity.key == mine.key {
         fail hako.Problem { code: .NotAllowed, text: "that is the code of this device. Use the one that the other device shows" }
     }
@@ -186,7 +200,7 @@ priv fn save_reviewed(home: str, mine: hako.Identity, card: hako.Card, terms: Te
         hako.pair_new(home, mine, card, consent, [i.id.clone() for i in held])?
     } catch {
         hako.Problem { code, text } if code == .Conflict => {
-            fail hako.Problem { code, text: "$text. Use accept again to see what is here now, and to decide anew" }
+            fail hako.Problem { code, text: "$text. Something here is not as it was shown, so nothing was paired. If accept says the same when you start again, an older pairing is in the way, and \"hako peer remove NAME\" ends it" }
         }
         // The record may have been put in place before the disk failed.
         std.sys.IoError { kind, path } => fail hako.Problem {
@@ -194,15 +208,4 @@ priv fn save_reviewed(home: str, mine: hako.Identity, card: hako.Card, terms: Te
         }
         _ => ?
     }
-}
-
-/// Whether the user typed "yes" and the end of the line. An input that ends before that is no answer.
-priv fn read_yes() -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let typed = std.bytes.Bytes.new()
-    while typed.len() < 64 {
-        if std.sys.Stdio.read_in_max(mut typed, 64)? == 0 { return false }
-        let end = std.bytes.find_byte(typed.view_of(), 0, typed.len(), '\n')
-        if end < typed.len() { return std.text.from_utf8_lossy(typed.view_of()[0..end]).trim() == "yes" }
-    }
-    false
 }

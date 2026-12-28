@@ -7,5 +7,7 @@ Package {
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     // It gets `hako` and `minip2p` through this, at the same versions.
     deps: [Dep { name: "hakop2p", caps: [.Fs, .Net, .Process, .Clock, .Random], allow_ffi: true }]
+    // `accept` only asks on a terminal.
+    test_deps: [Dep { name: "pty", source: .Blood, allow_ffi: true }]
     ffi: Ffi {}
 }

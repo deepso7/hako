@@ -1,0 +1,65 @@
+namespace hakop2p.example
+
+// Asking the user on a terminal, for commands that need an answer of their own. The terminal stays as it is, so
+// that nothing has to be put back if the program is killed at a question.
+
+/// How long nothing has to come before the rest of a paste counts as over, and the most time and bytes to wait
+/// for it.
+priv const QUIET_NS: u64 = 100_000_000
+priv const MAX_DROP_NS: u64 = 2_000_000_000
+priv const MAX_DROP: u64 = 1_048_576
+
+/// Fails unless a person can see what is asked and answer it. So a file or pipe never answers.
+priv fn need_terminal(command: str) needs { std.sys.Stdio } fails { hako.Problem } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        fail hako.Problem { text: "$command asks you, so it needs a terminal" }
+    }
+}
+
+/// Shows `question`, and reads one line of at most `max` bytes. Answers it exactly as typed, without its end, or
+/// `.None` if it is longer, is not text or does not end.
+priv fn ask_line(question: str, max: u64) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(question)?
+    let typed = std.bytes.Bytes.new()
+    // With room for the end of the line, which may be two bytes.
+    while typed.len() < max + 2 {
+        if std.sys.Stdio.read_in_max(mut typed, max + 2 - typed.len())? == 0 { return .None }
+        let end = std.bytes.find_byte(typed.view_of(), 0, typed.len(), '\n')
+        if end == typed.len() { continue }
+        let line = try { typed.view_of()[0..end].to_str()? } catch { std.Malformed { .. } => return .None }
+        let whole = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        return if whole.len() <= max { .Some(whole) } else { .None }
+    }
+    .None
+}
+
+/// Shows `review` and asks whether to `act`. Only "yes" with a number that is new each time counts. Nobody can know
+/// the number before it is shown, so nothing that was typed or pasted earlier can answer, however late it comes.
+/// It proves nothing about another device.
+priv fn confirm(review: str, act: str) -> bool
+    needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    let number = try { 1000 + std.rand.below(9000)? } catch {
+        std.os.Errno { .. } => fail hako.Problem { text: "could not get a random number to ask with. Nothing was changed" }
+    }
+    ask_line("${review}To $act, type yes $number and press Enter. Anything else changes nothing: ", 32)? == .Some("yes $number")
+}
+
+/// Throws away the lines that are still waiting, such as the rest of a paste. Otherwise the shell would run them
+/// once this program ends. Does what it can and never fails.
+priv fn drop_input() needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    let _dropped: Result<(), std.sys.IoError> = try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let (since, dropped) = (std.sys.Clock.now(), 0u64)
+        while dropped < MAX_DROP && std.sys.Clock.now() - since < MAX_DROP_NS {
+            let ready: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(QUIET_NS))?
+            if ready.is_empty() { break }
+            let rest = std.bytes.Bytes.new()
+            let n = std.sys.Stdio.read_in_max(mut rest, 65_536)?
+            if n == 0 { break }
+            dropped += n
+        }
+    }
+}

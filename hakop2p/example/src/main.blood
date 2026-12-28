@@ -20,17 +20,14 @@ pub enum Paired {
     }
     /// Prints this device's card, for the owner of the other one
     Card
-    /// Prints this device's pairing code, one line for "accept" on the other device. It holds no secret
+    /// Prints this device's pairing code, one line to paste into "accept" on the other device. It holds no secret
     Code {
         /// What to say this device is: laptop, desktop, server, phone, tablet or other
         @cli.Command(value_name: "TYPE")
         r#type: Option<str>
     }
-    /// Shows whose code it is, and pairs with that device once you have compared it and typed "yes"
+    /// Asks for the code of another device, and pairs once you have compared what is in it and agreed
     Accept {
-        /// The line that "code" prints on the other device
-        @cli.Command(positional: true)
-        code: str
         /// What to call it here
         name: str
         /// What it may do here: "send" files to this device, "collect" the replies you save for it, or both. Nothing by default
@@ -174,9 +171,9 @@ priv fn run(command: Paired) -> u8
             std.sys.Stdio.eprintln("Compare these with what the other device shows before you type yes there:\n${who_text(device.id, mine.key).trim_end()}")
             0
         }
-        .Accept { code, name, allow } => {
+        .Accept { name, allow } => {
             let (accept, collect) = read_allow(allow)?
-            accept_code(home, device, code, Terms { name: name.clone(), accept, collect })?
+            accept_code(home, device, Terms { name: name.clone(), accept, collect })?
         }
         .Pair { card, name, id, key, allow, held } => pair(home, device, card, allow, held ?? 0, hako.Consent {
             name: name.clone(), id: id.clone(), identity: hako.Identity { transport: hakop2p.TRANSPORT, key: key.clone() },
@@ -277,7 +274,7 @@ priv fn read_allow(allow: [str]) -> (bool, bool) fails { hako.Problem } {
         match word {
             "send" => accept = true
             "collect" => collect = true
-            _ => fail hako.Problem { text: "--allow takes send, collect or both, not $word" }
+            _ => fail hako.Problem { text: "--allow takes send, collect or both, not ${hako.printable(word)}" }
         }
     }
     (accept, collect)
