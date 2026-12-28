@@ -123,7 +123,7 @@ presence: box last reached 91 s ago
 - **A device that has not answered since the start has no line,** and neither does one that you remove. Nothing is saved, so a restart begins again.
 - **The age counts from just before connecting,** so it can be a little too long. After the machine slept or its clock was changed, a device is not recent until it answers again.
 - **It covers enrolled devices only.** With `--lan`, the `lan: ` lines say when contact with a paired device works or fails, without an age.
-- **It covers contact from this side only,** and nothing else can ask `hakod` for it. If a sync fails as a whole, the devices it reached are not counted, but a different device in the place of one still is.
+- **It covers contact from this side only.** These lines are only for the log. For the state of your devices now, use `hako devices`. If a sync fails as a whole, the devices it reached are not counted, but a different device in the place of one still is.
 
 ## Trust
 
@@ -140,7 +140,7 @@ presence: box last reached 91 s ago
 | `hako init --name NAME` | Sets up the Hako folder: `$HAKO_HOME`, or `~/.local/share/hako` |
 | `hako peer add NAME --ssh HOST --allow send,return` | Shows the other side's ID, asks you to confirm, then remembers it. Use `--local PATH` for a folder on this machine |
 | `hako peer remove NAME` | Stops all contact. Spell the name as you enrolled it |
-| `hako devices` | Lists this device and every one you enrolled or paired, with its ID and what is allowed. Contacts nobody |
+| `hako devices` | Lists this device and every one you enrolled or paired, with its ID, what is allowed and whether it answers. Contacts nobody. |
 | `hako send FILE --to NAME` | Saves a copy, then tries to deliver it |
 | `hako sync` | Retries what is unsettled and collects replies |
 | `hako` | Lists items and their last known state |
@@ -170,7 +170,14 @@ phone  ID c2a9…
 
 IDs and keys are shown whole; they are cut short here.
 
-- **"Presence unknown" does not mean off.** The command contacts nobody and cannot ask a running `hakod` or `hako-paired`, so it always says this.
+- **It shows what `hakod` found out.** The command contacts nobody itself. `hakod` notes in the Hako folder whether your enrolled devices answer, for as long as it runs.
+- **"Connected now" means that something moved** in an open conversation within the last 45 seconds. A long transfer stays so while its content moves. While nothing moves, as when a slow device saves a large file or has gone without a word, it soon ends.
+- **"Last reached 12 s ago" is no connection.** The device answered then, and may be gone since. It is shown for three times `--every`.
+- **"Offline" means that the last try failed** and that the device has not answered for that long. It may be on all the same.
+- **"Presence unknown" does not mean off.** Nobody looks, as when `hakod` does not run, or there is no fresh evidence yet. That is also so right after `hakod` was started, and after this machine slept or its clock jumped, until the next contact. A device that you only send to is contacted only when something waits for it.
+- **"Last seen" is a date** that also stays when `hakod` ends, until you remove the device.
+- **Only proof counts.** Over SSH that is the accepted host key and the enrolled ID. For a folder on this machine it is only the ID.
+- **It gives nobody any rights,** and stays on this machine. Other devices are not told whom you know or who answers.
 - **Names are the ones you gave.** What a device calls itself is not shown. One that is both enrolled and paired is listed once if name and ID are the same.
 - **A pairing counts only for a program that uses the key of this device that it was made with.** `hako` does not read that key, so it says that this was not checked. Compare it with the key that `hako-paired setup` printed. After a new key, a program that is still running with the old one goes on letting the device in, so stop or restart it.
 - **A device that only another program can reach is not an error.** If a program enrolled it over a connection of its own, `hako devices` says that `hako` and `hakod` cannot reach it there. `hako sync` still passes over it and exits `1`.
