@@ -103,6 +103,7 @@ hakod --lan
 
 - **It changes no setup.** It never makes a key, pairs a device or upgrades a folder. Until you have done that with `hako-paired`, the log says what is missing, and your enrolled devices are synced as usual.
 - **Devices find each other,** so there are no addresses to give. For that, everyone on the network can see this device's public key and address while `--lan` is on. Read [what that means](hakop2p/README.md#without-addresses) first, and leave `--lan` out where you do not want it.
+- **It picks the network by itself,** and has no `--listen` to change that. If this device is on several networks and you need to decide where its key and address are announced, run `hakod` without `--lan`, and beside it `hako-paired run --lan --listen ADDRESS`. An address looks [like these](hakop2p/README.md#leave-it-running).
 - **`hako-paired` runs as a program of its own,** because it links a native library. `hakod` starts it, puts what it says in the log after `lan: `, and starts it again if it ends, waiting longer each time up to `--longest`. A start that keeps failing in the same way is logged once. Trouble there does not hold up your enrolled devices. It is still your program with your rights, so this is no protection against a harmful one.
 - **They stop together.** `hako-paired` gets 8 seconds to stop before it is killed. If `hakod` itself is killed or crashes, `hako-paired` notices and stops too.
 - **Only one program can use this device's key.** If `hako-paired` is already running for this folder, `hakod` logs that and tries again later.
