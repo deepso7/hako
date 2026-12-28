@@ -491,6 +491,13 @@ priv fn list_held(home: str, id: str) -> Vec<Item>
         }
         for e in found.entries {
             if e.item.to != id { continue }
+            // Its receipt would be read from the other place, and say nothing about this copy.
+            if sent_side(home, e.item.id)? != side {
+                fail Problem {
+                    code: .Damaged,
+                    text: "the item ${e.item.id} is in out/, and there is something under its ID in pinned/ too, perhaps in capitals. Look at both in $home and move the wrong one away",
+                }
+            }
             match item_state(home, e.item)? {
                 .Delivered => {}
                 // A reply is offered until it is collected, whatever else its receipt says.

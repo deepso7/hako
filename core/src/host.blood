@@ -18,7 +18,8 @@ pub fn read_card(text: str) -> Card fails { Problem } { parse_card(text)? }
 ///
 /// Fails with `Damaged`, and names the item, if the record of any item kept to send or answer with cannot be
 /// read, also for a moment and also if it is for another device. It could be for this one, which would get it
-/// once it is readable again.
+/// once it is readable again. Fails so too if an item for this device is in `out/` while `pinned/` has anything
+/// under its ID, because nobody can tell then whether it is settled.
 pub fn count_held(home: str, id: str) -> u64
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     held_for(home, id)?

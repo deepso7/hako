@@ -327,3 +327,87 @@ test "only a file that is no record is to be moved away, never a device under an
         }
     }
 }
+
+/// Puts something that says "stored" where a pinned item with the ID `LETTERS` would be.
+priv fn put_shadow(how: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let place = "/box/pinned/${if how == "capitals" { std.text.ascii_upper_str(LETTERS) } else { LETTERS }}"
+    let real = if how == "link" { "/box/elsewhere" } else { place.clone() }
+    std.sys.Fs.make_dir_all("/box/pinned")?
+    std.sys.Fs.make_dir_all(real)?
+    put_text("$real/receipt.json", std.json.encode(Receipt { v: LAYOUT, id: LETTERS, stored: true, reason: "", at: "" }))?
+    if how == "link" { std.sys.Fs.symlink(real, place)? }
+    if how == "copy" {
+        put_text("$real/item.json", std.sys.Fs.read_text("${item_dir("/box", .Out, LETTERS)}/item.json")?)?
+        write_pin(real, LETTERS, box_guest())?
+    }
+}
+
+/// What pairing the desk anew, or else letting the paired desk collect, fails with for a user who saw nothing.
+priv fn unseen_code(anew: bool) -> Option<Code>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    try {
+        if anew {
+            let consent = Consent { collect: true, ..agree("desk", desk_card()) }
+            save_new_pairing("/box", identity_of(OWN_KEY), desk_card(), consent, [])?
+        } else {
+            let .Some(was) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is not paired" } }
+            save_allowed("/box", was, Allowed { accept: true, collect: true }, [])?
+        }
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+priv fn check_shadow(how: str, reply: bool, anew: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.sys.IoError, Problem, std.Malformed } {
+    box_with_folder(.Out, LETTERS)?
+    let record = "${item_dir("/box", .Out, LETTERS)}/item.json"
+    let item = parse_item(std.sys.Fs.read_text(record)?)?
+    if !reply { put_text(record, std.json.encode(Item { reply_to: .None, ..item }))? }
+    if anew {
+        remove_peer("/box", "desk")?
+    } else {
+        save_pairing("/box", identity_of(OWN_KEY), desk_card(), Consent { accept: true, ..agree("desk", desk_card()) })?
+    }
+    put_shadow(how)?
+
+    let trouble = try {
+        let _ = list_held("/box", DESK)?
+        ""
+    } catch {
+        Problem { code, text } => if code == .Damaged { text } else { "" }
+        _ => ?
+    }
+    assert trouble.contains(LETTERS) && unseen_code(anew)? is .Some(.Damaged)
+    // It is in nobody else's way, and a permission or a pairing can still be taken back.
+    assert list_held("/box", BOX)?.is_empty()
+    if !anew {
+        let .Some(was) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is gone" } }
+        save_allowed("/box", was, Allowed { accept: false, collect: false }, [])?
+        drop_pairing("/box", "desk", .Some(was))?
+    }
+    assert pairing_names("/box")?.is_empty()
+
+    // Once that is gone, the item is shown, and has to be agreed to.
+    std.sys.Fs.remove_tree("/box/pinned")?
+    assert [i.id.clone() for i in list_held("/box", DESK)?] == [LETTERS] && unseen_code(true)? is .Some(.Conflict)
+}
+
+test "an item that something in `pinned` hides stops a new permission, and never one from being taken back" {
+    for how in ["link", "copy", "capitals"] {
+        for reply in [true, false] {
+            for anew in [true, false] {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+                    if how == "capitals" {
+                        provide { CaselessFs } { check_shadow(how, reply, anew)? }
+                    } else {
+                        check_shadow(how, reply, anew)?
+                    }
+                }
+            }
+        }
+    }
+}
