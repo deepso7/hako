@@ -260,7 +260,7 @@ priv fn check_in_use(path: str, who: hako.Identity)
 }
 
 test "a key lasts, belongs to one node at a time, and is refused when missing, damaged or open to others" {
-    provide { std.sys.Host, minip2p.Native } {
+    provide { std.sys.Host, minip2p.Native, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let path = "$root/key"
             assert trouble_with(path) == .Some(hako.Code.NotFound) && !std.sys.Fs.exists(path)?
@@ -281,6 +281,9 @@ test "a key lasts, belongs to one node at a time, and is refused when missing, d
             for (name, mode) in [("group", 416u32), ("everyone", 388u32)] {
                 let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/$name"), .CreateNew, mode)?
                 defer std.sys.Fs.close_quiet(move fd)
+                // Whatever the umask took away.
+                std.os.fchmod(fd.borrow().raw_fd(), mode)?
+                assert std.sys.Fs.stat_fd(fd)?.mode % 512 == mode
                 std.sys.Fs.write_all(fd, seed)?
                 assert trouble_with("$root/$name") == .Some(hako.Code.NotAllowed)
             }
