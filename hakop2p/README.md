@@ -45,14 +45,35 @@ On both devices, with `hako` from the same commit:
 ```sh
 hako init --name desk                   # "box" on the other one
 hako-paired setup --upgrade-folder      # older hako programs refuse the folder from then on
-hako-paired card > desk.card
+hako-paired code --type laptop          # one line, for the other device
 ```
 
-`setup` prints the device's ID and key. Exchange the cards any way you like, and the ID and key in a way that shows who is speaking, such as in person. Then each side pairs with what the other owner said:
+Carry each code to the other device and accept it there, in quotes:
 
 ```sh
+hako-paired accept 'hakop2p1:linux:server:files+replies:ID:KEY:box' --name box --allow send,collect
+```
+
+`accept` shows the whole ID and key and asks. **Compare both with what the other device itself shows,** on its own screen or over SSH to it, and then type `yes`. Anything else pairs nothing. The code holds no secret, but someone who can change it on the way could put in a key of their own, and only comparing shows that.
+
+- **Both sides accept.** Until then nothing travels. It can be done while `run` is running.
+- **Without `--allow` the other device may do nothing here.** You can still send files to it, if it allows that.
+- **The name, platform, type and abilities in a code are only claims.** You choose the name to use here, and the rest changes nothing.
+- **`accept` is only for a device that is not paired here yet,** and changes no pairing. If files or replies for its ID are already here, it lists them, because the device could get them. `yes` agrees to exactly those. If one cannot be read, it names that one and stops, because nobody can tell whom it is for.
+- **If something changes while it asks, nothing is paired.** Use `accept` again, look and decide anew. Only after a disk error may the device be paired although it failed, and then it says where to look.
+
+A code is plain text of at most 256 characters, so any program that draws QR codes can show it. Hako does not draw or scan them.
+
+#### In a script
+
+`accept` always asks. A script that already has the ID and key from a source it trusts uses a card and `pair` instead, which also changes what a paired device may do:
+
+```sh
+hako-paired card > box.card             # on the box
 hako-paired pair box.card --name box --id ID --key KEY --allow send,collect
 ```
+
+`setup` prints the ID and key too. Do not copy them from the card, because `pair` is there to compare the two.
 
 If files or replies for that ID are already here, `pair` says how many and stops, because the device could get them once it is paired. Look at them with `hako`, and add `--held` with that number if it may have them.
 

@@ -20,7 +20,24 @@ pub enum Paired {
     }
     /// Prints this device's card, for the owner of the other one
     Card
-    /// Pairs with the device on a card. Its owner has to do the same with this one's
+    /// Prints this device's pairing code, one line for "accept" on the other device. It holds no secret
+    Code {
+        /// What to say this device is: laptop, desktop, server, phone, tablet or other
+        @cli.Command(value_name: "TYPE")
+        r#type: Option<str>
+    }
+    /// Shows whose code it is, and pairs with that device once you have compared it and typed "yes"
+    Accept {
+        /// The line that "code" prints on the other device
+        @cli.Command(positional: true)
+        code: str
+        /// What to call it here
+        name: str
+        /// What it may do here: "send" files to this device, "collect" the replies you save for it, or both. Nothing by default
+        @cli.Command(value_name: "send,collect", delimiter: ",")
+        allow: Vec<str>
+    }
+    /// Pairs with the device on a card, for scripts. Its owner has to do the same with this one's
     Pair {
         @cli.Command(positional: true, complete: "files")
         card: str
@@ -150,6 +167,17 @@ priv fn run(command: Paired) -> u8
             say(std.json.encode(hako.make_card(home, mine)?))
             0
         }
+        .Code(kind) => {
+            let mine = hakop2p.identity_at(key_path(home))?
+            say(make_code(home, mine, kind ?? "other")?)
+            // Not part of the code, so that a program can read that alone.
+            std.sys.Stdio.eprintln("Compare these with what the other device shows before you type yes there:\n${who_text(device.id, mine.key).trim_end()}")
+            0
+        }
+        .Accept { code, name, allow } => {
+            let (accept, collect) = read_allow(allow)?
+            accept_code(home, device, code, Terms { name: name.clone(), accept, collect })?
+        }
         .Pair { card, name, id, key, allow, held } => pair(home, device, card, allow, held ?? 0, hako.Consent {
             name: name.clone(), id: id.clone(), identity: hako.Identity { transport: hakop2p.TRANSPORT, key: key.clone() },
         })?
@@ -229,6 +257,21 @@ priv fn tell_who(device: hako.Device, mine: hako.Identity) needs { std.sys.Stdio
 priv fn pair(home: str, device: hako.Device, path: str, allow: [str], agreed: u64, consent: hako.Consent) -> u8
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, hako.Problem, std.Malformed } {
+    let (accept, collect) = read_allow(allow)?
+    let mine = hakop2p.identity_at(key_path(home))?
+    // An ID is only a claim until its owner confirms it, and pairing can hand these over.
+    let held = hako.count_held(home, consent.id)?
+    if held > 0 && held != agreed {
+        fail hako.Problem { code: .NotAllowed, text: "$held unsettled items here are for the ID ${hako.printable(consent.id)}, and it could get them once it is paired. Nothing was paired. Look at them with hako, and if that is all right, add --held $held" }
+    }
+    hako.pair(home, mine, hako.read_card(std.sys.Fs.read_text(path)?)?, hako.Consent { accept, collect, ..consent.clone() })?
+    say("Paired ${consent.name}. ${may_text(accept, collect)}")
+    tell_who(device, mine)
+    0
+}
+
+/// Whether the device may send files here, and collect replies.
+priv fn read_allow(allow: [str]) -> (bool, bool) fails { hako.Problem } {
     let (accept, collect) = (false, false)
     for word in allow {
         match word {
@@ -237,16 +280,11 @@ priv fn pair(home: str, device: hako.Device, path: str, allow: [str], agreed: u6
             _ => fail hako.Problem { text: "--allow takes send, collect or both, not $word" }
         }
     }
-    let mine = hakop2p.identity_at(key_path(home))?
-    // An ID is only a claim until its owner confirms it, and pairing can hand these over.
-    let held = hako.count_held(home, consent.id)?
-    if held > 0 && held != agreed {
-        fail hako.Problem { code: .NotAllowed, text: "$held unsettled items here are for the ID ${hako.printable(consent.id)}, and it could get them once it is paired. Nothing was paired. Look at them with hako, and if that is all right, add --held $held" }
-    }
-    hako.pair(home, mine, hako.read_card(std.sys.Fs.read_text(path)?)?, hako.Consent { accept, collect, ..consent.clone() })?
-    say("Paired ${consent.name}. It may ${if accept { "" } else { "not " }}send files here and may ${if collect { "" } else { "not " }}collect replies")
-    tell_who(device, mine)
-    0
+    (accept, collect)
+}
+
+priv fn may_text(accept: bool, collect: bool) -> str {
+    "It may ${if accept { "" } else { "not " }}send files here and may ${if collect { "" } else { "not " }}collect replies"
 }
 
 priv fn find_paired(home: str, mine: hako.Identity, name: str) -> hako.Identity
