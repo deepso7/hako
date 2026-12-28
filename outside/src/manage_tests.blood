@@ -101,6 +101,50 @@ test "a program pairs and changes a device only as its user saw it" {
     }
 }
 
+/// What a command does that a script may repeat: pairs for exactly what it was told, if exactly the items `agreed`
+/// are held. Answers what is held if that is not so, for somebody to look at.
+priv fn pair_again(home: str, mine: str, card: hako.Card, collect: bool, agreed: [str]) -> Option<Vec<hako.Item>>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    let consent = hako.Consent { name: "tower", id: card.id.clone(), identity: card.identity.clone(), accept: true, collect }
+    try {
+        hako.pair_reviewed(home, manage_key(mine), card, consent, agreed)?
+        .None
+    } catch {
+        hako.Problem { code, .. } if code == .Conflict => .Some(hako.held_items(home, card.id)?)
+        _ => ?
+    }
+}
+
+test "a command that is repeated pairs anew, but releases only the items that were agreed to" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("manage") { root =>
+            let (a, b) = ("$root/a", "$root/b")
+            let _ = hako.init_home(a, "laptop")?
+            let _ = hako.init_home(b, "tower")?
+            hako.upgrade_for_pairing(a)?
+            let card = hako.make_card(b, manage_key("KeyB"))?
+            for _ in 0..2 { assert pair_again(a, "KeyA", card, false, [])?.is_none() }
+
+            std.sys.Fs.write("$root/note", b"note")?
+            let first = hako.save_paired(a, manage_key("KeyA"), manage_key("KeyB"), "$root/note")?.item.id
+            assert pair_again(a, "KeyA", card, true, [])? is .Some(held) && held.len() == 1 && held[0].id == first
+            assert !hako.list_paired(a, manage_key("KeyA"))?[0].collect
+            assert pair_again(a, "KeyA", card, true, [first.clone()])?.is_none()
+
+            // One settled and another saved: as many as before, and still not the same.
+            hako.save_receipt(a, first, true, "")?
+            let second = hako.save_paired(a, manage_key("KeyA"), manage_key("KeyB"), "$root/note")?.item.id
+            assert pair_again(a, "KeyA", card, true, [first])? is .Some(held) && held.len() == 1 && held[0].id == second
+
+            // This device has a new key.
+            assert pair_again(a, "NewKeyA", card, true, [second])?.is_none()
+            assert hako.list_paired(a, manage_key("KeyA"))?.is_empty()
+            let now = hako.list_paired(a, manage_key("NewKeyA"))?
+            assert now.len() == 1 && now[0].accept && now[0].collect
+        }?
+    }
+}
+
 /// An item that the device in `home` saves for the device `to`.
 priv fn arrived(home: str, path: str, to: str) -> hako.Item
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hako.Problem } {

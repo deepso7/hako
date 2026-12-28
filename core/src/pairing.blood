@@ -235,12 +235,25 @@ priv fn save_new_pairing(home: str, mine: Identity, card: Card, consent: Consent
         if has_record(pairing_dir(home), new.name)? {
             fail Problem { code: .Conflict, text: "${new.name} is already paired. Nothing was changed" }
         }
-        // Saving and settling an item take the lock too, so nothing is added before the pairing is there.
-        if !are_exactly(review_held(home, new.id, false)?, held) {
-            fail Problem { code: .Conflict, text: "what is held here for ${new.name} has changed. Nothing was paired" }
-        }
-        place_pairing(home, new)?
+        place_reviewed(home, new, held)?
     }?
+}
+
+/// As `save_pairing`, only if exactly the items `held` are here for it.
+priv fn save_reviewed_pairing(home: str, mine: Identity, card: Card, consent: Consent, held: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let new = agreed_pairing(home, mine, card, consent)?
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { => place_reviewed(home, new, held)? }?
+}
+
+/// As `place_pairing`, only if exactly the items `held` are here for the device. The caller holds the lock. Saving
+/// and settling an item take it too, so nothing is added before the pairing is there.
+priv fn place_reviewed(home: str, new: Pairing, held: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if !confirm_held(home, new.id, false, held)? {
+        fail Problem { code: .Conflict, text: "what is held here for ${new.name} has changed. Nothing was paired" }
+    }
+    place_pairing(home, new)?
 }
 
 /// Changes what a paired device may do, only if its record still says exactly what `was` does. Anything is allowed
@@ -265,7 +278,7 @@ priv fn save_allowed(home: str, was: Pairing, to: Allowed, seen: [str])
             check_keys(home, p)?
         }
         if to.collect && !p.collect {
-            if !are_exactly(review_held(home, p.id, true)?, seen) {
+            if !confirm_held(home, p.id, true, seen)? {
                 fail Problem { code: .Conflict, text: "the replies held here for ${p.name} have changed. Nothing was changed" }
             }
         }
@@ -495,17 +508,21 @@ priv fn list_held(home: str, id: str) -> Vec<Item>
     sort_held(home, id)?.0
 }
 
-/// As `list_held`, before something is allowed because of it. The caller holds the lock. The process that saved a
-/// receipt may have died before it was flushed. A power cut could then take the receipt back, but not the
-/// permission, and the device would get what the user was never shown. With `only_replies`, for a permission that
-/// hands over nothing else, a disk that fails to flush the receipt of a file does not matter.
-priv fn review_held(home: str, id: str, only_replies: bool) -> Vec<Item>
+/// Whether exactly the items `ids` are held for the device `id`, before something is allowed because of it. The caller
+/// holds the lock. If they are, the receipts of the settled ones are flushed: the process that saved a receipt may
+/// have died before that. A power cut could then take the receipt back, but not the permission, and the device would
+/// get what the user was never shown. With `only_replies`, for a permission that hands over nothing else, files do
+/// not count, and a disk that fails to flush the receipt of one does not matter.
+priv fn confirm_held(home: str, id: str, only_replies: bool, ids: [str]) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let (held, settled) = sort_held(home, id)?
+    if only_replies { held = held.filter { i => i.reply_to.is_some() } }
+    // Nothing is allowed then, so nothing has to be flushed, and a disk that fails to does not hide the reason.
+    if !are_exactly(held, ids) { return false }
     for (side, item) in settled {
         if !only_replies || item.reply_to.is_some() { sync_dir(item_dir(home, side, item.id))? }
     }
-    if only_replies { held.filter { i => i.reply_to.is_some() } } else { held }
+    true
 }
 
 /// The items for the device `id` that are not settled, and those that are, with where they are kept.

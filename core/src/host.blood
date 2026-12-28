@@ -26,7 +26,8 @@ pub fn count_held(home: str, id: str) -> u64
     held_for(home, id)?
 }
 
-/// The items and replies that `count_held` counts, to show to the user before `pair_new`. Fails as it does.
+/// The items and replies that `count_held` counts, to show to the user before `pair_new` or `pair_reviewed`.
+/// Fails as it does.
 pub fn held_items(home: str, id: str) -> Vec<Item>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     list_held(home, id)?
@@ -67,6 +68,29 @@ pub fn pair(home: str, mine: Identity, card: Card, consent: Consent)
 pub fn pair_new(home: str, mine: Identity, card: Card, consent: Consent, held: [str])
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     save_new_pairing(home, mine, card, consent, held)?
+}
+
+/// As `pair`, only if at that moment the items held for the device are exactly those with the IDs `held`, from
+/// `held_items`. Otherwise it fails with `Conflict` and changes nothing, so look again and ask again. An item that
+/// cannot be read is `Damaged`, as for `count_held`. This is for a command that a script may repeat: pass on the
+/// IDs that were agreed to, never those of a new look that nobody saw.
+///
+/// The same IDs do not work for ever: once one of those items is settled, such as by being delivered or collected, it
+/// is not held any more, and the old IDs are a `Conflict`. Before trying again, look at `held_items` afresh and have
+/// what is there now agreed to. Never accept changed items silently.
+///
+/// It replaces what `pair` replaces: what the device may do, and a pairing with an earlier key of this device. It
+/// keeps an enrolment. Another ID or key of the other device is a `Conflict`.
+///
+/// **It checks only the items, not the pairing that was there.** An old answer can undo a change of what the device
+/// may do, and pairs one that was removed meanwhile. If a user was asked, use `pair_new` or `change_allowed`. To take
+/// a permission back use `change_allowed` too, which no held or damaged item stops.
+///
+/// After a disk error the pairing may be there and count already, and a power cut could still undo it. Look again,
+/// and repeat the call.
+pub fn pair_reviewed(home: str, mine: Identity, card: Card, consent: Consent, held: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    save_reviewed_pairing(home, mine, card, consent, held)?
 }
 
 /// Changes what a paired device may do, and nothing else. `was` is the pairing as the user saw it. Never
