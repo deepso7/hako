@@ -146,7 +146,7 @@ priv fn key_path(home: str) -> str { "$home/minip2p.key" }
 priv fn run(command: Paired) -> u8
     needs {
         minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random,
-        std.sys.Signals, std.sys.Process, std.tasks.Tasks, hakop2p.Links,
+        std.sys.Signals, std.sys.Process, std.tasks.Tasks, hakop2p.Links, std.os.Libc,
     }
     fails { std.sys.IoError, hako.Problem, std.Malformed } {
     let home = home_path()?

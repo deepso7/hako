@@ -3,11 +3,11 @@ namespace hakop2p.example
 // Asking the user on a terminal, for commands that need an answer of their own. The terminal stays as it is, so
 // that nothing has to be put back if the program is killed at a question.
 
-/// How long nothing has to come before the rest of a paste counts as over, and the most time and bytes to wait
-/// for it.
+/// How long nothing has to come before the rest of a paste counts as over, how long to wait before each new look,
+/// and the longest that all of it may take.
 priv const QUIET_NS: u64 = 100_000_000
+priv const PAUSE_NS: u64 = 10_000_000
 priv const MAX_DROP_NS: u64 = 2_000_000_000
-priv const MAX_DROP: u64 = 1_048_576
 
 /// Fails unless a person can see what is asked and answer it. So a file or pipe never answers.
 priv fn need_terminal(command: str) needs { std.sys.Stdio } fails { hako.Problem } {
@@ -44,22 +44,39 @@ priv fn confirm(review: str, act: str) -> bool
     ask_line("${review}To $act, type yes $number and press Enter. Anything else changes nothing: ", 32)? == .Some("yes $number")
 }
 
-/// Throws away the lines that are still waiting, such as the rest of a paste. Otherwise the shell would run them
-/// once this program ends. Does what it can and never fails.
-priv fn drop_input() needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+/// Throws away what waits at the terminal, such as the rest of a paste, because the shell would take it as a command
+/// once this program ends. Use it with `defer` before the first question. Does what it can and never fails: what comes
+/// later than this waits, or after the program was killed, still reaches the shell.
+priv fn drop_input() needs { std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let _dropped: Result<(), std.sys.IoError> = try {
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
         std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
-        let (since, dropped) = (std.sys.Clock.now(), 0u64)
-        while dropped < MAX_DROP && std.sys.Clock.now() - since < MAX_DROP_NS {
+        let since = std.sys.Clock.now()
+        while std.sys.Clock.now() - since < MAX_DROP_NS {
             let ready: Vec<std.sys.PollEvent> = []
             let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(QUIET_NS))?
-            if ready.is_empty() { break }
-            let rest = std.bytes.Bytes.new()
-            let n = std.sys.Stdio.read_in_max(mut rest, 65_536)?
-            if n == 0 { break }
-            dropped += n
+            // Also when nothing is ready, because a line without an end does not show.
+            if !flush_input() || ready.is_empty() || ready.any({ e => e.hangup || e.error }) { break }
+            std.sys.Clock.sleep(std.time.nanos(PAUSE_NS))
         }
     }
+}
+
+/// Has the system forget the input that nobody read yet, also a Ctrl-D and a line without an end. Reading it instead
+/// would stop at the one and miss the other. The settings of the terminal stay as they are.
+priv fn flush_input() -> bool needs { std.os.Libc } {
+    let v = std.os.SockValue { bytes: [0; 128] }
+    let done: Result<(), std.os.Errno> = try {
+        if std.os.target() is .MacOs {
+            // TIOCFLUSH with FREAD.
+            v.put_u32_le(0, 1)
+            let _ = std.os.Libc.ioctl(0, 0x80047410, mut v)?
+        } else {
+            // TCGETS, and TCSETSF with the same settings, which forgets the input. TCFLSH takes no pointer.
+            let _ = std.os.Libc.ioctl(0, 0x5401, mut v)?
+            let _ = std.os.Libc.ioctl(0, 0x5404, mut v)?
+        }
+    }
+    done.is_ok()
 }

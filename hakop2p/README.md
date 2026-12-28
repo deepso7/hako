@@ -54,7 +54,9 @@ The code is one line, such as `hakop2p1:linux:laptop:files+replies:ID:KEY:desk`.
 hako-paired accept --name box --allow send,collect
 ```
 
-**Paste a code only there,** never into a command for the shell, which could run what is in it. `accept` shows the whole ID and key. **Compare both with what the other device itself shows,** on its own screen or over SSH to it. Capital and small letters differ. Then type `yes` with the number that `accept` asks for. Anything else pairs nothing. The code holds no secret, but someone who can change it on the way could put in a key of their own, and only comparing shows that. The number is new each time and only keeps pasted text from answering. It says nothing about the other device.
+**Before you paste, look at what you copied:** exactly one line of plain text that starts with `hakop2p1:`, from the other device itself, with nothing after it. Never put a code into a command for the shell, which could run what is in it. `accept` throws away further lines that come with a paste, but only as far as it can. Lines of a paste that is long, slow or cut off, or that come after `accept` has ended or was killed, can still reach your shell, which may run them.
+
+`accept` then shows the whole ID and key. **Compare both with what the other device itself shows,** on its own screen or over SSH to it. Capital and small letters differ. If they are the same, type `yes` with the number that `accept` asks for. Anything else pairs nothing. The code holds no secret, but someone who can change it on the way could put in a key of their own, and only comparing shows that. The number is new each time and only keeps text that was typed or pasted before from answering. It says nothing about the other device.
 
 - **Both sides accept.** Until then nothing travels. It can be done while `run` is running.
 - **Without `--allow` the other device may do nothing here.** You can still send files to it, if it allows that.

@@ -221,6 +221,28 @@ test "only a terminal can answer, and only after the question" {
     }
 }
 
+test "nothing that was pasted behind a code is left for the shell, also after a Ctrl-D or without an end" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            let code = code_of(box)?
+            // The shell reads one line once the program ended, as it would for the next command.
+            let shell = "\"$$0\" accept --name box; echo \"exit $$?\"; read -r x; echo \"got <$$x>\""
+            let many = std.text.repeat("\x04", 40)
+            for first in ["not a code\n", "$code\nno\n", "$code\n\x04", "\x04", "${std.text.repeat("a", 600)}\n"] {
+                for rest in ["\x04marker\n", "marker\n\x04\x04marker\nmarker", "${many}marker\n${many}marker\n", "marker"] {
+                    let s = on_screen("/bin/sh", ["-c", shell.clone(), built("build/hako-paired")], desk.home)?
+                    assert s.shows(PASTE)
+                    s.types("$first$rest")
+                    assert s.shows("exit 1")
+                    s.types("mine\n")
+                    assert Screen.end(move s).out.contains("got <mine>") && pairs_text(desk.home)? == ""
+                }
+            }
+        }?
+    }
+}
+
 test "a new key or ID of this device after the question was shown pairs nothing" {
     provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>

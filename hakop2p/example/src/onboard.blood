@@ -3,6 +3,8 @@ namespace hakop2p.example
 // Pairing by a code: one line of text that the user carries from the other device's screen. Nothing in it is
 // proved, and it allows nothing. The user compares the ID and key, and only then they count.
 
+/// Said before the paste, because nothing can take back what a shell has run.
+priv const HOW_TO_PASTE: str = "Copy the code from the other device itself, and look that it is one line of plain text with nothing after it. More lines are thrown away if possible, but may reach your shell.\nPaste the code and press Enter: "
 /// The most kept items that one question names. It never leaves any out.
 priv const MAX_SHOWN: u64 = 50
 priv const VERSION: str = "hakop2p1"
@@ -114,7 +116,7 @@ priv fn who_text(id: str, key: str) -> str {
 /// Asks for a code, shows what is in it, and pairs with that device once the user has compared it and agreed. Only
 /// for a device that has no pairing here yet: `pair` changes what one may do.
 priv fn accept_code(home: str, device: hako.Device, terms: Terms) -> u8
-    needs { minip2p.Native, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { minip2p.Native, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, hako.Problem } {
     hako.check_device_name(terms.name)?
     need_terminal("accept")?
@@ -123,7 +125,7 @@ priv fn accept_code(home: str, device: hako.Device, terms: Terms) -> u8
     let answer = "Paired ${terms.name}, on this side only. On the other device, use accept with the code of this one:\n${make_code(home, mine, "other")?}\n${who_text(device.id, mine.key)}"
 
     defer drop_input()
-    let .Some(code) = ask_line("Paste the code from the other device and press Enter: ", MAX_CODE)? else {
+    let .Some(code) = ask_line(HOW_TO_PASTE, MAX_CODE)? else {
         fail hako.Problem { text: "that is not one whole code. Nothing was paired" }
     }
     let offer = read_code(code)?
