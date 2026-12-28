@@ -75,6 +75,10 @@ pub fn pair_new(home: str, mine: Identity, card: Card, consent: Consent, held: [
 /// cannot be read is `Damaged`, as for `count_held`. This is for a command that a script may repeat: pass on the
 /// IDs that were agreed to, never those of a new look that nobody saw.
 ///
+/// The same IDs do not work for ever: once one of those items is settled, such as by being delivered or collected, it
+/// is not held any more, and the old IDs are a `Conflict`. Before trying again, look at `held_items` afresh and have
+/// what is there now agreed to. Never accept changed items silently.
+///
 /// It replaces what `pair` replaces: what the device may do, and a pairing with an earlier key of this device. It
 /// keeps an enrolment. Another ID or key of the other device is a `Conflict`.
 ///
