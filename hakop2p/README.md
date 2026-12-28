@@ -95,6 +95,21 @@ hako-paired send report.pdf --to box --at /ip4/192.168.1.20/udp/4001/quic-v1 --l
 
 `hako back ID FILE` on the box saves a reply, and `hako-paired sync box --at … --listen …` on the desk collects it. `hako devices` lists the pairings with their keys and what each allows, and `hako peer remove desk` ends one.
 
+### Change or end a pairing
+
+```sh
+hako-paired change box --allow send     # all that it may do here from now on: send, collect, both or nothing
+hako-paired unpair box
+```
+
+Both work while `run` or `serve` is running, which goes by the change from the next request on. Spell the name as `hako devices` shows it.
+
+- **Taking away never asks,** and works even if this device's key or some other record or item is damaged. Use it instead of `pair`, which stops when something is kept for the device.
+- **Allowing more needs this device's key,** and records that do not contradict each other. If replies are kept for the device, `collect` would hand them over at once, so `change` lists them and asks on a terminal, as `accept` does. If anything changes meanwhile, nothing more is allowed.
+- **`nothing` is not the end of a pairing.** The device may not do anything here, but files that you save for it are still sent, and replies from it collected. `unpair` ends that too.
+- **`unpair` ends only the pairing.** What is saved stays here, and so does an enrolment with `hako peer`, for example over SSH. `hako peer remove` ends both, by the name alone. A pairing that is damaged is ended too, but not one that the disk fails to read just now, because it may be good.
+- **After a disk error, use the same command again** until it succeeds, or until `unpair` says that the device is not paired.
+
 ### Leave it running
 
 `run` does both sides in one program, so files and replies travel without another command. Each device names the ones it contacts and where they run:

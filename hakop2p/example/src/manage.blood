@@ -1,0 +1,172 @@
+namespace hakop2p.example
+
+// Changing what a paired device may do, and ending a pairing. Taking away never depends on the key of this device,
+// on what is kept for the other one, or on an answer. Giving does.
+
+/// What `--allow` says for a device that is paired already. Unlike for a new one, it has to be said.
+priv fn read_change(allow: [str]) -> hako.Allowed fails { hako.Problem } {
+    if allow.is_empty() { fail hako.Problem { text: "say all that it may do from now on: --allow send, collect, send,collect or nothing" } }
+    if allow.len() == 1 && allow[0] == "nothing" { return hako.Allowed { accept: false, collect: false } }
+    if allow.any({ word => word == "nothing" }) { fail hako.Problem { text: "--allow takes nothing only by itself" } }
+    let (accept, collect) = read_allow(allow)?
+    hako.Allowed { accept, collect }
+}
+
+/// The device that is paired under exactly this name, or `.None` if there is none whose record can be used.
+priv fn find_managed(all: hako.Devices, name: str) -> Option<hako.KnownDevice> {
+    for d in all.known { if d.name == name && d.paired.is_some() { return .Some(d.clone()) } }
+    .None
+}
+
+/// As `hako.list_devices`, but fails if a whole folder of records cannot be listed: then nobody can tell whether the
+/// device is paired, or what else is recorded for it.
+priv fn list_all(home: str, mine: Option<hako.Identity>) -> hako.Devices
+    needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+    let all = hako.list_devices(home, mine)?
+    for f in all.unlisted {
+        fail hako.Problem { code: .Damaged, text: "the ${if f.paired { "pairings" } else { "enrolments" }} here cannot be listed: ${hako.printable(f.reason)}" }
+    }
+    all
+}
+
+priv fn change_device(home: str, device: hako.Device, name: str, to: hako.Allowed) -> u8
+    needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, Terminal }
+    fails { std.sys.IoError, hako.Problem } {
+    // Unlike `list_paired`, this goes on when another record cannot be read, and has those with an earlier key.
+    let all = list_all(home, .None)?
+    let found = find_managed(all, name)
+    if found.is_none() {
+        for r in all.unusable {
+            if !r.paired || r.name != name { continue }
+            fail hako.Problem { code: .Damaged, text: "the pairing of $name cannot be used, so it allows nothing now: ${hako.printable(r.reason)}. \"hako-paired unpair $name\" ends it" }
+        }
+    }
+    let was = pairing_of(found, name)?
+    let gives = (to.accept && !was.accept) || (to.collect && !was.collect)
+    if gives {
+        let mine = hakop2p.identity_at(key_path(home))?
+        // Looked up again with the key, and that is the one that counts from here on.
+        let known = find_managed(list_all(home, .Some(mine.clone()))?, name)
+        was = pairing_of(known, name)?
+        if known is .Some(d) { check_counts(d)? }
+        let seen: Vec<str> = []
+        if to.collect && !was.collect {
+            let replies = hako.held_items(home, was.id)?.filter { i => i.reply_to.is_some() }
+            if !replies.is_empty() && !agrees(home, was, to, replies)? {
+                complain("nothing was changed")
+                return 1
+            }
+            for r in replies { seen.push(r.id.clone()) }
+        }
+        if hakop2p.identity_at(key_path(home))?.key != mine.key || hako.open_home(home)?.id != device.id {
+            fail hako.Problem { code: .Conflict, text: "the key or ID of this device changed meanwhile. Nothing was changed" }
+        }
+        save_change(home, was, to, seen)?
+    } else {
+        save_change(home, was, to, [])?
+    }
+    say("Changed $name. ${may_text(to.accept, to.collect)}")
+    std.sys.Stdio.write_out(who_text(was.id, was.identity.key))?
+    if !to.accept && !to.collect {
+        say("It is still paired: files that you save for it are sent, and replies from it are collected. \"hako-paired unpair $name\" ends that")
+    } else if !gives {
+        tell_doubt(home, name)
+    }
+    tell_enrolled(home, name)
+    0
+}
+
+priv fn pairing_of(found: Option<hako.KnownDevice>, name: str) -> hako.Pairing fails { hako.Problem } {
+    if found is .Some(d) && d.paired is .Some(p) { return p.clone() }
+    fail hako.Problem { code: .NotEnrolled, text: "${hako.printable(name)} is not paired here. Spell the name as \"hako devices\" shows it" }
+}
+
+/// Fails unless what is allowed here would count for this very device, and for no other one.
+priv fn check_counts(d: hako.KnownDevice) fails { hako.Problem } {
+    if d.standing == .OldKey {
+        fail hako.Problem { code: .NotAllowed, text: "${d.name} is paired with an earlier key of this device, so what it may do counts only for a program that still runs with that key. Stop such a program. End the pairing with \"hako-paired unpair ${d.name}\", and both sides pair again" }
+    }
+    if d.standing != .Current || !d.clashes.is_empty() {
+        fail hako.Problem { code: .Conflict, text: "the records of ${d.name} contradict others, so it may not do more than before. \"hako devices\" shows how" }
+    }
+}
+
+/// Says so if what is still allowed may not count. What was taken away is gone in any case.
+priv fn tell_doubt(home: str, name: str) needs { minip2p.Native, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let mine = hakop2p.identity_at(key_path(home))?
+        if find_managed(list_all(home, .Some(mine))?, name) is .Some(d) { check_counts(d)? }
+    } catch {
+        hako.Problem { text, .. } => complain("what $name may still do may not count: $text")
+        std.sys.IoError { kind, .. } => complain("what $name may still do may not count: ${hako.storage_reason(kind)}")
+    }
+}
+
+/// Shows the replies that the device could collect at once, and asks.
+priv fn agrees(home: str, p: hako.Pairing, to: hako.Allowed, replies: [hako.Item]) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, Terminal }
+    fails { std.sys.IoError, hako.Problem } {
+    if replies.len() > MAX_SHOWN {
+        fail hako.Problem { code: .NotAllowed, text: "${replies.len()} replies are kept here for ${p.name}, too many to show. Nothing was changed" }
+    }
+    need_terminal("letting ${p.name} collect the ${replies.len()} replies that are kept for it")?
+    defer drop_input()
+    let shown = "${p.name} is paired as\n${who_text(p.id, p.identity.key)}These replies are kept here for it, and it could collect them at once:\n"
+    for r in replies { shown.push(kept_text(home, r)?) }
+    shown.push("${may_text(to.accept, to.collect)}.\n")
+    confirm(shown, "let it have them")?
+}
+
+/// Saves the change only if everything still is as the user saw it. Never tries again.
+priv fn save_change(home: str, was: hako.Pairing, to: hako.Allowed, seen: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { hako.Problem } {
+    try {
+        hako.change_allowed(home, was, to, seen)?
+    } catch {
+        hako.Problem { code, text } if code == .Conflict => {
+            fail hako.Problem { code, text: "$text. Look again, and decide anew" }
+        }
+        // The record may have been put in place before the disk failed.
+        std.sys.IoError { kind, path } => fail hako.Problem {
+            text: "${hako.printable(path)}: ${hako.storage_reason(kind)}. What ${was.name} may do may have changed or not. Use the same command again until it succeeds",
+        }
+        _ => ?
+    }
+}
+
+priv fn unpair(home: str, name: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, hako.Problem } {
+    let was: Option<hako.Pairing> = if find_managed(list_all(home, .None)?, name) is .Some(d) { d.paired.clone() } else { .None }
+    end_managed(home, name, was)?
+    if was is .Some(p) {
+        say("Ended the pairing with $name")
+        std.sys.Stdio.write_out(who_text(p.id, p.identity.key))?
+    } else {
+        say("Ended the pairing with $name, which could not be used, so nobody can tell its ID and key")
+    }
+    say("What is saved for it stays here")
+    tell_enrolled(home, name)
+    0
+}
+
+/// Also when no pairing was found: it makes sure that one that was ended before, but not flushed, stays gone.
+priv fn end_managed(home: str, name: str, was: Option<hako.Pairing>)
+    needs { std.sys.Fs } fails { hako.Problem } {
+    try {
+        hako.end_pairing(home, name, was)?
+    } catch {
+        hako.Problem { code, .. } if code == .NotEnrolled => fail hako.Problem {
+            code, text: "${hako.printable(name)} is not paired here. Spell the name as \"hako devices\" shows it",
+        }
+        std.sys.IoError { kind, path } => fail hako.Problem {
+            text: "${hako.printable(path)}: ${hako.storage_reason(kind)}. The pairing with $name may have ended or not. Use the same command again until it succeeds or says that it is not paired",
+        }
+        _ => ?
+    }
+}
+
+/// An enrolment is another way to the device, or to another one of that name, and none of this touches it.
+priv fn tell_enrolled(home: str, name: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let enrolled = try { hako.peer_names(home)?.contains(name) } catch { std.sys.IoError { .. } => return }
+    if enrolled { say("$name is also enrolled with \"hako peer\", for example over SSH. That stays as it is, and \"hako peer remove $name\" forgets it") }
+}
