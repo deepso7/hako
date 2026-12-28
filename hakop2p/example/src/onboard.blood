@@ -7,6 +7,8 @@ namespace hakop2p.example
 priv const HOW_TO_PASTE: str = "Copy the code from the other device itself, and look that it is one line of plain text with nothing after it. More lines are thrown away if possible, but may reach your shell.\nPaste the code and press Enter: "
 /// The most kept items that one question names. It never leaves any out.
 priv const MAX_SHOWN: u64 = 50
+/// For a conflict, because the library's reason can say to remove a device. That also forgets how to reach it.
+priv const LOOK_FIRST: str = "Before you remove anything, \"hako devices\" shows what is paired and enrolled. \"hako-paired pair\" changes what a paired device may do"
 priv const VERSION: str = "hakop2p1"
 /// Longer than any code, and checked before anything else about one.
 priv const MAX_CODE: u64 = 256
@@ -22,13 +24,6 @@ priv struct Offer {
     can: str
 }
 
-/// What is here already for the device on a code.
-priv struct Review {
-    enrolled: bool
-    /// Files and replies for its ID.
-    held: Vec<hako.Item>
-}
-
 /// What the device on a code will be called here, and what it may do.
 priv struct Terms {
     name: str
@@ -42,13 +37,11 @@ priv fn is_kind(s: str) -> bool {
 
 priv fn is_platform(s: str) -> bool { s == "linux" || s == "macos" || s == "ios" || s == "android" }
 
-/// This device's code. Everything in it is public.
-priv fn make_code(home: str, mine: hako.Identity, kind: str) -> str
-    needs { std.sys.Fs } fails { std.sys.IoError, hako.Problem } {
+/// The code of `device`, which is this one, with its key `mine`. Everything in it is public.
+priv fn make_code(device: hako.Device, mine: hako.Identity, kind: str) -> str fails { hako.Problem } {
     if !is_kind(kind) { fail hako.Problem { text: "--type takes laptop, desktop, server, phone, tablet or other" } }
     let platform = if std.os.target() is .MacOs { "macos" } else { "linux" }
-    let card = hako.make_card(home, mine)?
-    "$VERSION:$platform:$kind:files+replies:${card.id}:${card.identity.key}:${card.name}"
+    "$VERSION:$platform:$kind:files+replies:${device.id}:${mine.key}:${device.name}"
 }
 
 /// Reads a code, and never repeats any of it in a `Problem`.
@@ -119,34 +112,35 @@ priv fn accept_code(home: str, device: hako.Device, terms: Terms) -> u8
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, Terminal }
     fails { std.sys.IoError, hako.Problem } {
     hako.check_device_name(terms.name)?
+    if device.v != hako.PAIRED_LAYOUT { fail hako.Problem { text: "run \"hako-paired setup --upgrade-folder\" first" } }
     need_terminal("accept")?
     let mine = hakop2p.identity_at(key_path(home))?
-    // Made now, because once the device is paired nothing may fail any more.
-    let answer = "Paired ${terms.name}, on this side only. On the other device, use accept with the code of this one:\n${make_code(home, mine, "other")?}\n${who_text(device.id, mine.key)}"
 
     defer drop_input()
     let .Some(code) = ask_line(HOW_TO_PASTE, MAX_CODE)? else {
         fail hako.Problem { text: "that is not one whole code. Nothing was paired" }
     }
     let offer = read_code(code)?
-    let seen = look_up(home, device, mine, offer.card, terms.name)?
-    if !confirm(review_text(home, offer, terms, seen)?, "pair, if they are the same")? {
+    let seen = look_first(home, mine, offer.card, terms.name)?
+    // Made now and of what is shown, because once the device is paired nothing may fail or differ any more.
+    let answer = "Paired ${terms.name}, on this side only. On the other device, use accept with the code of this one:\n${make_code(seen.mine, mine, "other")?}\n${who_text(seen.mine.id, mine.key)}"
+    if !confirm(review_text(home, mine, offer, terms, seen)?, "pair, if they are the same")? {
         complain("nothing was paired")
         return 1
     }
-    pair_confirmed(home, device, mine, offer.card, terms, seen.held)?
+    pair_confirmed(home, mine, offer.card, terms, seen)?
     say(answer)
     0
 }
 
 /// Pairs as the user agreed to, and fails too if it was saved for a key or ID that this device does not have any more.
-priv fn pair_confirmed(home: str, device: hako.Device, mine: hako.Identity, card: hako.Card, terms: Terms, held: [hako.Item])
+priv fn pair_confirmed(home: str, mine: hako.Identity, card: hako.Card, terms: Terms, seen: hako.BeforePairing)
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
-    if hakop2p.identity_at(key_path(home))?.key != mine.key || hako.open_home(home)?.id != device.id {
-        fail hako.Problem { code: .Conflict, text: "the key or ID of this device changed meanwhile. Nothing was paired" }
+    if hakop2p.identity_at(key_path(home))?.key != mine.key {
+        fail hako.Problem { code: .Conflict, text: "the key of this device changed meanwhile. Nothing was paired" }
     }
-    save_reviewed(home, mine, card, terms, held)?
-    check_own(home, device, mine, terms.name)?
+    save_seen(home, mine, card, terms, seen)?
+    check_own(home, seen.mine, mine, terms.name)?
 }
 
 /// Whether this device still has the key and ID that `name` was just paired with. The library does not compare them
@@ -174,13 +168,20 @@ priv fn check_own(home: str, device: hako.Device, mine: hako.Identity, name: str
     fail hako.Problem { code: .Conflict, text: trouble }
 }
 
-priv fn review_text(home: str, offer: Offer, terms: Terms, seen: Review) -> str
+/// All that the user has to see before they agree. What others wrote is made safe to print.
+priv fn review_text(home: str, mine: hako.Identity, offer: Offer, terms: Terms, seen: hako.BeforePairing) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out = "This code says it is from ${offer.card.name}: ${claims_of(offer)}. None of that is proved.\n"
+    let name = terms.name
+    let out = "This device is ${seen.mine.name}:\n${who_text(seen.mine.id, mine.key)}"
+    out.push("The code says it is from ${offer.card.name}: ${claims_of(offer)}. None of that is proved.\n")
     out.push(who_text(offer.card.id, offer.card.identity.key))
-    if seen.enrolled { out.push("${terms.name} is already enrolled here with this ID. Its settings stay, and this key would count as that device.\n") }
+    let (send, back) = if seen.enrolled is .Some(p) { (p.send, p.back) } else { (true, true) }
+    if seen.enrolled is .Some(p) {
+        out.push("$name is enrolled here already with this ID, ${place_of(p)}. That stays, and this key would count as the same device.\n")
+    }
     if !seen.held.is_empty() {
-        out.push("These are kept here for this ID. Once it is paired, files may be sent to it, and it can collect replies only if you allow that:\n")
+        let files = if send { "files may be sent to it" } else { "files are not sent to it as long as its enrolment forbids that" }
+        out.push("These are kept here for this ID. Once it is paired, $files, and it can collect replies only if you allow that:\n")
         for item in seen.held {
             let what = if item.reply_to is .Some(_) { "reply" } else { "file" }
             let pinned = std.sys.Fs.exists(hako.item_dir(home, .Pinned, item.id))?
@@ -188,53 +189,52 @@ priv fn review_text(home: str, offer: Offer, terms: Terms, seen: Review) -> str
             out.push("  ${hako.short_id(item.id)}  $what  ${hako.size_text(item.size)}  ${hako.printable(item.name)}$only\n")
         }
     }
-    out.push("Here it will be called ${terms.name}. ${may_text(terms.accept, terms.collect)}.\n")
-    out.push("Compare the whole ID and key with what the other device itself shows. Capital and small letters differ.\n")
+    out.push("Here it will be called $name. ${may_text(terms.accept, terms.collect)}.\n")
+    out.push("This device may ${if send { "" } else { "not " }}send files to it and may ${if back { "" } else { "not " }}collect its replies")
+    out.push(if send && back { ".\n" } else { ", because its enrolment holds here too.\n" })
+    out.push("Compare the whole ID and key of $name with what that device itself shows. Capital and small letters differ.\n")
     out
 }
 
-/// What the user has to know before they are asked. Fails if pairing would replace or contradict what is here, or if
-/// not all of it can be read and shown.
-priv fn look_up(home: str, device: hako.Device, mine: hako.Identity, card: hako.Card, name: str) -> Review
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
-    if device.v != hako.PAIRED_LAYOUT { fail hako.Problem { text: "run \"hako-paired setup --upgrade-folder\" first" } }
-    if card.id == device.id || card.identity.key == mine.key {
-        fail hako.Problem { code: .NotAllowed, text: "that is the code of this device. Use the one that the other device shows" }
+/// How an enrolled device is reached.
+priv fn place_of(p: hako.Peer) -> str {
+    let address = hako.printable(p.address)
+    match p.transport {
+        "local" => "at $address"
+        "ssh" => if p.remote_dir.is_empty() { "over SSH at $address" } else { "over SSH at $address in ${hako.printable(p.remote_dir)}" }
+        _ => "over ${hako.printable(p.transport)} at $address"
     }
-    for p in hako.list_paired(home, mine)? {
-        if p.name == name || p.id == card.id || p.identity.key == card.identity.key { fail paired_already(p.name) }
-    }
-    // One from before this device's key changed is not listed.
-    if std.sys.Fs.exists("$home/pairs/$name.json")? { fail paired_already(name) }
-    let enrolled = false
-    for p in hako.list_peers(home)? {
-        if (p.name == name) != (p.id == card.id) {
-            fail hako.Problem { code: .Conflict, text: "${p.name} is enrolled here, with ${if p.name == name { "another ID" } else { "the ID on this code" }}. Nothing was changed" }
-        }
-        if p.name == name { enrolled = true }
-    }
-    let held = hako.held_items(home, card.id)?
-    if held.len() > MAX_SHOWN {
-        fail hako.Problem { code: .NotAllowed, text: "${held.len()} files and replies are kept here for the ID on this code, too many to show. Nothing was paired. Look at them with hako, which can show them under an earlier name of the device, and if it may get them all, use \"hako-paired pair\" with --held ${held.len()}" }
-    }
-    Review { enrolled, held }
 }
 
-priv fn paired_already(name: str) -> hako.Problem {
-    hako.Problem { code: .Conflict, text: "$name is paired here already. Nothing was changed. \"hako devices\" shows how, and \"hako-paired pair\" changes what it may do, or renews it for a new key of this device" }
+/// What is here for the device already. Fails if it cannot be paired as `name`, or if there is too much to show.
+priv fn look_first(home: str, mine: hako.Identity, card: hako.Card, name: str) -> hako.BeforePairing
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    let seen = try {
+        hako.look_before_pairing(home, mine, card, name)?
+    } catch {
+        hako.Problem { code, text } if code == .Conflict => fail hako.Problem { code, text: "$text. $LOOK_FIRST" }
+        // That is a code of this device.
+        hako.Problem { code, text } if code == .NotAllowed => fail hako.Problem { code, text: "$text. Use the code that the other device shows" }
+        _ => ?
+    }
+    let held = seen.held.len()
+    if held > MAX_SHOWN {
+        fail hako.Problem { code: .NotAllowed, text: "$held files and replies are kept here for the ID on this code, too many to show. Nothing was paired. Look at them with hako, which can show them under an earlier name of the device, and if it may get them all, use \"hako-paired pair\" with --held $held" }
+    }
+    seen
 }
 
 /// Saves the pairing if everything still is as the user saw it. Never tries again: what changed needs a new answer.
-priv fn save_reviewed(home: str, mine: hako.Identity, card: hako.Card, terms: Terms, held: [hako.Item])
+priv fn save_seen(home: str, mine: hako.Identity, card: hako.Card, terms: Terms, seen: hako.BeforePairing)
     needs { std.sys.Fs, std.sys.Clock } fails { hako.Problem } {
     let consent = hako.Consent {
         name: terms.name.clone(), id: card.id.clone(), identity: card.identity.clone(), accept: terms.accept, collect: terms.collect,
     }
     try {
-        hako.pair_new(home, mine, card, consent, [i.id.clone() for i in held])?
+        hako.pair_as_seen(home, mine, card, consent, seen)?
     } catch {
         hako.Problem { code, text } if code == .Conflict => {
-            fail hako.Problem { code, text: "$text. That is not as it was shown. Start again to see what is kept now. \"hako devices\" shows what is paired and enrolled" }
+            fail hako.Problem { code, text: "$text. That is not as it was shown. Start again to see what is there now. $LOOK_FIRST" }
         }
         // The record may have been put in place before the disk failed.
         std.sys.IoError { kind, path } => fail hako.Problem {

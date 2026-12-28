@@ -274,7 +274,8 @@ priv fn pair_meanwhile(desk: Side, box: Side, scripted: bool, path: str, nth: u6
                 let _ = pair(home, device, "${box.home}.card", ["send"], 0, consent)?
                 assert_said(std.sys.Stdio.Capture.stdout_text()?.contains("Paired box"))?
             } else {
-                pair_confirmed(home, device, link_key(desk.key), card, Terms { name: "box", accept: true, collect: false }, [])?
+                let mine = link_key(desk.key)
+                pair_confirmed(home, mine, card, Terms { name: "box", accept: true, collect: false }, look_first(home, mine, card, "box")?)?
             }
             ""
         } catch {
@@ -293,7 +294,9 @@ test "a key or ID that changes while a pairing is saved is told, and what anothe
             // `accept` looks at the key once more before it saves, and `pair` when it starts. After saving, both look again.
             for (path, nth, what, said) in [
                 ("lock", 1u64, "", ""),
-                ("lock", 1, "new key", "for a key that this device had before"), ("lock", 1, "new ID", "the ID of this device has changed"),
+                ("lock", 1, "new key", "for a key that this device had before"),
+                ("lock", 1, "new ID", if scripted { "the ID of this device has changed" } else { "this folder is not the one that was shown" }),
+                ("minip2p.key", 2, "new ID", "the ID of this device has changed"),
                 ("lock", 1, "no key", "cannot be read now: there is no key"),
                 ("minip2p.key", 2, "new key, other pairing", "for a key that this device had before"),
                 ("minip2p.key", 2, "other pairing", ""),
@@ -311,6 +314,11 @@ test "a key or ID that changes while a pairing is saved is told, and what anothe
                     std.sys.Fs.write("${desk.home}/next.pairing", std.bytes.of_str(theirs))?
 
                     let went = pair_meanwhile(desk, box, scripted, "${desk.home}/$path", nth, what)?
+                    if said.starts_with("this folder") {
+                        // The library looks at the ID while it holds the lock, and then saves nothing.
+                        assert went.contains(said) && !is_there("${desk.home}/pairs/box.json")
+                        return
+                    }
                     if said.is_empty() { assert went.is_empty() } else { assert went.contains("box was saved, but") && went.contains(said) }
                     assert !went.contains("peer remove") && (said.is_empty() || went.contains("Nothing was taken back"))
                     let now = std.text.from_utf8_lossy(std.sys.Fs.read("${desk.home}/pairs/box.json")?)
@@ -377,7 +385,7 @@ test "a new key or ID of this device after the question was shown pairs nothing"
                 let was = std.text.from_utf8_lossy(std.sys.Fs.read("${desk.home}/device.json")?)
                 std.sys.Fs.write("${desk.home}/device.json", std.bytes.of_str(was.replace(desk.id, SAMPLE_ID)))?
             }?
-            assert id.code == 1 && id.out.contains("changed meanwhile") && !id.out.contains("Paired box") && pairs_text(desk.home)? == ""
+            assert id.code == 1 && id.out.contains("this folder is not the one that was shown") && !id.out.contains("Paired box") && pairs_text(desk.home)? == ""
             let new = accept_after(desk.home, code, ["box"], "yes #\n") {
                 std.sys.Fs.remove(key)?
                 hakop2p.make_key(key)?
@@ -393,9 +401,9 @@ test "what cannot be paired is refused before any question" {
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let (own, code) = (code_of(desk)?, code_of(box)?)
             let cases = [
-                (own.clone(), "box", "", "code of this device"),
-                (own.replace(desk.key, box.key), "box", "", "code of this device"),
-                (own.replace(desk.id, box.id), "box", "", "code of this device"),
+                (own.clone(), "box", "", "Use the code that the other device shows"),
+                (own.replace(desk.key, box.key), "box", "", "Use the code that the other device shows"),
+                (own.replace(desk.id, box.id), "box", "", "Use the code that the other device shows"),
                 (code[0..90].clone(), "box", "", "not whole"),
                 ("", "box", "", "not a pairing code"),
                 (code.clone(), "../box", "", "a name may use"),
@@ -452,7 +460,7 @@ test "accepting a code never changes a pairing that is there" {
             ]
             for (text, name) in tries {
                 let r = run_accept(desk.home, text, [name.clone(), "--allow", "send,collect"], "yes #\n")?
-                assert r.code == 1 && !r.out.contains(QUESTION) && r.out.contains("box is paired here already") && pairs_text(desk.home)? == before
+                assert r.code == 1 && !r.out.contains(QUESTION) && r.out.contains("already") && r.out.contains("\"hako devices\" shows what is paired") && pairs_text(desk.home)? == before
             }
 
             // This device has a new key, and the pairing still is for the old one.
@@ -460,7 +468,7 @@ test "accepting a code never changes a pairing that is there" {
             assert run_paired(desk.home, ["setup", "--upgrade-folder"])?.code == 0
             assert hako.list_paired(desk.home, hakop2p_identity(desk.home)?)?.is_empty()
             let r = run_accept(desk.home, code, ["box"], "yes #\n")?
-            assert r.code == 1 && !r.out.contains(QUESTION) && r.out.contains("box is paired here already") && pairs_text(desk.home)? == before
+            assert r.code == 1 && !r.out.contains(QUESTION) && r.out.contains("already") && r.out.contains("\"hako devices\" shows what is paired") && pairs_text(desk.home)? == before
             let renamed = run_accept(desk.home, code.replace(box.id, SAMPLE_ID), ["again"], "yes #\n")?
             assert renamed.code == 1 && renamed.out.contains("already belongs to box") && renamed.out.contains("\"hako devices\"") && !renamed.out.contains("peer remove")
             assert pairs_text(desk.home)? == before
@@ -486,12 +494,12 @@ test "an enrolled device is named as such, and never mixed up with another" {
             })?
             let known = std.sys.Fs.read("${desk.home}/peers/box.json")?
             let renamed = run_accept(desk.home, code, ["again"], "yes #\n")?
-            assert renamed.code == 1 && !renamed.out.contains(QUESTION) && renamed.out.contains("box is enrolled here, with the ID on this code")
+            assert renamed.code == 1 && !renamed.out.contains(QUESTION) && renamed.out.contains("already enrolled as box") && renamed.out.contains("Before you remove anything")
             let swapped = run_accept(desk.home, code.replace(box.id, SAMPLE_ID), ["box"], "yes #\n")?
-            assert swapped.code == 1 && !swapped.out.contains(QUESTION) && swapped.out.contains("box is enrolled here, with another ID")
+            assert swapped.code == 1 && !swapped.out.contains(QUESTION) && swapped.out.contains("already enrolled as a different device") && swapped.out.contains("Before you remove anything")
             assert pairs_text(desk.home)? == ""
             let r = run_accept(desk.home, code, ["box"], "yes #\n")?
-            assert r.code == 0 && r.out.contains("already enrolled here with this ID")
+            assert r.code == 0 && r.out.contains("box is enrolled here already with this ID, at $root/none.") && r.out.contains("This device may send files to it and may not collect its replies, because its enrolment holds here too.")
             assert std.sys.Fs.read("${desk.home}/peers/box.json")? == known
         }?
     }
@@ -590,9 +598,10 @@ test "after a disk error the user is told to look, because the device may be pai
             hako.upgrade_for_pairing(home)?
             let (mine, terms) = (link_key("KeyOfThisDevice"), Terms { name: "box", accept: false, collect: false })
             let card = read_code(sample("linux", "server", "files", SAMPLE_ID, SAMPLE_KEY, "box"))?.card
+            let seen = look_first(home, mine, card, "box")?
             let why = provide { PairsUnflushed } {
                 try {
-                    save_reviewed(home, mine, card, terms, [])?
+                    save_seen(home, mine, card, terms, seen)?
                     "it was saved"
                 } catch {
                     hako.Problem { text, .. } => text
@@ -645,6 +654,77 @@ test "nothing travels until both sides accepted, and then it does without a rest
             let _ = hako.save_reply(box.home, hako.list_entries(box.home, .In)?.entries[0].item.id, file)?
             assert holds(desk.home, 1)? && is_settled(box.home, 1)?
             assert b.wait_within(0)?.is_none() && a.wait_within(0)?.is_none()
+        }?
+    }
+}
+
+test "an enrolment that comes, goes or changes while the question waits stops pairing, and stays as it is then" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            let code = code_of(box)?
+            let record = "${desk.home}/peers/box.json"
+            let was = hako.Peer {
+                v: hako.LAYOUT, name: "box", id: box.id.clone(), transport: "ssh", address: "me@box", remote_dir: "/opt/hako", send: true, back: true,
+            }
+            let cases: Vec<(str, Option<hako.Peer>, Option<hako.Peer>)> = [
+                ("enrolled", .None, .Some(was.clone())), ("removed", .Some(was.clone()), .None),
+                ("send", .Some(was.clone()), .Some(hako.Peer { send: false, ..was.clone() })), ("back", .Some(was.clone()), .Some(hako.Peer { back: false, ..was.clone() })),
+                ("address", .Some(was.clone()), .Some(hako.Peer { address: "me@other", ..was.clone() })), ("folder", .Some(was.clone()), .Some(hako.Peer { remote_dir: "", ..was.clone() })),
+            ]
+            for (what, before, after) in cases {
+                if before is .Some(p) { hako.save_peer(desk.home, p)? }
+                let r = accept_after(desk.home, code, ["box", "--allow", "send,collect"], "yes #\n") {
+                    if after is .Some(p) { hako.save_peer(desk.home, p)? } else { hako.remove_peer(desk.home, "box")? }
+                }?
+                assert "$what ${r.code}" == "$what 1" && r.out.contains("how box is enrolled has changed. Nothing was paired") && r.out.contains("not as it was shown")
+                assert r.out.contains("box is enrolled here already") == before.is_some() && !r.out.contains("Paired box") && pairs_text(desk.home)? == ""
+                // What the other program saved is still there, whole.
+                if after is .Some(p) { assert std.sys.Fs.read_text(record)? == std.json.encode(p) } else { assert !is_there(record) }
+                if after.is_some() { hako.remove_peer(desk.home, "box")? }
+            }
+            // The same once more, and another device, are no change.
+            hako.save_peer(desk.home, was)?
+            let same = accept_after(desk.home, code, ["box"], "yes #\n") {
+                hako.save_peer(desk.home, was)?
+                hako.save_peer(desk.home, hako.Peer { name: "far", id: SAMPLE_ID, ..was.clone() })?
+            }?
+            assert same.code == 0 && same.out.contains("over SSH at me@box in /opt/hako") && std.sys.Fs.read_text(record)? == std.json.encode(was)
+        }?
+    }
+}
+
+test "the question tells what an enrolment allows, and is safe to print" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let home = "$root/desk"
+            let device = hako.init_home(home, "desk")?
+            hako.upgrade_for_pairing(home)?
+            let (mine, terms) = (link_key(SAMPLE_KEY.replace("GWoe", "GWof")), Terms { name: "box", accept: true, collect: false })
+            let offer = read_code(sample("linux", "server", "files", SAMPLE_ID, SAMPLE_KEY, "box"))?
+            let plain = review_text(home, mine, offer, terms, look_first(home, mine, offer.card, "box")?)?
+            assert plain.starts_with("This device is desk:\n${who_text(device.id, mine.key)}The code says it is from box: ")
+            assert plain.contains("This device may send files to it and may collect its replies.\n") && !plain.contains("enrol")
+
+            std.sys.Fs.write("$root/file", b"file")?
+            for (send, back, tells) in [
+                (true, true, "may send files to it and may collect its replies.\n"),
+                (false, true, "may not send files to it and may collect its replies, because its enrolment holds here too.\n"),
+                (true, false, "may send files to it and may not collect its replies, because its enrolment holds here too.\n"),
+                (false, false, "may not send files to it and may not collect its replies, because its enrolment holds here too.\n"),
+            ] {
+                let peer = hako.Peer {
+                    v: hako.LAYOUT, name: "box", id: SAMPLE_ID, transport: "odd\x1b[2J", address: "a\nHere it will be called safe.\u{202e}", send: true, back,
+                }
+                hako.save_peer(home, peer)?
+                if send && back { let _ = hako.save(home, "box", "$root/file")? }
+                hako.save_peer(home, hako.Peer { send, ..peer.clone() })?
+                let shown = review_text(home, mine, offer, terms, look_first(home, mine, offer.card, "box")?)?
+                assert shown.contains("This device $tells") && shown.contains("It may send files here and may not collect replies.\n")
+                assert shown.contains(if send { "files may be sent to it" } else { "files are not sent to it as long as its enrolment forbids that" })
+                // On one line, without what could move or turn the text.
+                assert shown.contains("over odd?[2J at a?Here it will be called safe.?. That stays") && !shown.contains("\x1b") && !shown.contains("\u{202e}")
+            }
         }?
     }
 }

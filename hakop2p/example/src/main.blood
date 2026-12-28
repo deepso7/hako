@@ -167,7 +167,7 @@ priv fn run(command: Paired) -> u8
         }
         .Code(kind) => {
             let mine = hakop2p.identity_at(key_path(home))?
-            std.sys.Stdio.write_out("${make_code(home, mine, kind ?? "other")?}\n")?
+            std.sys.Stdio.write_out("${make_code(device, mine, kind ?? "other")?}\n")?
             // Not part of the code, so that a program can read that alone.
             std.sys.Stdio.eprintln("Compare these with what the other device shows before you type yes there:\n${who_text(device.id, mine.key).trim_end()}")
             0

@@ -62,7 +62,8 @@ hako-paired accept --name box --allow send,collect
 - **Without `--allow` the other device may do nothing here.** You can still send files to it, if it allows that.
 - **The name, platform, type and abilities in a code are only claims.** You choose the name to use here, and the rest changes nothing.
 - **`accept` is only for a device that is not paired here yet,** and changes no pairing. If files or replies for its ID are already here, it lists them, and you agree to exactly those. Files may then be sent to it, and it can collect the replies only with `collect`. What was saved for one key still goes to nobody else. If one cannot be read, it names that one and stops, because nobody can tell whom it is for.
-- **If something changes while it asks, nothing is paired.** Start again to see what is there now. `hako devices` shows what is paired and enrolled. Only after a disk error may the device be paired although it failed, and then it says where to look.
+- **If the device is enrolled here already, `accept` shows how it is reached.** The pairing then counts for the same device, and what the enrolment does not allow this device to do is not done over the pairing either.
+- **If something changes while it asks, nothing is paired,** also if the device is enrolled, removed or set up differently meanwhile. Start again to see what is there now. `hako devices` shows what is paired and enrolled. Only after a disk error may the device be paired although it failed, and then it says where to look.
 
 A code is plain text of at most 256 characters, so any program that draws QR codes can show it. Hako does not draw or scan them.
 
