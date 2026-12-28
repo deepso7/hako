@@ -1,0 +1,386 @@
+namespace hako
+
+priv fn words_of(platform: str, kind: str, can: str) -> ClaimWords {
+    ClaimWords { platform: platform.clone(), kind: kind.clone(), can: can.clone() }
+}
+
+/// Pairs the desk with the box as it is seen now, with what the box said about itself. Answers whether that was kept.
+priv fn pair_claimed(words: ClaimWords) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    pair_claimed_as(look_at_box()?, words)?
+}
+
+priv fn pair_claimed_as(seen: BeforePairing, words: ClaimWords) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    save_as_seen_claimed("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()), seen, .Some(words.clone()))?
+}
+
+/// As `seen_code`, with what the box said about itself, and with the items as their records say.
+priv fn claimed_code(ids: [str]) -> Option<Code> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    try {
+        let seen = BeforePairing { mine: open_home("/desk")?, enrolled: .None, held: [shown_item(id)? for id in ids] }
+        claimed_code_as(seen)?
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+/// The code that pairing the box for collecting only, as `save_seen` does and with those words, fails with.
+priv fn claimed_code_as(seen: BeforePairing) -> Option<Code> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    try {
+        let _ = save_as_seen_claimed(
+            "/desk", identity_of(OWN_KEY), box_card(), Consent { collect: true, ..agree("box", box_card()) }, seen,
+            .Some(words_of("linux", "server", "files")),
+        )?
+        .None
+    } catch {
+        Problem { code, .. } => .Some(code)
+        _ => ?
+    }
+}
+
+priv fn claimed_box() -> Pairing needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Problem } {
+    old_desk()?
+    upgrade_home("/desk")?
+    assert pair_claimed(words_of("linux", "server", "files+replies"))?
+    let .Some(p) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is not paired" } }
+    p
+}
+
+/// What is shown about the box, or `.None`.
+priv fn box_claims() -> Option<Claims> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    for d in list_devices("/desk", .Some(identity_of(OWN_KEY)))?.known { if d.name == "box" && d.paired.is_some() { return d.claims } }
+    .None
+}
+
+test "what a device said is kept with its pairing, and only in words that are known" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let was = claimed_box()?
+        let .Some(c) = box_claims()? else { fail Problem { text: "nothing was kept" } }
+        assert c.platform == .Linux && c.kind == .Server && c.files && c.replies && !c.more
+        assert c.at.ns / 1_000_000_000 == std.sys.Clock.wall().ns / 1_000_000_000
+        // It stays with every change of what the device may do.
+        assert change_code(was, true, false)?.is_none() && box_claims()?.is_some()
+        pair_box(OWN_KEY, BOX, KEY, "box", false)?
+        assert box_claims()?.is_some()
+    }
+    let known = [
+        ("macos", "laptop", Platform.MacOs, DeviceKind.Laptop), ("ios", "phone", .Ios, .Phone), ("android", "tablet", .Android, .Tablet),
+        ("linux", "desktop", .Linux, .Desktop), ("trusted", "verified", .Unknown, .Unknown), ("other", "other", .Unknown, .Unknown),
+    ]
+    for (platform, kind, is_platform, is_kind) in known {
+        let c = understand(words_of(platform, kind, "files+admin+files"), std.time.Timestamp { ns: 0 })
+        assert c.platform == is_platform && c.kind == is_kind && c.files && !c.replies && c.more
+    }
+}
+
+test "words that are none are not kept, and the device is paired all the same" {
+    let long = std.text.repeat("a", MAX_WORD + 1)
+    for bad in ["", " ", "Linux", "a b", "\x1b[2J", "linux\n", "é", "\u{202e}", "a1", long] {
+        for w in [words_of(bad, "server", "files"), words_of("linux", bad, "files"), words_of("linux", "server", bad)] {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                old_desk()?
+                upgrade_home("/desk")?
+                assert !pair_claimed(w)? && admit("/desk", box_guest())?.id == BOX
+                assert box_claims()?.is_none() && !std.sys.Fs.exists("/desk/claims")?
+            }
+        }
+    }
+}
+
+test "the same device paired again, or with another key, starts without what it said" {
+    for how in ["ended", "removed", "removed by an older program", "own key"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let was = claimed_box()?
+            let before = std.sys.Fs.read_text("/desk/pairs/box.json")?
+            match how {
+                "ended" => drop_pairing("/desk", "box", .Some(was))?,
+                "removed" => remove_peer("/desk", "box")?,
+                "own key" => pair_box("NewKey", BOX, KEY, "box", false)?,
+                _ => std.sys.Fs.remove("/desk/pairs/box.json")?,
+            }
+            assert std.sys.Fs.exists("/desk/claims/box.json")? == (how == "removed by an older program") && box_claims()?.is_none()
+            pair_box(OWN_KEY, BOX, KEY, "box", false)?
+            // The pairing says the same as before, and nothing is left behind.
+            assert !std.sys.Fs.exists("/desk/claims/box.json")?
+            assert std.sys.Fs.read_text("/desk/pairs/box.json")? == before && box_claims()?.is_none()
+        }
+    }
+}
+
+/// A folder `claims` that can be read, and in which nothing can be made, replaced or removed.
+layer StuckClaims: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.starts_with("/desk/claims/") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove(path)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if path.display_safe().starts_with("/desk/claims/") { fail std.sys.io(.Denied, path.display_safe()) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+test "words that could not be deleted count for no later pairing, and hold up none" {
+    for (removed, again) in [("ended", "new words"), ("ended", "no words"), ("removed", "new words"), ("removed", "no words"), ("older", "no words"), ("older", "older")] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let was = claimed_box()?
+            let (pairing, words) = (std.sys.Fs.read_text("/desk/pairs/box.json")?, std.sys.Fs.read_text("/desk/claims/box.json")?)
+            provide { StuckClaims } {
+                match removed {
+                    "ended" => drop_pairing("/desk", "box", .Some(was))?,
+                    "removed" => remove_peer("/desk", "box")?,
+                    _ => std.sys.Fs.remove("/desk/pairs/box.json")?,
+                }
+                match again {
+                    "new words" => { assert !pair_claimed(words_of("macos", "phone", "files"))? }
+                    "no words" => pair_box(OWN_KEY, BOX, KEY, "box", false)?,
+                    _ => write_record("/desk/pairs/box.json", pairing)?,
+                }
+                // The very same pairing, with the very same old words beside it.
+                assert std.sys.Fs.read_text("/desk/pairs/box.json")? == pairing && std.sys.Fs.read_text("/desk/claims/box.json")? == words
+                assert box_claims()?.is_none() && admit("/desk", box_guest())?.id == BOX
+                let .Some(p) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is not paired" } }
+                // Changing what it may do does not take the old words along.
+                assert change_code(p, true, false)?.is_none() && ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none()
+                assert box_claims()?.is_none()
+            }
+            // Nor once the folder can be changed again.
+            pair_box(OWN_KEY, BOX, KEY, "box", false)?
+            assert box_claims()?.is_none() && !std.sys.Fs.exists("/desk/claims/box.json")?
+        }
+    }
+}
+
+test "a change of rights takes along what the device said and when it was seen, each by itself" {
+    for stuck in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let was = claimed_box()?
+            note_sight(box_party(), .Reached, instant())
+            let way = paired_way(was)
+            let .Some(first) = stamp_of("/desk", true, "box") else { fail Problem { text: "no record" } }
+            assert read_sighting("/desk", way, first).is_some()
+            let code = if stuck { provide { StuckClaims } { change_code(was, true, false)? } } else { change_code(was, true, false)? }
+            let .Some(second) = stamp_of("/desk", true, "box") else { fail Problem { text: "no record" } }
+            assert code.is_none() && second != first && read_sighting("/desk", way, second).is_some() && box_claims()?.is_some() == !stuck
+        }
+    }
+}
+
+test "words that cannot follow a change are gone, and the change is made" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let was = claimed_box()?
+        provide { StuckClaims } {
+            assert change_code(was, true, false)?.is_none() && ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none()
+            assert box_claims()?.is_none()
+        }
+        // An older program that changes it leaves them behind, too.
+        pair_box(OWN_KEY, BOX, KEY, "box", false)?
+        drop_pairing("/desk", "box", read_pairing("/desk", "box")?)?
+        assert pair_claimed(words_of("linux", "server", "files"))? && box_claims()?.is_some()
+        write_record("/desk/pairs/box.json", std.sys.Fs.read_text("/desk/pairs/box.json")?)?
+        assert box_claims()?.is_none()
+    }
+}
+
+test "nothing is kept for a pairing that could not be made as it was shown" {
+    for what in [Meanwhile.OtherAllowed, .OtherName, .ItemSaved] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            old_desk()?
+            upgrade_home("/desk")?
+            let refused = provide { JustBeforeLock(what) } {
+                try {
+                    let _ = pair_claimed(words_of("linux", "server", "files"))?
+                    false
+                } catch {
+                    Problem { code, .. } => code == .Conflict
+                    _ => ?
+                }
+            }
+            assert refused && box_claims()?.is_none() && !std.sys.Fs.exists("/desk/claims")?
+        }
+    }
+}
+
+test "damaged words, or those of another pairing, are nothing and decide nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let was = claimed_box()?
+        let good = std.sys.Fs.read_text("/desk/claims/box.json")?
+        let bad = [
+            "", "{", good.replace(r#""v":1"#, r#""v":2"#), good.replace("linux", "\\u001b[2J"), good.replace("linux", "Linux"),
+            good.replace(r#""name":"box""#, r#""name":"far""#), good.replace(BOX, REPLY), good.replace(KEY, OTHER_KEY), good.replace(OWN_KEY, "NewKey"),
+            good.replace("example.link", "example.other"), good.replace(r#""at":""#, r#""at":"x"#), std.text.repeat(" ", MAX_RECORD + 1),
+        ]
+        for text in bad {
+            assert text != good
+            put_text("/desk/claims/box.json", text)?
+            let all = list_devices("/desk", .None)?
+            assert box_claims()?.is_none() && all.unusable.is_empty() && all.known.len() == 1 && all.known[0].clashes.is_empty()
+            assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotAllowed)
+        }
+        // A disk that cannot read or remove them does not matter for anything else.
+        put_text("/desk/claims/box.json", good)?
+        provide { Unreadable("/desk/claims/box.json") } {
+            assert box_claims()?.is_none() && change_code(was, true, false)?.is_none() && ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none()
+        }
+        // They could not follow the change, so they were dropped.
+        assert !std.sys.Fs.exists("/desk/claims/box.json")?
+        std.sys.Fs.make_dir_all("/desk/claims/box.json/x")?
+        assert end_code("box", .Some(was))?.is_none() && pairing_names("/desk")?.is_empty()
+        assert !pair_claimed(words_of("linux", "server", "files"))? && admit("/desk", box_guest())?.id == BOX
+        assert remove_code("box")?.is_none()
+    }
+}
+
+test "nobody is said to have said it while records contradict each other" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = claimed_box()?
+        save_peer("/desk", known_as("box", BOX))?
+        assert box_claims()?.is_some()
+        put_text("/desk/peers/box.json", std.json.encode(known_as("box", REPLY)))?
+        assert box_claims()?.is_none()
+    }
+}
+
+test "after a disk error and a power cut the words are whole or gone, and never those of an earlier pairing" {
+    let words = words_of("linux", "server", "files")
+    for kind in ["write", "folder", "read"] {
+        for enrolled in [false, true] {
+            let (at, lost, unsure, passes): (u64, u64, u64, u64) = (0, 0, 0, 0)
+            // Counted from when the disk was made, so the first ones do not reach the call.
+            while unsure == 0 || passes < 3 {
+                at += 1
+                assert at < 400
+                for seed in 0..4 {
+                    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+                        seed_box()?
+                        upgrade_home("/box")?
+                        if enrolled { save_peer("/box", known_as("desk", DESK))? }
+                        let consent = Consent { accept: true, ..agree("desk", desk_card()) }
+                        let seen = look_first("/box", identity_of(OWN_KEY), desk_card(), "desk")?
+                        std.sim.Disk.faults(match kind {
+                            "write" => std.sim.SimFsFaults { eio_at: at, space: 0 }
+                            "folder" => std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: at }
+                            _ => std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at }
+                        })
+                        let kept: Option<bool> = try save_as_seen_claimed("/box", identity_of(OWN_KEY), desk_card(), consent, seen, .Some(words.clone()))
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                        std.sim.Disk.crash(seed)
+                        let found = read_pairing("/box", "desk")?
+                        // Whatever became of the words, a pairing that was reported stays, beside the enrolment that was seen.
+                        if kept is .Some(k) {
+                            assert ask_code("/box", identity_of(KEY), DESK, .Accept)?.is_none() && found is .Some(p)
+                                && (!k || (claims_of("/box", p) is .Some(c) && c.platform == .Linux && c.kind == .Server))
+                            if !k { lost += 1 }
+                            if k { if seed == 0 { passes += 1 } } else { passes = 0 }
+                        } else {
+                            unsure += 1
+                            passes = 0
+                        }
+                        assert peer_names("/box")?.is_empty() != enrolled
+
+                        // Ended, and paired again by a script. Power is cut right after each.
+                        if found.is_some() {
+                            drop_pairing("/box", "desk", found)?
+                            std.sim.Disk.crash(seed + 100)
+                        }
+                        save_pairing("/box", identity_of(OWN_KEY), desk_card(), consent)?
+                        std.sim.Disk.crash(seed + 200)
+                        let .Some(p) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is not paired" } }
+                        assert claims_of("/box", p).is_none()
+                    }
+                }
+            }
+            // A disk that fails only to read is not asked anything for the words.
+            assert unsure > 0 && (lost > 0 || kind == "read")
+        }
+    }
+}
+
+test "a power cut never puts an enrolment beside a pairing with words that the user did not see" {
+    for removed in [true, false] {
+        for seed in 0..32 {
+            provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+                seed_box()?
+                upgrade_home("/box")?
+                let peer = known_as("desk", DESK)
+                if removed { save_peer("/box", peer)? }
+                // Another program dies just before it flushes the change.
+                provide { Unflushable("/box/peers") } {
+                    let changed: Option<()> = if removed { try remove_peer("/box", "desk") } else { try save_peer("/box", peer) }
+                    assert changed.is_none()
+                }
+                let seen = look_first("/box", identity_of(OWN_KEY), desk_card(), "desk")?
+                let words = words_of("linux", "server", "files")
+                provide { Unflushable("/box/peers") } {
+                    let early: Option<bool> = try save_as_seen_claimed("/box", identity_of(OWN_KEY), desk_card(), agree("desk", desk_card()), seen, .Some(words.clone()))
+                    assert early.is_none() && pairing_names("/box")?.is_empty() && !std.sys.Fs.exists("/box/claims")?
+                }
+                assert save_as_seen_claimed("/box", identity_of(OWN_KEY), desk_card(), agree("desk", desk_card()), seen, .Some(words.clone()))?
+                std.sim.Disk.crash(seed)
+                assert peer_names("/box")?.is_empty() == removed && read_pairing("/box", "desk")? is .Some(p) && claims_of("/box", p).is_some()
+            }
+        }
+    }
+}
+
+test "every call makes the first pairing of a folder, and only one with words leaves some" {
+    for call in ["pair", "new", "seen", "claimed", "reviewed"] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            old_desk()?
+            upgrade_home("/desk")?
+            // Left by an older program that removed the box.
+            std.sys.Fs.make_dir_all("/desk/seen")?
+            put_text(sighting_path("/desk", true, "box"), "{}")?
+            assert !std.sys.Fs.exists("/desk/pairs")?
+            let code = match call {
+                "pair" => pair_code(box_card(), agree("box", box_card()))?,
+                "new" => new_code("box", [ITEM])?,
+                "seen" => seen_code([ITEM])?,
+                "claimed" => claimed_code([ITEM])?,
+                _ => reviewed_code("box", [ITEM])?,
+            }
+            assert code.is_none() && pairing_names("/desk")? == ["box"] && box_claims()?.is_some() == (call == "claimed")
+            assert !std.sys.Fs.exists(sighting_path("/desk", true, "box"))?
+        }
+    }
+}
+
+test "a permission is taken back also when the folder itself cannot be flushed, or what is known cannot follow" {
+    for claimed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            old_desk()?
+            upgrade_home("/desk")?
+            assert (if claimed { claimed_code([ITEM])? } else { seen_code([ITEM])? }).is_none()
+            note_sight(box_party(), .Reached, instant())
+            let .Some(was) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is not paired" } }
+            provide { Unflushable("/desk") } { assert change_code(was, false, false)?.is_none() }
+            assert ask_code("/desk", identity_of(KEY), BOX, .Collect)? is .Some(.NotAllowed)
+            // When it was seen follows, and what it said cannot, because that is flushed.
+            let .Some(now) = stamp_of("/desk", true, "box") else { fail Problem { text: "no record" } }
+            assert read_sighting("/desk", paired_way(was), now).is_some() && box_claims()?.is_none()
+            // A new pairing does need the flush.
+            assert end_code("box", .Some(Pairing { collect: false, ..was.clone() }))?.is_none()
+            provide { Unflushable("/desk") } {
+                let failed: Option<Option<Code>> = try claimed_code([ITEM])
+                assert failed.is_none() && pairing_names("/desk")?.is_empty()
+            }
+        }
+    }
+}
+
+test "the new claims folder is flushed before anything is saved in it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, PrintedSteps } {
+        old_desk()?
+        upgrade_home("/desk")?
+        pair_box(OWN_KEY, BOX, KEY, "box", false)?
+        let .Some(p) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is not paired" } }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert keep_claims("/desk", p, words_of("linux", "server", "files"))
+        let steps: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stderr_text()?.lines() {
+            steps.push(if line.starts_with("create /desk/claims/") { "create record" } else { line.clone() })
+        }
+        assert steps == ["make /desk/claims", "flush /desk", "create record", "flush /desk/claims"]
+    }
+}

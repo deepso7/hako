@@ -250,6 +250,7 @@ priv fn describe_device(state: WatchedDevice) -> Vec<str> {
         if (d.enrolled.is_none() || d.reach is .Invalid { .. }) && !state.rights_unknown { out.push("  $given$mine") }
         let counts = d.standing == .Unchecked || d.standing == .Current
         out.push("  ${given}it may ${both(counts && p.accept, "send files", counts && p.collect, "collect replies")} here")
+        if d.claims is .Some(c) { out.push("  ${claims_text(c)}") }
     }
     // Known from before to `--watch`, which does not repeat what the record said.
     if d.enrolled.is_none() && state.enrolled.is_some() { out.push("  its enrolment cannot be read now; ${state_text(state.enrolled)}") }
@@ -259,6 +260,30 @@ priv fn describe_device(state: WatchedDevice) -> Vec<str> {
     if state.rights_unknown { out.push("  what this device may do is not known") }
     for c in d.clashes { out.push("  conflict: ${clash_text(c)}") }
     out
+}
+
+/// Only words of this program, never those of the device.
+priv fn claims_text(c: Claims) -> str {
+    let platform = match c.platform {
+        .Linux => "Linux"
+        .MacOs => "macOS"
+        .Ios => "iOS"
+        .Android => "Android"
+        .Unknown => "unknown system"
+    }
+    let kind = match c.kind {
+        .Laptop => "laptop"
+        .Desktop => "desktop"
+        .Server => "server"
+        .Phone => "phone"
+        .Tablet => "tablet"
+        .Unknown => "unknown type"
+    }
+    let can = ""
+    for (says, what) in [(c.files, "files"), (c.replies, "replies"), (c.more, "something unknown")] {
+        if says { can.push(if can.is_empty() { what.clone() } else { ", $what" }) }
+    }
+    "said when paired on ${second_text(c.at)[0..10]}, not proved: $platform, $kind, handles $can"
 }
 
 priv fn place_text(p: Peer) -> str {

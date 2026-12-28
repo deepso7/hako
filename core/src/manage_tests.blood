@@ -1132,6 +1132,7 @@ layer LockWatched: std.sys.Fs needs { std.sys.Fs } {
     fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         std.sys.Fs.rename_os(from, to)?
         if to.display_safe() == "/desk/pairs/box.json" { note_step("save")? }
+        if to.display_safe() == "/desk/claims/box.json" { note_step("save claims")? }
     }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
         std.sys.Fs.sync_dir_os(dir)?
@@ -1139,6 +1140,7 @@ layer LockWatched: std.sys.Fs needs { std.sys.Fs } {
         if path.starts_with("/desk/out/") || path.starts_with("/desk/pinned/") { note_step("flush receipt")? }
         if path == "/desk/peers" { note_step("flush enrolments")? }
         if path == "/desk/pairs" { note_step("flush pairing")? }
+        if path == "/desk/claims" { note_step("flush claims")? }
     }
     ..
 }
@@ -1164,9 +1166,9 @@ priv fn note_step(what: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     note_line(if free { "$what free" } else { what })?
 }
 
-/// Every call that allows something because of what is held: `pair_new`, `pair_as_seen`, `pair_reviewed` without and
-/// with a pairing to replace, and `change_allowed`.
-priv const GRANTS: [str; 5] = ["new", "seen", "reviewed", "replace", "change"]
+/// Every call that allows something because of what is held: `pair_new`, `pair_as_seen`, `pair_as_seen_claimed`,
+/// `pair_reviewed` without and with a pairing to replace, and `change_allowed`.
+priv const GRANTS: [str; 6] = ["new", "seen", "claimed", "reviewed", "replace", "change"]
 
 /// A desk where `call` can be made. Answers the pairing that "change" changes.
 priv fn ready_for(call: str) -> Pairing needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
@@ -1182,6 +1184,7 @@ priv fn grant_code(call: str, was: Pairing, ids: [str]) -> Option<Code>
     match call {
         "new" => new_code("box", ids)?,
         "seen" => seen_code(ids)?,
+        "claimed" => claimed_code(ids)?,
         "change" => change_seen(was, true, true, ids)?,
         _ => reviewed_code("box", ids)?,
     }
@@ -1200,7 +1203,8 @@ test "one exclusive lock is held from the review of the held items until the pai
             // With other items than the user saw, nothing is flushed, and nothing is allowed.
             let wrong: Vec<str> = [REPLY]
             // `pair_as_seen` also relies on which enrolments there are.
-            let peers = if call == "seen" { "flush enrolments\n" } else { "" }
+            let peers = if call == "seen" || call == "claimed" { "flush enrolments\n" } else { "" }
+            let claims = if call == "claimed" { "save claims\nflush claims\n" } else { "" }
             for held in [wrong, []] {
                 put_text("/notes", "")?
                 let code = provide { LockWatched } { grant_code(call, was, held)? }
@@ -1212,7 +1216,7 @@ test "one exclusive lock is held from the review of the held items until the pai
                 // Letting it collect hands over no files, so only the replies matter for that.
                 let flushes = if call == "change" { 2 } else { 3 }
                 assert code.is_none()
-                assert notes == "lock\nreview\n${"flush receipt\n".repeat(flushes)}${peers}save\nflush pairing\nunlock\n"
+                assert notes == "lock\nreview\n${"flush receipt\n".repeat(flushes)}${peers}save\nflush pairing\n${claims}unlock\n"
             }
         }
     }

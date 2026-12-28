@@ -802,3 +802,10 @@ test "watching claims nothing about a device while its records cannot be listed,
         }?
     }
 }
+
+test "what a device said is shown as only that, in words of this program" {
+    let c = Claims { platform: .Linux, kind: .Laptop, files: true, replies: true, more: false, at: std.time.Timestamp { ns: 1_798_000_000_000_000_000 } }
+    assert claims_text(c) == "said when paired on 2026-12-23, not proved: Linux, laptop, handles files, replies"
+    let odd = Claims { platform: .Unknown, kind: .Unknown, files: false, replies: false, more: true, at: c.at }
+    assert claims_text(odd).ends_with("not proved: unknown system, unknown type, handles something unknown")
+}

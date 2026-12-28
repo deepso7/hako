@@ -1,0 +1,44 @@
+namespace outside
+
+// How a program keeps what a device says about itself when its user pairs it, and shows it later.
+
+priv fn claims_key(key: str) -> hako.Identity { hako.Identity { transport: "outside.claims", key: key.clone() } }
+
+test "a program keeps what a device said about itself, and shows it only as that" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("claims") { root =>
+            let (a, b) = ("$root/a", "$root/b")
+            for home in [a.clone(), b.clone()] { let _ = hako.init_home(home, "dev")? }
+            hako.upgrade_for_pairing(a)?
+            let card = hako.make_card(b, claims_key("KeyB"))?
+            let consent = hako.Consent { name: "phone", id: card.id.clone(), identity: card.identity.clone() }
+            // These came with the card, in whatever way the program carries that. A device can say anything.
+            let words = hako.ClaimWords { platform: "android", kind: "phone", can: "files+trusted" }
+            // Shown to the user, who is asked about all of it. An answer to what is not so any more pairs nothing.
+            let seen = hako.look_before_pairing(a, claims_key("KeyA"), card, "phone")?
+            hako.save_peer(a, hako.Peer {
+                v: hako.LAYOUT, name: "phone", id: card.id.clone(), transport: "outside.claims", address: "b", send: true, back: true,
+            })?
+            let stale = try {
+                let _ = hako.pair_as_seen_claimed(a, claims_key("KeyA"), card, consent, seen, words)?
+                false
+            } catch {
+                hako.Problem { code, .. } => code == .Conflict
+                _ => ?
+            }
+            assert stale && hako.list_paired(a, claims_key("KeyA"))?.is_empty()
+            let again = hako.look_before_pairing(a, claims_key("KeyA"), card, "phone")?
+            assert again.enrolled.is_some()
+            // False would mean that it is paired, and only the words are not kept.
+            assert hako.pair_as_seen_claimed(a, claims_key("KeyA"), card, consent, again, words)?
+
+            let known = hako.list_devices(a, .Some(claims_key("KeyA")))?.known[0].clone()
+            assert known.claims is .Some(c) && c.platform == .Android && c.kind == .Phone && c.files && !c.replies && c.more
+            // It allows nothing.
+            assert known.paired is .Some(p) && !p.accept && !p.collect
+            hako.end_pairing(a, "phone", known.paired)?
+            hako.pair(a, claims_key("KeyA"), card, consent)?
+            assert hako.list_devices(a, .None)?.known[0].claims.is_none()
+        }?
+    }
+}

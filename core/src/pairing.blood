@@ -262,6 +262,14 @@ priv fn look_first(home: str, mine: Identity, card: Card, name: str) -> BeforePa
 /// As `save_new_pairing`, only if this folder and the enrolment under that name are as in `seen` too.
 priv fn save_as_seen(home: str, mine: Identity, card: Card, consent: Consent, seen: BeforePairing)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let _ = save_as_seen_claimed(home, mine, card, consent, seen, .None)?
+}
+
+/// As `save_as_seen`, and keeps what the device said about itself. Answers false if there was something to keep and that
+/// failed. The pairing is saved then too. Nothing can come between the two, because both happen under the lock.
+priv fn save_as_seen_claimed(
+    home: str, mine: Identity, card: Card, consent: Consent, seen: BeforePairing, words: Option<ClaimWords>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     // Before anything that a changed folder would fail for another reason.
     check_folder(device, seen.mine)?
@@ -278,6 +286,7 @@ priv fn save_as_seen(home: str, mine: Identity, card: Card, consent: Consent, se
         // shown, once the pairing is there.
         sync_dir("$home/peers")?
         make_pairing(home, new)?
+        if words is .Some(w) { keep_claims(home, new, w) } else { true }
     }?
 }
 
@@ -357,6 +366,7 @@ priv fn drop_pairing(home: str, name: str, was: Option<Pairing>)
         let ended = remove_record(pairing_dir(home), name)?
         // Also when an earlier try got no further than the record.
         forget_sightings(home, name)
+        forget_claims(home, name)
         if !ended { fail not_paired(name) }
     }?
 }
@@ -475,6 +485,7 @@ priv fn write_pairing(home: str, p: Pairing) needs { std.sys.Fs } fails { std.sy
     let before = stamp_of(home, true, p.name)
     write_record("${pairing_dir(home)}/${p.name}.json", std.json.encode(p))?
     carry_sighting(home, paired_way(p), before)
+    carry_claims(home, p, before)
 }
 
 priv fn pairing_dir(home: str) -> str { "$home/pairs" }

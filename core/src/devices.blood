@@ -84,6 +84,10 @@ pub struct KnownDevice {
     /// The same for collecting replies. The other device still decides what it hands over.
     pub may_collect: bool
     pub clashes: Vec<Clash> = []
+    /// What it said about itself when it was paired. **Not proved,** so show it only as its own words. `.None` if nothing
+    /// was kept for exactly this pairing, or if there are `clashes`, because then nobody can tell who said it. An enrolment
+    /// that cannot be read, or a folder of them that cannot be listed, can hide such a clash, and then this is still shown.
+    pub claims: Option<Claims> = .None
 }
 
 /// A record that cannot be read or does not count, so not even its device is known.
@@ -186,6 +190,9 @@ priv fn scan_devices(home: str, mine: Option<Identity>, mut missed: Vec<RecordNa
     out.unusable.sort_by { a, b => a.name.cmp(b.name) }
     find_clashes(mut out)
     judge_ways(mut out.known, mine)
+    for i in 0..out.known.len() {
+        if out.known[i].paired is .Some(p) && out.known[i].clashes.is_empty() { out.known[i].claims = claims_of(home, p) }
+    }
     out
 }
 

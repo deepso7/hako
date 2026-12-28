@@ -349,6 +349,7 @@ pub fn remove_peer(home: str, name: str) needs { std.sys.Fs } fails { std.sys.Io
         let paired = remove_record(pairing_dir(home), name)?
         let enrolled = remove_record("$home/peers", name)?
         forget_sightings(home, name)
+        forget_claims(home, name)
         if !enrolled && !paired {
             fail Problem { code: .NotEnrolled, text: "$name is not enrolled" }
         }
