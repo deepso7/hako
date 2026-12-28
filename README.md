@@ -174,8 +174,8 @@ IDs and keys are shown whole; they are cut short here.
 - **Names are the ones you gave.** What a device calls itself is not shown. One that is both enrolled and paired is listed once if name and ID are the same.
 - **A pairing counts only while this device still has the key it was made with.** `hako` does not read that key, so it says that this was not checked. Compare it with the key that `hako-paired setup` printed.
 - **A device that only another program can reach is not an error.** If a program enrolled it over a connection of its own, `hako devices` says that `hako` and `hakod` cannot reach it there. `hako sync` still passes over it and exits `1`.
-- **Devices that share a name, an ID or a key are listed apart,** each with the conflict, and the command exits `1`. It does the same for a pairing whose two keys are the same or not from the same transport. Hako refuses to make such a conflict, but a restored or edited folder can have one. `hako peer remove NAME` removes both the enrolment and the pairing with that name.
-- **A record that cannot be used is named,** the others are still listed, and the command exits `1`. That includes an enrolment with SSH settings that `hako sync` refuses. Only files called `NAME.json` count as records, where `NAME` is a valid device name. Others are ignored, as by every command.
+- **Devices that share a name, an ID or a key are listed apart,** each with the conflict, and the command exits `1`. It does the same for a pairing whose two keys are the same or not from the same transport. Names that differ only in case are a conflict too, but Hako still goes by the exact spelling. Hako refuses to make such a conflict, but a restored or edited folder can have one. `hako peer remove NAME` removes both the enrolment and the pairing with that name.
+- **A record that cannot be used is named,** the others are still listed, and the command exits `1`. That includes an enrolment with SSH settings that `hako sync` refuses. If all enrolments or all pairings cannot be listed, it says so and still shows the rest. Only files called `NAME.json` count as records, where `NAME` is a valid device name. Others are ignored, as by every command.
 - **Only devices you added are listed.** A desk that sends to this box over SSH is not, unless you enrolled or paired it here too.
 
 ## What to expect
@@ -300,7 +300,9 @@ Every report lists the expired items it met, again each time, so your program ke
 
 `list_devices` gives every device the presence `Unknown`. A program that contacts devices can note `Reached` or `Offline`, separately for an enrolment, by its ID and place, and for a pairing, by both proved keys. Both are about contacts that your program made since it started: `Reached` says how long ago the device answered, not that a connection is open, and `Offline` that the last try this way failed, maybe minutes ago. A device that was not tried is `Unknown`. A pairing that does not count takes no presence, and noting one never makes a pairing `Current`.
 
-Pass your transport's own identity to `list_devices` if you have it. A pairing with an earlier key, which `list_paired` leaves out, is then listed with the standing `OldKey`. Without it a pairing is `Unchecked`, so do not show it as trusted, or `Refused` if no key could make it count. For an enrolment, `reach` says whether Hako itself can use the place, only a `Transport` with that name, or nobody. `Custom` is not a promise: your transport's `check` still decides.
+A list can be incomplete, so look at its `unusable` and `unlisted` too.
+
+Pass your transport's own identity to `list_devices` if you have it. A pairing with an earlier key, which `list_paired` leaves out, is then listed with the standing `OldKey`. Without it a pairing is `Unchecked`, so do not show it as trusted, or `Refused` if no key could make it count. For an enrolment, `reach` says whether Hako itself can use the place, only a `Transport` with that name, or neither. `Custom` is not a promise: your transport's `check` still decides.
 
 ### Letting paired devices in
 

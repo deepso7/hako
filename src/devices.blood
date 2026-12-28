@@ -5,12 +5,20 @@ namespace hako
 
 priv fn devices(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem } {
     let all = list_devices(home, .None)?
-    for line in describe_devices(all) { say(line) }
+    // The list is all that this command does, so unlike `say` it fails if it cannot be printed.
+    try {
+        std.sys.Stdio.write_out("${std.text.join(describe_devices(all), "\n")}\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { text: "could not print the list: ${kind.message()}" }
+    }
+    for f in all.unlisted {
+        complain("cannot list the ${if f.paired { "pairings" } else { "enrolments" }}, so devices may be missing: ${f.reason}")
+    }
     for r in all.unusable {
         complain("cannot use the ${if r.paired { "pairing" } else { "enrolment" }} of ${r.name}: ${r.reason}")
     }
     let bad = all.known.any { d => !d.clashes.is_empty() || (d.enrolled.is_some() && d.reach is .Invalid { .. }) }
-    if all.unusable.is_empty() && !bad { 0 } else { 1 }
+    if all.unusable.is_empty() && all.unlisted.is_empty() && !bad { 0 } else { 1 }
 }
 
 priv fn describe_devices(all: Devices) -> Vec<str> {
@@ -81,9 +89,10 @@ priv fn both(first: bool, a: str, second: bool, b: str) -> str {
 
 priv fn clash_text(c: Clash) -> str {
     match c {
-        .Name => "another device has the same name"
+        .Name => "another entry has the same name, or one that differs only in case"
         .Id => "the same ID is here under another name"
         .Key => "another pairing has the same key, so neither counts"
+        .Role => "its key and one that is recorded as this device's own are the same in two pairings"
         .Own => "this is this device's own ID"
         .Ends => "the two keys of the pairing are the same or not from the same transport, so it does not count"
     }

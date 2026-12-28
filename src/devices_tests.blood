@@ -34,7 +34,7 @@ test "devices are listed without contact, and never said to be there or off" {
             std.sys.Fs.write("$home/peers/bad.json", b"{")?
             let odd = run_hako(home, ["devices"], "")?
             assert odd.code == 1 && odd.out.contains("box  ID $box\n") && odd.out.contains("box  ID $ITEM\n")
-            assert odd.out.contains("  conflict: another device has the same name\n")
+            assert odd.out.contains("  conflict: another entry has the same name, or one that differs only in case\n")
             assert odd.out.contains("; the pairing does not count\n  this device may not send files or collect replies\n  it may not send files or collect replies here\n")
             assert odd.err.starts_with("hako: cannot use the enrolment of bad: ")
         }?
@@ -87,6 +87,39 @@ test "a place or pairing that cannot work is told, and one of another program is
                 assert r.code == 1 && r.out.contains("; the pairing does not count\n  this device may not send files")
                 assert r.out.contains("  it may not send files or collect replies here\n  conflict: the two keys of the pairing ")
             }
+        }?
+    }
+}
+
+/// Takes no output, as a full disk would.
+layer FullOutput: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.Other { code: 28 }, "") }
+    ..
+}
+
+test "a folder that cannot be listed or a list that cannot be printed is an error, and hides nothing else" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let home = "$root/desk"
+            // A restored backup left a file where the folder belongs.
+            std.sys.Fs.write("$home/pairs", b"")?
+            let r = run_hako(home, ["devices"], "")?
+            assert r.code == 1 && r.out.contains("  this device may only send files\n")
+            assert r.err.starts_with("hako: cannot list the pairings, so devices may be missing: ")
+            std.sys.Fs.remove("$home/pairs")?
+            assert run_hako(home, ["devices"], "")?.code == 0
+
+            let printed = provide { FullOutput } {
+                try {
+                    let _ = devices(home)?
+                    ""
+                } catch {
+                    Problem { text, .. } => text
+                    _ => ?
+                }
+            }
+            assert printed.starts_with("could not print the list: ")
         }?
     }
 }

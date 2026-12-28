@@ -21,26 +21,30 @@ pub enum Presence {
 /// refuse this, but a restored or edited folder can hold it.
 @derive(Copy, Eq)
 pub enum Clash {
-    /// Another device has the same name.
+    /// Another entry has the same name, or one that differs only in case. Each is still found only by its own
+    /// spelling, so a difference in case alone forbids nothing.
     Name
     /// The same device ID is here under another name too.
     Id
     /// Another pairing has the same key, so neither counts.
     Key
+    /// Its key is one that another pairing has for this device, or the other way round. Both still count.
+    Role
     /// It has this device's own ID.
     Own
     /// The two keys of its pairing are the same, or not from the same transport, so it does not count.
     Ends
 }
 
-/// Who can use the place in an enrolment, as far as the record tells.
+/// Who can use the place in an enrolment that `enrol` made, as far as the record tells.
 pub enum Reach {
     /// Hako itself, for a folder on this machine or over SSH.
     BuiltIn
     /// Only a program with a `Transport` of this name, whose `check` has the last word. The `hako` command and
     /// `hakod` pass over it. The record is not damaged.
     Custom
-    /// Nobody. The SSH settings are not valid, or the transport's name is not one that a program can use.
+    /// Not Hako itself, and `enrol` makes no such record: the SSH settings are not valid, or the transport's name is
+    /// not one for a program to use. The `check` of a program's own `Transport` could still take it.
     Invalid { reason: str }
 }
 
@@ -89,23 +93,42 @@ pub struct UnusableRecord {
     pub reason: str
 }
 
+/// A whole folder of records that cannot be listed, so nobody can say which devices are missing here.
+pub struct UnlistedFolder {
+    /// Whether it is the one with pairings, and not the one with enrolments.
+    pub paired: bool
+    pub reason: str
+}
+
 pub struct Devices {
     /// This device itself, which is not in `known`.
     pub mine: Device
     /// By name.
     pub known: Vec<KnownDevice>
     pub unusable: Vec<UnusableRecord>
+    pub unlisted: Vec<UnlistedFolder>
 }
 
 /// The devices that are enrolled, paired or both, with what is allowed. Changes nothing. A record that
-/// cannot be used is listed as that and does not hide the others. Every presence is `Unknown`. As elsewhere,
-/// only a file called NAME.json, with a valid device name, is taken for a record.
+/// cannot be used is listed as that and does not hide the others, and neither does a folder of records that
+/// cannot be listed. So look at `unusable` and `unlisted` before you call the list complete. Every presence is
+/// `Unknown`. As elsewhere, only a file called NAME.json, with a valid device name, is taken for a record.
 ///
 /// `mine` is this device's own identity, as for `list_paired`, which leaves out pairings with an earlier key.
 /// Here they are listed as `OldKey`. Without `mine` nothing tells them apart, and they are `Unchecked`.
 pub fn list_devices(home: str, mine: Option<Identity>) -> Devices needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let out = Devices { mine: open_home(home)?, known: [], unusable: [] }
-    for name in peer_names(home)? {
+    let out = Devices { mine: open_home(home)?, known: [], unusable: [], unlisted: [] }
+    // As `enrolled_as` decides: without the folder there is no enrolment, but one that cannot be listed may
+    // hold one that forbids something.
+    let barred = false
+    let enrolled = try { peer_names(home)? } catch {
+        std.sys.IoError { kind, .. } => {
+            barred = !(kind is .NotFound)
+            out.unlisted.push(UnlistedFolder { paired: false, reason: storage_reason(kind) })
+            []
+        }
+    }
+    for name in enrolled {
         let reason = try {
             if read_peer(home, name)? is .Some(p) {
                 out.known.push(KnownDevice {
@@ -120,10 +143,16 @@ pub fn list_devices(home: str, mine: Option<Identity>) -> Devices needs { std.sy
         }
         out.unusable.push(UnusableRecord { name: name.clone(), paired: false, reason })
     }
-    for name in pairing_names(home)? {
+    let paired = try { pairing_names(home)? } catch {
+        std.sys.IoError { kind, .. } => {
+            out.unlisted.push(UnlistedFolder { paired: true, reason: storage_reason(kind) })
+            []
+        }
+    }
+    for name in paired {
         let reason = try {
             if out.mine.v != PAIRED_LAYOUT { fail Problem { text: "this folder has not been upgraded for pairing" } }
-            if read_pairing(home, name)? is .Some(p) { add_pairing(mut out, p) }
+            if read_pairing(home, name)? is .Some(p) { add_pairing(mut out, p, barred) }
             continue
         } catch {
             Problem { text, .. } => text
@@ -151,8 +180,8 @@ priv fn reach_of(p: Peer) -> Reach {
 
 /// Decides as `enrolled_as` does: an enrolment under this name that cannot be read, or is for another
 /// device, forbids sending and collecting.
-priv fn add_pairing(mut all: Devices, p: Pairing) {
-    let barred = all.unusable.any { r => !r.paired && r.name == p.name }
+priv fn add_pairing(mut all: Devices, p: Pairing, unsure: bool) {
+    let barred = unsure || all.unusable.any { r => !r.paired && r.name == p.name }
     for i in 0..all.known.len() {
         if all.known[i].name != p.name || all.known[i].enrolled.is_none() { continue }
         if all.known[i].id == p.id {
@@ -173,9 +202,10 @@ priv fn find_clashes(mut all: Devices) {
         let clashes: Vec<Clash> = []
         let others: Vec<KnownDevice> = []
         for j in 0..all.known.len() { if j != i { others.push(all.known[j].clone()) } }
-        if others.any({ o => o.name == d.name }) { clashes.push(.Name) }
+        if others.any({ o => std.text.eq_ignore_ascii_case(o.name, d.name) }) { clashes.push(.Name) }
         if others.any({ o => o.id == d.id }) { clashes.push(.Id) }
         if others.any({ o => has_same_key(o, d) }) { clashes.push(.Key) }
+        if others.any({ o => has_mixed_roles(o, d) }) { clashes.push(.Role) }
         if d.id == all.mine.id { clashes.push(.Own) }
         if d.paired is .Some(p) && !can_meet(p) { clashes.push(.Ends) }
         all.known[i].clashes = clashes
@@ -218,6 +248,13 @@ priv fn standing_of(d: KnownDevice, mine: Option<Identity>) -> Standing {
 
 priv fn has_same_key(a: KnownDevice, b: KnownDevice) -> bool {
     if a.paired is .Some(p) && b.paired is .Some(q) { is_same(p.identity, q.identity) } else { false }
+}
+
+/// A pairing whose own two keys cannot meet is marked for that already, and does not mark the others.
+priv fn has_mixed_roles(a: KnownDevice, b: KnownDevice) -> bool {
+    let .Some(p) = a.paired else { return false }
+    let .Some(q) = b.paired else { return false }
+    can_meet(p) && can_meet(q) && (is_same(p.identity, q.mine) || is_same(p.mine, q.identity))
 }
 
 /// Notes what is known about reaching the enrolled device `peer`, as it was enrolled when that was learned.

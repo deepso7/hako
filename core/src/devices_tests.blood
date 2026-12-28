@@ -264,3 +264,92 @@ test "presence is refused for a pairing that does not count, and makes none coun
         }
     }
 }
+
+/// An enrolment as "Box" and a pairing as "box", as a restored folder can hold them on any disk.
+priv fn check_case(id: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, Problem } {
+    old_desk()?
+    upgrade_home("/desk")?
+    put_peer(Peer { send: false, back: false, ..known_as("Box", BOX) })?
+    put_pairing("box", id, KEY)?
+    let mine = Option<Identity>.Some(identity_of(OWN_KEY))
+    let all = list_devices("/desk", mine)?
+    assert all.known.len() == 2 && all.unusable.is_empty()
+    let (enrolled, paired) = (known(all, "Box", BOX)?, known(all, "box", id)?)
+    let want: Vec<Clash> = if id == BOX { [Clash.Name, .Id] } else { [Clash.Name] }
+    assert enrolled.clashes == want && paired.clashes == want
+    assert enrolled.paired.is_none() && paired.enrolled.is_none() && paired.standing == .Current
+    // Hako goes by the exact name, so what "Box" forbids does not hold for "box".
+    let .Some(p) = paired.paired else { fail Problem { text: "not paired" } }
+    assert enrolled_as("/desk", p)?.is_none() && is_admitted(paired)?
+    assert paired.may_send && paired.may_collect && !enrolled.may_send && !enrolled.may_collect
+    // It is what enrolling and pairing refuse.
+    assert save_code(known_as("BOX", ITEM))? is .Some(.Conflict)
+}
+
+test "names that differ only in case are a conflict, and still two devices" {
+    for id in [BOX, REPLY] {
+        provide { std.sys.MemFs } { check_case(id)? }
+        provide { std.sys.MemFs, CaselessFs } { check_case(id)? }
+    }
+}
+
+test "a key that is another device's in one pairing and this one's in another is a conflict" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        put_pairing("box", BOX, KEY)?
+        let p = Pairing {
+            v: LAYOUT, name: "far", id: REPLY, identity: identity_of(OTHER_KEY), mine: identity_of(KEY), accept: true,
+        }
+        put_text("/desk/pairs/far.json", std.json.encode(p))?
+        let all = list_devices("/desk", .None)?
+        for d in all.known {
+            assert d.clashes == [Clash.Role] && d.standing == .Unchecked && d.may_send && is_admitted(d)?
+        }
+        assert all.known.len() == 2
+        // Pairing refuses to make it.
+        std.sys.Fs.remove("/desk/pairs/far.json")?
+        let far = card_of(REPLY, OTHER_KEY)
+        let refused = try {
+            save_pairing("/desk", identity_of(KEY), far, agree("far", far))?
+            false
+        } catch {
+            Problem { code, .. } => code == .Conflict
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+/// Fails to list one folder.
+layer Unlistable(move path: str, kind: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn list(p: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if p == path { fail std.sys.io(kind, p) }
+        std.sys.Fs.list(p)?
+    }
+    ..
+}
+
+test "a folder of records that cannot be listed does not hide the other one" {
+    provide { std.sys.MemFs } {
+        old_desk()?
+        upgrade_home("/desk")?
+        put_peer(known_as("shed", ITEM))?
+        put_pairing("box", BOX, KEY)?
+        provide { Unlistable("/desk/pairs", .Other { code: 5 }) } {
+            let all = list_devices("/desk", .None)?
+            assert all.known.len() == 1 && known(all, "shed", ITEM)?.may_send
+            assert all.unlisted.len() == 1 && all.unlisted[0].paired
+        }
+        provide { Unlistable("/desk/peers", .Other { code: 5 }) } {
+            let all = list_devices("/desk", .None)?
+            assert all.known.len() == 1 && all.unlisted.len() == 1 && !all.unlisted[0].paired
+            // An enrolment that nobody can see might forbid it.
+            let box = known(all, "box", BOX)?
+            assert !box.may_send && !box.may_collect && box.paired.is_some()
+        }
+        std.sys.Fs.remove_tree("/desk/peers")?
+        let all = list_devices("/desk", .None)?
+        assert all.unlisted.len() == 1 && known(all, "box", BOX)?.may_send
+    }
+}
