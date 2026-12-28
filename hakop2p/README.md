@@ -93,7 +93,7 @@ hako-paired serve --listen /ip4/192.168.1.20/udp/4001/quic-v1
 hako-paired send report.pdf --to box --at /ip4/192.168.1.20/udp/4001/quic-v1 --listen /ip4/192.168.1.10/udp/0/quic-v1
 ```
 
-`hako back ID FILE` on the box saves a reply, and `hako-paired sync box --at … --listen …` on the desk collects it. `hako devices` lists the pairings with their keys and what each allows, and `hako peer remove desk` ends one.
+`hako back ID FILE` on the box saves a reply, and `hako-paired sync box --at … --listen …` on the desk collects it. `hako devices` lists the pairings with their keys and what each allows, and `hako-paired unpair desk` ends one.
 
 ### Change or end a pairing
 
@@ -149,7 +149,7 @@ Run this on both devices. Each picks its own address and port, finds every devic
 
 #### What `run` does
 
-- **`--peer` says whom to contact, not who may call.** Any device that is paired can call, and do what its pairing allows. To keep one out, end its pairing with `hako peer remove`.
+- **`--peer` says whom to contact, not who may call.** Any device that is paired can call, and do what its pairing allows. To keep one out, end its pairing with `hako-paired unpair`.
 - **What is saved goes out at once.** `run` looks at the folder once a second. A reply saved with `hako back` makes it call the desk, which then collects the reply. One saved within 5 seconds of a contact in which nothing was sent or collected may wait for the next one.
 - **Otherwise it makes contact every 30 seconds** (`--every`). While that fails it waits twice as long each time, up to 10 minutes (`--longest`). It tries again early when a device calls that could not be reached, when something is saved, or when you pair, enrol or remove a device.
 - **Starting both devices at about the same moment can delay the first delivery.** They dial each other then, and MiniP2P keeps only one of the two connections, which can end a contact that just began. What you saved stays saved and goes out with a later contact, normally the next one after `--every`.

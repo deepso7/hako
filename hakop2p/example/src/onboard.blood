@@ -8,7 +8,7 @@ priv const HOW_TO_PASTE: str = "Copy the code from the other device itself, and 
 /// The most kept items that one question names. It never leaves any out.
 priv const MAX_SHOWN: u64 = 50
 /// For a conflict, because the library's reason can say to remove a device. That also forgets how to reach it.
-priv const LOOK_FIRST: str = "Before you remove anything, \"hako devices\" shows what is paired and enrolled. \"hako-paired pair\" changes what a paired device may do"
+priv const LOOK_FIRST: str = "Before you remove anything, \"hako devices\" shows what is paired and enrolled. \"hako-paired change\" changes what a paired device may do, and \"hako-paired unpair\" ends only its pairing"
 priv const VERSION: str = "hakop2p1"
 /// Longer than any code, and checked before anything else about one.
 priv const MAX_CODE: u64 = 256
