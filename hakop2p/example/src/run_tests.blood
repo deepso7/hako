@@ -663,7 +663,12 @@ test "a damaged reply that is not handed over does not hold up a good one" {
                 defer finish(move b)
                 let said = std.bytes.Bytes.new()
                 while !std.text.from_utf8_lossy(said).contains("did not get reply") {
-                    let more = a.read_stdout_within(mut said, 40 * SECOND)? > 0
+                    let more = try {
+                        a.read_stdout_within(mut said, 40 * SECOND)? > 0
+                    } catch {
+                        std.sys.IoError { kind, .. } if kind is .TimedOut => false
+                        _ => ?
+                    }
                     if !more { std.sys.Stdio.eprintln("the desk said first:\n${std.text.from_utf8_lossy(said)}") }
                     assert checked(more, desk, box, mut a, mut b)
                 }
