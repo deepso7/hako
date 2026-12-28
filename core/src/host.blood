@@ -71,15 +71,38 @@ pub fn pair_new(home: str, mine: Identity, card: Card, consent: Consent, held: [
 /// nothing is changed, so look again and ask again. One that was removed and paired again just as it was
 /// counts as the same.
 ///
+/// Allowing it to collect hands over the replies that are already held for it. So this needs the IDs of
+/// exactly those, as the user saw them: the ones in `held_items` with a `reply_to`. Fails with `Conflict` if
+/// there are others by now, and with `Damaged` as `held_items` does. For any other change `replies` can be
+/// empty and is not looked at. Files are not among them, because they are sent whatever it may do here.
+///
 /// A conversation under way notices at its next request. A pairing with an earlier key of this device
 /// can be changed too, and still does not count.
 ///
-/// Reads only this one pairing, so damage elsewhere never keeps a permission from being taken back. After a
+/// Otherwise it reads only this one pairing, so damage elsewhere never keeps a permission from being taken back. After a
 /// disk error the change is there whole or not at all, but a power cut may still undo it. Look again and
 /// repeat the call with what is there now, even if that already is what you wanted.
-pub fn change_allowed(home: str, was: Pairing, to: Allowed)
+pub fn change_allowed(home: str, was: Pairing, to: Allowed, replies: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    save_allowed(home, was, to, replies)?
+}
+
+/// Ends the pairing under exactly this `name`, and nothing else. An enrolment under that name stays, and may
+/// still reach the device, such as over SSH. So do all items: those for its key wait for the same two keys.
+/// `remove_peer` forgets the device altogether.
+///
+/// `was` is the pairing as the user saw it. Fails with `Conflict` if the device was paired anew with another ID
+/// or key at either end. What it may do does not matter, so a change of that never keeps it from being ended.
+///
+/// Without `was` it removes only a record that is damaged or from a later version, or any in a folder that was
+/// not upgraded for pairing, where none counts. A good one is a `Conflict`: look at it first. One that the disk
+/// fails to read is `Damaged` and stays, with or without `was`, because it may be good.
+///
+/// Fails with `NotEnrolled` if there is none, and then none comes back after a power cut either. After a disk
+/// error call it again until it succeeds or says that. Contact under way ends as after `remove_peer`.
+pub fn end_pairing(home: str, name: str, was: Option<Pairing>)
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    save_allowed(home, was, to)?
+    drop_pairing(home, name, was)?
 }
 
 /// The paired devices that a program with the key `mine` can contact. One that was paired under an

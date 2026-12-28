@@ -33,11 +33,17 @@ priv fn answer_yes(home: str, q: Question) -> bool
     }
 }
 
+/// The IDs of the replies that the device could collect once it may, to show to the user first.
+priv fn replies_for(home: str, id: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    [i.id.clone() for i in hako.held_items(home, id)?.filter({ i => i.reply_to.is_some() })]
+}
+
 /// The code that a change is refused with, or `.None` when it is saved.
-priv fn allow_code(home: str, was: hako.Pairing, accept: bool, collect: bool) -> Option<hako.Code>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn allow_code(home: str, was: hako.Pairing, accept: bool, collect: bool, replies: [str]) -> Option<hako.Code>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     try {
-        hako.change_allowed(home, was, hako.Allowed { accept, collect })?
+        hako.change_allowed(home, was, hako.Allowed { accept, collect }, replies)?
         .None
     } catch {
         hako.Problem { code, .. } => .Some(code)
@@ -72,14 +78,40 @@ test "a program pairs and changes a device only as its user saw it" {
 
             let was = hako.list_paired(a, manage_key("KeyA"))?[0].clone()
             assert was.accept && !was.collect
-            assert allow_code(a, was, false, true)?.is_none()
+            let far_item = arrived(b, "$root/note", hako.open_home(a)?.id)?
+            let seen = replies_for(a, far)?
+            assert seen.is_empty()
+            // A reply is saved while the user still thinks about letting the device collect.
+            take_in(a, far_item, "$root/note")?
+            let reply = hako.save_reply(a, far_item.id, "$root/note")?.item
+            assert allow_code(a, was, false, true, seen)? is .Some(.Conflict)
+            assert replies_for(a, far)? == [reply.id.clone()]
+            assert allow_code(a, was, false, true, replies_for(a, far)?)?.is_none()
             // What was shown before that is old now.
-            assert allow_code(a, was, true, true)? is .Some(.Conflict)
+            assert allow_code(a, was, false, false, [])? is .Some(.Conflict)
             let now = hako.list_paired(a, manage_key("KeyA"))?[0].clone()
             assert !now.accept && now.collect
-            hako.remove_peer(a, "tower")?
-            assert allow_code(a, now, true, true)? is .Some(.NotEnrolled)
-            assert hako.list_paired(a, manage_key("KeyA"))?.is_empty()
+
+            // Ending the pairing keeps the enrolment and what is kept for the device.
+            hako.end_pairing(a, "tower", .Some(now.clone()))?
+            assert hako.list_paired(a, manage_key("KeyA"))?.is_empty() && hako.find_peer(a, "tower")?.id == far
+            assert hako.held_items(a, far)?.len() == 2
+            assert allow_code(a, now, false, false, [])? is .Some(.NotEnrolled)
         }?
     }
+}
+
+/// An item that the device in `home` saves for the device `to`.
+priv fn arrived(home: str, path: str, to: str) -> hako.Item
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    hako.save_outgoing(home, hako.open_home(home)?, path, to, "laptop", .None)?.item
+}
+
+/// Puts `item` where it would be once it was received.
+priv fn take_in(home: str, item: hako.Item, path: str)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, hako.Problem } {
+    let stage = hako.new_stage(home)?
+    let text = std.sys.Fs.read_text(path) ?? ""
+    std.sys.Fs.write("$stage/file/${item.name}", std.bytes.of_str(text))?
+    let _ = hako.publish(home, .In, stage, item, std.json.encode(item))?
 }

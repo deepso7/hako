@@ -236,32 +236,82 @@ priv fn save_new_pairing(home: str, mine: Identity, card: Card, consent: Consent
             fail Problem { code: .Conflict, text: "${new.name} is already paired. Nothing was changed" }
         }
         // Saving and settling an item take the lock too, so nothing is added before the pairing is there.
-        let now = list_held(home, new.id)?
-        if now.len() != held.len() || now.any({ i => !held.any({ h => h == i.id }) }) {
+        if !are_exactly(list_held(home, new.id)?, held) {
             fail Problem { code: .Conflict, text: "what is held here for ${new.name} has changed. Nothing was paired" }
         }
         place_pairing(home, new)?
     }?
 }
 
-/// Changes what a paired device may do, only if its record still says exactly what `was` does.
-priv fn save_allowed(home: str, was: Pairing, to: Allowed)
-    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+/// Changes what a paired device may do, only if its record still says exactly what `was` does. Collecting is
+/// allowed anew only if exactly the replies `seen` are held for it.
+priv fn save_allowed(home: str, was: Pairing, to: Allowed, seen: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
         let known = open_home(home)?.v == PAIRED_LAYOUT && has_record(pairing_dir(home), was.name)?
         let found = if known { read_pairing(home, was.name)? } else { Option<Pairing>.None }
-        let .Some(p) = found else {
-            fail Problem { code: .NotEnrolled, text: "${printable(was.name)} is not paired any more. Nothing was changed" }
-        }
-        if p.id != was.id || !is_same(p.identity, was.identity) || !is_same(p.mine, was.mine) {
-            fail Problem { code: .Conflict, text: "${p.name} was paired anew with another ID or key. Nothing was changed" }
-        }
+        let .Some(p) = found else { fail not_paired(was.name) }
+        check_unchanged(p, was)?
         if p.accept != was.accept || p.collect != was.collect {
             fail Problem { code: .Conflict, text: "what ${p.name} may do has changed meanwhile, and was left like that" }
+        }
+        if to.collect && !p.collect {
+            let replies = list_held(home, p.id)?.filter { i => i.reply_to.is_some() }
+            if !are_exactly(replies, seen) {
+                fail Problem { code: .Conflict, text: "the replies held here for ${p.name} have changed. Nothing was changed" }
+            }
         }
         // Also when nothing differs: an earlier try may have failed to flush it.
         write_record("${pairing_dir(home)}/${p.name}.json", std.json.encode(Pairing { accept: to.accept, collect: to.collect, ..p }))?
     }?
+}
+
+/// Removes one pairing and nothing else. Without `was`, only one that does not count as it is.
+priv fn drop_pairing(home: str, name: str, was: Option<Pairing>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
+        if has_record(pairing_dir(home), name)? { check_droppable(home, name, was)? }
+        // Flushes even when there is none: the removal before this one may have failed to.
+        if !remove_record(pairing_dir(home), name)? { fail not_paired(name) }
+    }?
+}
+
+/// Fails unless the record is the pairing `was`, or, without that, is known to be of no use.
+priv fn check_droppable(home: str, name: str, was: Option<Pairing>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let found = try {
+        read_pairing(home, name)?
+    } catch {
+        // Damage does not say whose it was, so only someone who knows of the damage can mean this record.
+        Problem { code, .. } if code == .Damaged && was.is_none() => return
+        // It may be a good one that cannot be read just now.
+        std.sys.IoError { kind, .. } => fail Problem {
+            code: .Damaged,
+            text: "the pairing of $name cannot be read (${storage_reason(kind)}), so it was not removed. Try again. Removing the device altogether ends it unread, and also forgets how to reach it if it is enrolled",
+        }
+        _ => ?
+    }
+    let .Some(p) = found else { return }
+    if was is .Some(w) {
+        check_unchanged(p, w)?
+    } else if open_home(home)?.v == PAIRED_LAYOUT {
+        fail Problem { code: .Conflict, text: "the pairing of $name can be read, so look at it first. Nothing was changed" }
+    }
+}
+
+/// Fails if `p`, as it is now, is not with the same device and keys as `was`.
+priv fn check_unchanged(p: Pairing, was: Pairing) fails { Problem } {
+    if p.name != was.name || p.id != was.id || !is_same(p.identity, was.identity) || !is_same(p.mine, was.mine) {
+        fail Problem { code: .Conflict, text: "${p.name} was paired anew with another ID or key. Nothing was changed" }
+    }
+}
+
+priv fn not_paired(name: str) -> Problem {
+    Problem { code: .NotEnrolled, text: "${printable(name)} is not paired any more. Nothing was changed" }
+}
+
+priv fn are_exactly(items: Vec<Item>, ids: [str]) -> bool {
+    items.len() == ids.len() && !items.any({ i => !ids.any({ id => id == i.id }) })
 }
 
 /// The record for `card`, once it is the one that was confirmed and this folder may hold it.
