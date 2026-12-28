@@ -257,6 +257,8 @@ priv fn serve_guest(home: str, mine: Identity, who: Identity)
     check_other(device, paired.id)?
 
     let buf = std.bytes.Bytes.new()
+    let party = meet_party(home, paired.id, .None, .Some(guest.clone()))
+    let asked = instant()
     let .Some(hello) = read_ask(mut buf)? else { return }
     // Looked up again, because it may have been removed while it kept this side waiting.
     if hello.op != "hello" || admit(home, guest)?.id != hello.id {
@@ -267,5 +269,7 @@ priv fn serve_guest(home: str, mine: Identity, who: Identity)
         return
     }
     answer(Answer { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
-    serve_asks(home, device, hello.id, .Some(guest), mut buf)?
+    while_talking(party, asked) { =>
+        serve_asks(home, device, hello.id, .Some(guest.clone()), mut buf, mut new_progress(party))?
+    }
 }

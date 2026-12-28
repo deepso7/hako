@@ -15,6 +15,8 @@ priv enum Change {
     Respelled
     Linked
     Shadowed
+    /// Removed, and another device paired with the key it had.
+    NewId
 }
 
 /// One conversation: what the caller sends, piece by piece, and what came of it.
@@ -50,6 +52,11 @@ priv fn change_pairing(change: Change) needs { std.sys.Fs } fails { std.sys.IoEr
                 std.sys.Fs.symlink("/box/elsewhere", item_dir("/box", .Out, LETTERS))?
             }
             .Shadowed => std.sys.Fs.make_dir_all(item_dir("/box", .Pinned, LETTERS))?,
+            .NewId => {
+                remove_peer("/box", "desk")?
+                let card = Card { id: ITEM, ..desk_card() }
+                save_pairing("/box", identity_of(OWN_KEY), card, agree("desk", card))?
+            }
             .NothingAllowed => save_pairing("/box", identity_of(OWN_KEY), desk_card(), agree("desk", desk_card()))?,
         }
     } catch {
@@ -288,13 +295,21 @@ test "a paired desk sees no local path and nothing that expired" {
     }
 }
 
-/// The sample items are in time when they are offered, and expired whenever the box looks again.
-layer ExpiresOnTheWay: std.sys.Clock {
-    let looks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+/// Leaves a file once the box has said that it is ready for the content.
+layer MarksReady: Connection needs { Connection, std.sys.Fs } {
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        Connection.write(bytes)?
+        if std.text.from_utf8_lossy(bytes).contains(r#""op":"ready""#) { put_text("/ready", "")? }
+    }
+    ..
+}
 
+/// The sample items are in time when they are offered, and expired from when the box was ready for them.
+layer ExpiresOnTheWay: std.sys.Clock needs { std.sys.Fs } {
     fn now() -> u64 { 0 }
     fn wall() -> std.time.Timestamp {
-        std.time.Timestamp { ns: if looks.fetch_add(1, .Relaxed) == 0 { 0 } else { LIFETIME_NS } }
+        let ready: bool = std.sys.Fs.exists("/ready") ?? false
+        std.time.Timestamp { ns: if ready { LIFETIME_NS } else { 0 } }
     }
     fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
     fn sleep(d: std.time.Duration) {}
@@ -305,7 +320,7 @@ test "an item that expires on the way is not stored" {
     defer std.sync.Shared.release_mutex(move script)
     provide { std.sys.MemFs, ExpiresOnTheWay, std.sys.Random.Live } {
         paired_box(true, true)?
-        assert converse_as(identity_of(KEY), script)?.is_none()
+        provide { ScriptedConnection(script), MarksReady } { serve_guest("/box", identity_of(OWN_KEY), identity_of(KEY))? }
         assert ops_in(said(script)) == "ready failed"
         assert stored_now()? == " false" && std.sys.Fs.list("/box/tmp")?.is_empty()
     }

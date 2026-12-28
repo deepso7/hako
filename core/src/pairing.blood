@@ -277,7 +277,7 @@ priv fn save_as_seen(home: str, mine: Identity, card: Card, consent: Consent, se
         // As for receipts: a power cut must not bring back an enrolment that was removed, or take one back that was
         // shown, once the pairing is there.
         sync_dir("$home/peers")?
-        write_pairing(home, new)?
+        make_pairing(home, new)?
     }?
 }
 
@@ -344,7 +344,7 @@ priv fn save_allowed(home: str, was: Pairing, to: Allowed, seen: [str])
             }
         }
         // Also when nothing differs: an earlier try may have failed to flush it.
-        write_record("${pairing_dir(home)}/${p.name}.json", std.json.encode(Pairing { accept: to.accept, collect: to.collect, ..p }))?
+        write_pairing(home, Pairing { accept: to.accept, collect: to.collect, ..p })?
     }?
 }
 
@@ -354,7 +354,10 @@ priv fn drop_pairing(home: str, name: str, was: Option<Pairing>)
     std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
         if has_record(pairing_dir(home), name)? { check_droppable(home, name, was)? }
         // Flushes even when there is none: the removal before this one may have failed to.
-        if !remove_record(pairing_dir(home), name)? { fail not_paired(name) }
+        let ended = remove_record(pairing_dir(home), name)?
+        // Also when an earlier try got no further than the record.
+        forget_sightings(home, name)
+        if !ended { fail not_paired(name) }
     }?
 }
 
@@ -425,14 +428,16 @@ priv fn pairing_for(device: Device, mine: Identity, card: Card, consent: Consent
 /// The part of `save_pairing` that needs the lock, which the caller holds.
 priv fn place_pairing(home: str, new: Pairing) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     check_place(home, new)?
-    write_pairing(home, new)?
+    make_pairing(home, new)?
 }
 
-/// Saves a record that `check_place` allows. The caller has held the lock since then.
-priv fn write_pairing(home: str, new: Pairing) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Saves a pairing that `check_place` allows, also the first one in this folder. The caller has held the lock since then.
+priv fn make_pairing(home: str, new: Pairing) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // An older program may have removed the device and left this.
+    forget_sightings(home, new.name)
     let _ = make_dir(pairing_dir(home))?
     sync_dir(home)?
-    write_record("${pairing_dir(home)}/${new.name}.json", std.json.encode(new))?
+    write_pairing(home, new)?
 }
 
 /// Fails if any other record contradicts `new`, or its file would replace one that is no record.
@@ -461,6 +466,15 @@ priv fn check_keys(home: str, new: Pairing) needs { std.sys.Fs } fails { std.sys
             }
         }
     }
+}
+
+/// Saves the record, and takes along what is known about the device if it is the same pairing with other permissions. That
+/// is kept elsewhere for exactly the record that was there. The caller holds the folder's lock. Needs `pairs/` to be there
+/// and touches nothing above it, so that trouble there never keeps a permission from being taken back.
+priv fn write_pairing(home: str, p: Pairing) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = stamp_of(home, true, p.name)
+    write_record("${pairing_dir(home)}/${p.name}.json", std.json.encode(p))?
+    carry_sighting(home, paired_way(p), before)
 }
 
 priv fn pairing_dir(home: str) -> str { "$home/pairs" }
