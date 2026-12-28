@@ -315,8 +315,9 @@ priv fn write_key(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.I
 /// What it answers comes with its other output.
 priv fn run_unread(home: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("/bin/sh")
-    // The loop ends only once the reader is gone.
-    let script = "{ trap '' PIPE; while echo x; do :; done 2>/dev/null; \"$$0\" \"$$@\"; echo \"exit $$?\" >&2; } | :"
+    // The loop ends only once the reader is gone. It is a shell of its own, because the one of macOS keeps what it could
+    // not write, and would put it before what it says next.
+    let script = "{ trap '' PIPE; (while echo x; do :; done) 2>/dev/null; \"$$0\" \"$$@\"; echo \"exit $$?\" >&2; } | :"
     for a in ["-c", script, built("build/hako-paired")] { std.sys.arg(mut cmd, a) }
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.env = .Some(["HAKO_HOME=$home", "PATH=/usr/bin:/bin"])
@@ -561,6 +562,7 @@ priv fn says_to_look(why: str) -> bool {
     why.contains("do not just repeat this one, and let no script do that") && why.contains("\"hako devices\", which shows the whole ID and key")
         && why.contains("Nothing is certain until a command succeeds") && why.contains("at all that is kept, with \"hako\"")
         && why.contains("is not listed as paired any more") && why.contains("nobody can tell whose it is")
+        && why.contains("which does not have to count now") && why.contains("or it is too long. Those have to be repaired")
         && !why.contains("until it succeeds") && !why.contains("same command") && !why.contains("peer remove")
 }
 
@@ -592,7 +594,7 @@ test "after a disk error nobody is told to repeat a command, but which device it
 
             // The name is another device by now. What was said names the old one, so that comparing shows it.
             let (gone, _) = on_bad_disk(desk.home, .None)?
-            assert says_to_look(gone) && gone.contains("may have ended or not") && gone.contains(about) && gone.contains("once more: it is gone for good once that says that box is not paired here")
+            assert says_to_look(gone) && gone.contains("may have ended or not") && gone.contains(about) && gone.contains("once more. It then fails and says that box is not paired here, which confirms that it is gone for good")
             assert run_paired(desk.home, ["unpair", "box"])?.err.contains("box is not paired here") && pairs_text(desk.home)? == ""
             pair_for(desk, other, false, false)?
             let now = hako.list_devices(desk.home, .None)?.known[0].clone()

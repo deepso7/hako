@@ -31,7 +31,7 @@ priv fn find_target(all: hako.Devices, name: str) -> (hako.KnownDevice, hako.Pai
     if find_managed(all, name) is .Some(d) && d.paired is .Some(p) { return (d.clone(), p.clone()) }
     for r in all.unusable {
         if !r.paired || r.name != name { continue }
-        fail hako.Problem { code: .Damaged, text: "the pairing of $name cannot be used now: ${hako.printable(r.reason)}. Nothing was changed, and what it allowed before counts again as soon as it can be read. Look with \"hako devices\" whether it still cannot be used before another try, or repair it. \"hako-paired unpair $name\" ends it if it is damaged, but not if the disk fails to read it" }
+        fail hako.Problem { code: .Damaged, text: "the pairing of $name cannot be used now: ${hako.printable(r.reason)}. Nothing was changed, and what it allowed before counts again as soon as it can be read. Look with \"hako devices\" whether it still cannot be used before another try, or repair it. \"hako-paired unpair $name\" ends it if it is damaged, but not if the disk fails to read it or it is too long, which has to be repaired" }
     }
     fail hako.Problem { code: .NotEnrolled, text: "${hako.printable(name)} is not paired here. Spell the name as \"hako devices\" shows it" }
 }
@@ -167,10 +167,10 @@ priv fn look_before_retry(name: str, was: Option<hako.Pairing>) -> str {
     } else {
         "No pairing of $name could be read before, so its ID and key are not known here."
     }
-    "Nothing is certain until a command succeeds, because a power cut could still change it. But do not just repeat this one, and let no script do that: $name can be another device by now, or be allowed something else. First look at \"hako devices\", which shows the whole ID and key of each pairing and what counts now, and at all that is kept, with \"hako\". Go on only if you still want it for exactly the device that is there.\n$who"
+    "Nothing is certain until a command succeeds, because a power cut could still change it. But do not just repeat this one, and let no script do that: $name can be another device by now, or be allowed something else. First look at \"hako devices\", which shows the whole ID and key of each pairing and what its record allows, which does not have to count now, and at all that is kept, with \"hako\". Go on only if you still want it for exactly the device that is there.\n$who"
 }
 
-priv const IF_DAMAGED: str = "If \"hako devices\" says that its pairing cannot be used, nobody can tell whose it is. Then repair it, or if no device should have that name, end it with \"hako-paired unpair\", which works if it is damaged."
+priv const IF_DAMAGED: str = "If \"hako devices\" says that its pairing cannot be used, nobody can tell whose it is. Then repair it, or if no device should have that name, end it with \"hako-paired unpair\". That works if it is damaged, but not if the disk fails to read it or it is too long. Those have to be repaired."
 
 /// Saves the change only if everything still is as the user saw it. Never tries again.
 priv fn save_change(home: str, was: hako.Pairing, to: hako.Allowed, seen: [str])
@@ -217,13 +217,13 @@ priv fn end_managed(home: str, name: str, was: Option<hako.Pairing>)
         }
         // It may be a good one that cannot be read just now.
         hako.Problem { code, .. } if code == .Damaged => fail hako.Problem {
-            code, text: "the pairing of $name cannot be read now, so it was not removed, and may count again later. \"hako devices\" shows why. Look there again before another try, because $name can be another device by then",
+            code, text: "the pairing of $name cannot be read now, so it was not removed, and may count again later. \"hako devices\" shows why, and \"Invalid argument\" can mean that the record is too long, which has to be repaired. Look there again before another try, because $name can be another device by then",
         }
         std.sys.IoError { kind, path } => {
             // The next try may find nothing to end, and then has no key to compare.
             if was is .Some(p) { tell_twins(home, p) }
             fail hako.Problem {
-                text: "${hako.printable(path)}: ${hako.storage_reason(kind)}. The pairing with $name may have ended or not.\n${look_before_retry(name, was)}\nIf $name is not listed as paired any more, use \"hako-paired unpair $name\" once more: it is gone for good once that says that $name is not paired here. $IF_DAMAGED",
+                text: "${hako.printable(path)}: ${hako.storage_reason(kind)}. The pairing with $name may have ended or not.\n${look_before_retry(name, was)}\nIf $name is not listed as paired any more, use \"hako-paired unpair $name\" once more. It then fails and says that $name is not paired here, which confirms that it is gone for good. $IF_DAMAGED",
             }
         }
         _ => ?
