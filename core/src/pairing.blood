@@ -423,12 +423,21 @@ priv fn held_for(home: str, id: str) -> u64
     list_held(home, id)?.len()
 }
 
+/// Fails on any record that cannot be read, whoever it is for: only the record would say so, and once it is
+/// readable again a device paired meanwhile could get the item.
 priv fn list_held(home: str, id: str) -> Vec<Item>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let out: Vec<Item> = []
     // Those for another key are counted too, because pairing with that key would release them.
     for side in [Side.Out, .Pinned] {
-        for e in list_entries(home, side)?.entries {
+        let found = list_entries(home, side)?
+        if found.damaged.get_view(0) is .Some(d) {
+            fail Problem {
+                code: .Damaged,
+                text: "the item ${d.id} cannot be read (${d.reason}), and could be for that device. Repair ${item_dir(home, side, d.id)} or move it away",
+            }
+        }
+        for e in found.entries {
             if e.item.to != id { continue }
             match item_state(home, e.item)? {
                 .Delivered | .Refused { .. } => {}

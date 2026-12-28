@@ -14,12 +14,16 @@ pub fn read_card(text: str) -> Card fails { Problem } { parse_card(text)? }
 
 /// How many items and replies for the device `id` are still here, and not known to be settled. The ID
 /// on a card is a claim, and a device paired under it could be handed them, so show this first.
+///
+/// Fails with `Damaged`, and names the item, if the record of any item kept to send or answer with cannot be
+/// read, also for a moment and also if it is for another device. It could be for this one, which would get it
+/// once it is readable again.
 pub fn count_held(home: str, id: str) -> u64
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     held_for(home, id)?
 }
 
-/// The items and replies that `count_held` counts, to show to the user before `pair_new`.
+/// The items and replies that `count_held` counts, to show to the user before `pair_new`. Fails as it does.
 pub fn held_items(home: str, id: str) -> Vec<Item>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     list_held(home, id)?
@@ -43,10 +47,19 @@ pub fn pair(home: str, mine: Identity, card: Card, consent: Consent)
     save_pairing(home, mine, card, consent)?
 }
 
-/// As `pair`, for a user who was asked first. Saves the pairing only if everything is as they saw it:
-/// nothing is paired under that name, ID or key, and the items held for the device are exactly those with
-/// the IDs `held`, from `held_items`. Otherwise it fails with `Conflict` and changes nothing, so look
-/// again and ask again. `card` is what they confirmed, so do not read it anew after that.
+/// As `pair`, for a user who was asked first. Saves the pairing only if, at that moment, nothing is paired
+/// under that name, ID or key, and the items held for the device are exactly those with the IDs `held`, from
+/// `held_items`. Otherwise it fails with `Conflict` and changes nothing, so look again and ask again. An item
+/// that cannot be read is `Damaged`, as for `count_held`. `card` is what they confirmed, so do not read it
+/// anew after that.
+///
+/// It compares what is there, not what happened: a device that was paired and removed again since the user
+/// looked is not paired, so this pairs it. After a disk error the pairing may be there and count already. Look
+/// again, and then either `remove_peer` or save the same once more with `change_allowed`.
+///
+/// A pairing with an earlier key of this device is in the way too. `pair` replaces it without these checks.
+/// `remove_peer` makes room for this call, but also forgets how to reach a device enrolled under that name,
+/// such as over SSH.
 pub fn pair_new(home: str, mine: Identity, card: Card, consent: Consent, held: [str])
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     save_new_pairing(home, mine, card, consent, held)?
@@ -59,8 +72,11 @@ pub fn pair_new(home: str, mine: Identity, card: Card, consent: Consent, held: [
 /// counts as the same.
 ///
 /// A conversation under way notices at its next request. A pairing with an earlier key of this device
-/// can be changed too, and still does not count. After a disk error the change is there whole or not at
-/// all, so look again then too.
+/// can be changed too, and still does not count.
+///
+/// Reads only this one pairing, so damage elsewhere never keeps a permission from being taken back. After a
+/// disk error the change is there whole or not at all, but a power cut may still undo it. Look again and
+/// repeat the call with what is there now, even if that already is what you wanted.
 pub fn change_allowed(home: str, was: Pairing, to: Allowed)
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     save_allowed(home, was, to)?

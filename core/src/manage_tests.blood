@@ -21,6 +21,10 @@ priv enum Meanwhile {
     ItemSettled
     /// One settled and another saved, so that the number stays the same.
     ItemSwapped
+    /// The one that the user saw cannot be read any more.
+    ItemDamaged
+    /// Another was saved, and cannot be read.
+    DamagedItemSaved
 }
 
 priv fn pair_box(mine: str, id: str, key: str, name: str, accept: bool)
@@ -45,6 +49,13 @@ priv fn do_meanwhile(what: Meanwhile)
         .ItemSwapped => {
             save_receipt("/desk", ITEM, true, "")?
             save_item()?
+        }
+        .ItemDamaged => put_text("/desk/out/$ITEM/item.json", "{")?,
+        .DamagedItemSaved => {
+            save_item()?
+            for e in list_entries("/desk", .Out)?.entries {
+                if e.item.id != ITEM { put_text("/desk/out/${e.item.id}/item.json", "{")? }
+            }
         }
     }
 }
@@ -320,5 +331,127 @@ test "whatever happens just before a new pairing is kept, and nothing unseen is 
         upgrade_home("/desk")?
         assert provide { JustBeforeLock(.Unrelated) } { new_code("box", [ITEM])? }.is_none()
         assert pairing_names("/desk")?.len() == 2
+    }
+}
+
+/// What `held_items` and `pair_new` fail with, for a user who saw nothing. Both have to be the same.
+priv fn held_trouble() -> str needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let looked = try {
+        let _ = list_held("/desk", BOX)?
+        ""
+    } catch {
+        Problem { code, text } => if code == .Damaged { text } else { "" }
+        _ => ?
+    }
+    let paired = try {
+        save_new_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()), [])?
+        "paired"
+    } catch {
+        Problem { code, text } => if code == .Damaged { text } else { "" }
+        _ => ?
+    }
+    assert looked == paired
+    looked
+}
+
+test "an item that cannot be read stops a new pairing until it can" {
+    // For the box or for another device, which the record would have to tell.
+    for to in [BOX, REPLY] {
+        for (pinned, file) in [(false, "item.json"), (true, "item.json"), (true, "pin.json")] {
+            for how in ["{", "gone", "disk"] {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+                    old_desk()?
+                    save_receipt("/desk", ITEM, true, "")?
+                    upgrade_home("/desk")?
+                    put_text("/f", "content")?
+                    let side: Side = if pinned { .Pinned } else { .Out }
+                    if pinned { pair_box(OWN_KEY, to, OTHER_KEY, "old", false)? }
+                    let pin: Option<Guest> = if pinned { .Some(ends(OWN_KEY, OTHER_KEY)) } else { .None }
+                    let id = save_copy("/desk", open_home("/desk")?, "/f", to, "old", .None, pin)?.item.id
+                    if pinned { remove_peer("/desk", "old")? }
+
+                    let path = "${item_dir("/desk", side, id)}/$file"
+                    let good = std.sys.Fs.read_text(path)?
+                    let trouble = if how == "disk" {
+                        provide { Unreadable(path.clone()) } { held_trouble()? }
+                    } else {
+                        if how == "gone" { std.sys.Fs.remove(path)? } else { put_text(path, how)? }
+                        held_trouble()?
+                    }
+                    assert trouble.contains("the item $id cannot be read (") && pairing_names("/desk")?.is_empty()
+
+                    // Readable again, it is shown, and has to be agreed to if it is for the box.
+                    put_text(path, good)?
+                    let held = [i.id.clone() for i in list_held("/desk", BOX)?]
+                    if to == BOX {
+                        assert held == [id.clone()] && new_code("box", [])? is .Some(.Conflict)
+                    } else {
+                        assert held.is_empty()
+                    }
+                    assert new_code("box", held)?.is_none()
+                }
+            }
+        }
+    }
+}
+
+/// A disk that fails to read one file from the moment that the folder's lock is taken.
+layer UnreadableOnceLocked(move path: str): std.sys.Fs needs { std.sys.Fs } {
+    let locked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn open(p: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if p == "/desk/lock" { let _ = locked.fetch_add(1, .Relaxed) }
+        if p == path && locked.load(.Relaxed) > 0 { fail std.sys.io(.Other { code: 5 }, p) }
+        std.sys.Fs.open(p, how)?
+    }
+    ..
+}
+
+test "an item that cannot be read any more when the pairing is saved stops it" {
+    for what in [Meanwhile.ItemDamaged, .DamagedItemSaved] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            old_desk()?
+            upgrade_home("/desk")?
+            assert [i.id.clone() for i in list_held("/desk", BOX)?] == [ITEM]
+            assert provide { JustBeforeLock(what) } { new_code("box", [ITEM])? } is .Some(.Damaged)
+            assert pairing_names("/desk")?.is_empty()
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        old_desk()?
+        upgrade_home("/desk")?
+        let seen: Vec<Vec<str>> = [[ITEM], []]
+        for held in seen {
+            provide { UnreadableOnceLocked("/desk/out/$ITEM/item.json") } { assert new_code("box", held)? is .Some(.Damaged) }
+        }
+        assert pairing_names("/desk")?.is_empty() && new_code("box", [ITEM])?.is_none()
+    }
+}
+
+test "items that cannot be read do not keep a permission or a pairing from being taken back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let was = box_pairing()?
+        put_text("/desk/out/$ITEM/item.json", "{")?
+        std.sys.Fs.make_dir_all("/desk/pinned/$REPLY")?
+        assert change_code(was, false, false)?.is_none()
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotAllowed)
+        assert remove_code("box")?.is_none() && pairing_names("/desk")?.is_empty()
+        assert new_code("box", [])? is .Some(.Damaged)
+    }
+}
+
+test "a pairing made with an earlier key of this device has to go before a new one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        old_desk()?
+        upgrade_home("/desk")?
+        pair_box("OldKey", BOX, KEY, "box", true)?
+        save_peer("/desk", known_as("box", BOX))?
+        assert new_code("box", [ITEM])? is .Some(.Conflict)
+        // `pair` moves it to the new key and keeps the enrolment.
+        pair_box(OWN_KEY, BOX, KEY, "box", true)?
+        assert admit("/desk", box_guest())?.id == BOX && find_code("box")?.is_none()
+        // Removing it makes room, and forgets the enrolment too.
+        remove_peer("/desk", "box")?
+        assert new_code("box", [ITEM])?.is_none() && find_code("box")? is .Some(.NotEnrolled)
     }
 }
