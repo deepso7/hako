@@ -515,3 +515,34 @@ test "a receipt that a power cut takes back leaves no permission for a reply tha
     }
     assert lost > 0
 }
+
+test "a power cut never makes a reviewed pairing release a reply that was not shown" {
+    let consent = Consent { accept: true, collect: true, ..agree("desk", desk_card()) }
+    // Not paired yet, paired with this key, and paired with an earlier key of this device.
+    for old in ["", OWN_KEY, "OldKey"] {
+        for seed in 0..32 {
+            provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+                seed_box()?
+                upgrade_home("/box")?
+                if !old.is_empty() { save_pairing("/box", identity_of(old), desk_card(), agree("desk", desk_card()))? }
+                let before = read_pairing("/box", "desk")?
+                std.sys.Fs.write("/f", b"patch")?
+                let id = save_outgoing("/box", open_home("/box")?, "/f", DESK, "desk", .Some(ITEM))?.item.id
+                let saved: Option<()> = provide { DiesBeforeFlush } { try save_receipt("/box", id, true, "") }
+                assert saved.is_none() && list_held("/box", DESK)?.is_empty()
+                // What cannot be flushed is not relied on.
+                let early: Option<()> = provide { DiesBeforeFlush } {
+                    try save_reviewed_pairing("/box", identity_of(OWN_KEY), desk_card(), consent, [])
+                }
+                let still = read_pairing("/box", "desk")?
+                assert early.is_none() && still.is_some() == before.is_some()
+                if still is .Some(p) { assert !p.collect && p.mine.key == old }
+
+                save_reviewed_pairing("/box", identity_of(OWN_KEY), desk_card(), consent, [])?
+                std.sim.Disk.crash(seed)
+                assert list_held("/box", DESK)?.is_empty()
+                assert say([line(Ask { op: "list" }), line(Ask { op: "get", id })])? == "end refused"
+            }
+        }
+    }
+}

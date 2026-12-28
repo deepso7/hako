@@ -235,12 +235,25 @@ priv fn save_new_pairing(home: str, mine: Identity, card: Card, consent: Consent
         if has_record(pairing_dir(home), new.name)? {
             fail Problem { code: .Conflict, text: "${new.name} is already paired. Nothing was changed" }
         }
-        // Saving and settling an item take the lock too, so nothing is added before the pairing is there.
-        if !are_exactly(review_held(home, new.id, false)?, held) {
-            fail Problem { code: .Conflict, text: "what is held here for ${new.name} has changed. Nothing was paired" }
-        }
-        place_pairing(home, new)?
+        place_reviewed(home, new, held)?
     }?
+}
+
+/// As `save_pairing`, only if exactly the items `held` are here for it.
+priv fn save_reviewed_pairing(home: str, mine: Identity, card: Card, consent: Consent, held: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let new = agreed_pairing(home, mine, card, consent)?
+    std.sys.Fs.with_lock(lock_file(home), .Exclusive) { => place_reviewed(home, new, held)? }?
+}
+
+/// As `place_pairing`, only if exactly the items `held` are here for the device. The caller holds the lock. Saving
+/// and settling an item take it too, so nothing is added before the pairing is there.
+priv fn place_reviewed(home: str, new: Pairing, held: [str])
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if !are_exactly(review_held(home, new.id, false)?, held) {
+        fail Problem { code: .Conflict, text: "what is held here for ${new.name} has changed. Nothing was paired" }
+    }
+    place_pairing(home, new)?
 }
 
 /// Changes what a paired device may do, only if its record still says exactly what `was` does. Anything is allowed
