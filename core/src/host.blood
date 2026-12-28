@@ -14,7 +14,8 @@ pub fn read_card(text: str) -> Card fails { Problem } { parse_card(text)? }
 
 /// How many items and replies for the device `id` are still here, and not known to be settled. The ID
 /// on a card is a claim, and a device paired under it could be handed them, so show this first. A refused
-/// file is settled, but a reply only once it was collected.
+/// file is settled, but a reply only once it was collected. What expired counts too: it is not handed over
+/// now, but would be if this device's clock is set back.
 ///
 /// Fails with `Damaged`, and names the item, if the record of any item kept to send or answer with cannot be
 /// read, also for a moment and also if it is for another device. It could be for this one, which would get it

@@ -845,3 +845,80 @@ test "a lost receipt for a paired file is settled by a retry, and never by anoth
         assert item_state("/desk", item)? is .Delivered
     }
 }
+
+/// Runs another whole contact of the same two devices once `/a` has seen that the reply at `path` is not there yet.
+layer OtherSyncBeforeGet(move path: str): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let looks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn exists(p: str) -> bool fails { std.sys.IoError } {
+        let there = std.sys.Fs.exists(p)?
+        if p == path && looks.fetch_add(1, .Relaxed) == 0 {
+            try { let _ = meet("/a", "a", "/b", "b")? } catch { Problem { text, .. } => fail std.sys.io(.Invalid, text) }
+        }
+        there
+    }
+    ..
+}
+
+priv fn pair_both() needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem } {
+    for name in ["a", "b"] {
+        let _ = init_home("/$name", name)?
+        upgrade_home("/$name")?
+    }
+    for (here, there) in [("a", "b"), ("b", "a")] {
+        let card = card_for("/$there", identity_of(there))?
+        save_pairing("/$here", identity_of(here), card, Consent { accept: true, collect: true, ..agree("my-$there", card) })?
+    }
+}
+
+test "a reply that another sync collected meanwhile is already here, and a lost confirmation is made up for" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        pair_both()?
+        put_text("/f", "content")?
+        let sent = save_for_guest("/a", ends("a", "b"), "/f")?.item
+        let _ = meet("/a", "a", "/b", "b")?
+        let reply = save_reply("/b", sent.id, "/f")?.item
+        let r = provide { OtherSyncBeforeGet("/a/in/${reply.id}") } { meet("/a", "a", "/b", "b")? }
+        assert r.peers[0].outcome is .Finished && r.replies.len() == 1
+        assert r.replies[0].outcome is .AlreadyHere { item, original } && item.id == reply.id && original.id == sent.id
+        assert count_whole("/a", .In)? == 1 && item_state("/b", reply)? is .Delivered
+
+        // The box never heard that it arrived.
+        std.sys.Fs.remove("${sent_dir("/b", reply.id)?}/receipt.json")?
+        let again = meet("/a", "a", "/b", "b")?
+        assert again.replies.len() == 1 && again.replies[0].outcome is .AlreadyHere { .. }
+        assert item_state("/b", reply)? is .Delivered && meet("/a", "a", "/b", "b")?.replies.is_empty()
+    }
+}
+
+test "a reply that is refused and not here has failed, and is not confirmed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, Report.Silent } {
+        paired_desk()?
+        save_receipt("/desk", ITEM, true, "")?
+        let answers: Vec<Vec<u8>> = [
+            hello_from(BOX), reply_line(Answer { op: "reply", id: REPLY, item: REPLY_TEXT }),
+            reply_line(Answer { op: "end" }), reply_line(Answer { op: "refused", id: REPLY, reason: "gone" }),
+        ]
+        let talk = new_talk(answers, 0)
+        defer std.sync.Shared.release_mutex(move talk)
+        let r = contact_box(.Some(identity_of(KEY)), talk, .None)?
+        assert r.replies.len() == 1 && r.replies[0].outcome is .Failed { .. }
+        assert list_entries("/desk", .In)?.entries.is_empty()
+        assert !talk.with_mutex({ mut t => std.text.from_utf8_lossy(t.said.view_of()) }).contains(r#""op":"ack""#)
+    }
+}
+
+test "collecting several replies lists what this device sent once, on a disk that ignores case too" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        pair_both()?
+        put_text("/f", "content")?
+        let sent = [save_for_guest("/a", ends("a", "b"), "/f")?.item.id.clone() for _ in 0..4]
+        let _ = meet("/a", "a", "/b", "b")?
+        for id in sent { let _ = save_reply("/b", id, "/f")? }
+        // Before and after the contact for what is to be sent or damaged, and once for all four originals.
+        let r = provide { CaselessFs, FewLists("/a/pinned", 3) } { meet("/a", "a", "/b", "b")? }
+        assert r.peers[0].outcome is .Finished && r.replies.len() == 4
+        assert !r.replies.any { x => !(x.outcome is .Received { .. }) }
+    }
+}

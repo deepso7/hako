@@ -196,7 +196,7 @@ priv fn status(home: str) -> u8
         }
         say("${summary(e.item)}  to $to  $state")
     }
-    let names = names_by_id(sent)
+    let names = names_by_id(sent.entries)
     for e in received.entries {
         say("${summary(e.item)}  from ${sender_name(home, e.item)}  received${answers(names, e.item)}")
     }
@@ -204,24 +204,14 @@ priv fn status(home: str) -> u8
     if failed { 1 } else { code }
 }
 
-priv fn names_by_id(sent: Listing) -> std.Map<str, str> {
+priv fn names_by_id(sent: Vec<Entry>) -> std.Map<str, str> {
     let names: std.Map<str, str> = std.Map.new()
-    for e in sent.entries { names.insert(e.item.id.clone(), e.item.name.clone()) }
+    for e in sent { names.insert(e.item.id.clone(), e.item.name.clone()) }
     names
 }
 
-/// The names of the items that this device sent, for `answers`. Those that cannot be read are left out.
-priv fn sent_names(home: str) -> std.Map<str, str> needs { std.sys.Fs } {
-    let sent = Listing { entries: [], damaged: [] }
-    for side in [Side.Out, .Pinned] {
-        let found = try { list_entries(home, side)? } catch { std.sys.IoError { .. } => continue }
-        for e in found.entries { sent.entries.push(e.clone()) }
-    }
-    names_by_id(sent)
-}
-
-/// Names the item a reply belongs to, when this device still has it. `names` was read once for all replies,
-/// because finding each by its ID is slow on a disk that ignores case.
+/// Names the item a reply belongs to, when this device still has it. `names` was read for all replies
+/// together, because finding each on its own is slow on a disk that ignores case.
 priv fn answers(names: std.Map<str, str>, item: Item) -> str {
     let .Some(id) = item.reply_to else { return "" }
     ", reply to ${names.lookup_str(id) ?? short_id(id)}"
@@ -231,8 +221,9 @@ priv fn inbox(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.s
     let _ = open_home(home)?
     let received = list_entries(home, .In)?
     if received.entries.is_empty() { say("Nothing received yet") }
-    let any_reply = received.entries.any { e => e.item.reply_to.is_some() }
-    let names = if any_reply { sent_names(home) } else { std.Map.new() }
+    let answered: Vec<str> = []
+    for e in received.entries { if e.item.reply_to is .Some(id) { answered.push(id.clone()) } }
+    let names = names_by_id(find_all_sent(home, answered))
     for e in received.entries {
         say("${summary(e.item)}  from ${sender_name(home, e.item)}${answers(names, e.item)}")
         say("  ${item_file(home, .In, e.item)}")

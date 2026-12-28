@@ -586,17 +586,37 @@ pub fn load_entry(home: str, side: Side, id: str) -> Entry
 /// Whether `list_entries` has the item `id`, readable or not: a real folder under exactly this spelling. Opening
 /// it would not tell on a disk that ignores case.
 priv fn is_listed(home: str, side: Side, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    is_alone(home, side, id)? ?? std.sys.Fs.list(side_dir(home, side))?.any({ e => e.name == id })
+}
+
+/// Answers for `is_listed` without a listing, which is slow in a long queue, or `.None` where another spelling
+/// finds something too.
+priv fn is_alone(home: str, side: Side, id: str) -> Option<bool> needs { std.sys.Fs } fails { std.sys.IoError } {
     let kind = try {
         std.sys.Fs.stat(item_dir(home, side, id))?.kind
     } catch {
-        std.sys.IoError { kind, .. } if kind is .NotFound => return false
+        std.sys.IoError { kind, .. } if kind is .NotFound => return .Some(false)
         e => fail e
     }
-    if !(kind is .Dir) { return false }
-    // Listing a long queue for each item is slow, so only where another spelling finds something too.
+    if !(kind is .Dir) { return .Some(false) }
     let other = std.text.ascii_upper_str(id)
-    if other == id || !std.sys.Fs.exists(item_dir(home, side, other))? { return true }
-    std.sys.Fs.list(side_dir(home, side))?.any { e => e.name == id }
+    if other == id || !std.sys.Fs.exists(item_dir(home, side, other))? { .Some(true) } else { .None }
+}
+
+/// As `is_listed`, for looking up many items: `seen` keeps the names in each folder once they were needed, and
+/// nothing for one that cannot be listed. They may be old by now, so never hand over or confirm anything because
+/// of them.
+priv fn was_listed(home: str, side: Side, id: str, mut seen: std.Map<str, Set<str>>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_alone(home, side, id)? is .Some(known) { return known }
+    let dir = side_dir(home, side)
+    if !seen.contains(dir) {
+        let found = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+        let names: Set<str> = Set.new()
+        for e in found { let _ = names.insert(e.name.clone()) }
+        seen.insert(dir.clone(), names)
+    }
+    if seen.get_view(dir) is .Some(names) { names.contains(id) } else { false }
 }
 
 /// As `load_entry`, for an ID that came from a listing.
@@ -625,6 +645,25 @@ priv fn load_listed(home: str, side: Side, id: str) -> Entry
 pub fn find_sent(home: str, id: str) -> Entry needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if !is_id(id) { fail Problem { code: .NotFound, text: "there is no item ${printable(id)}" } }
     load_entry(home, sent_side(home, id)?, id)?
+}
+
+/// Those of the items `ids` that `find_sent` would find, each once, to show them. Reads no others, and lists each
+/// folder at most once. What cannot be read is left out.
+pub fn find_all_sent(home: str, ids: [str]) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    let seen: std.Map<str, Set<str>> = std.Map.new()
+    let done: Set<str> = Set.new()
+    for id in ids {
+        if !is_id(id) || !done.insert(id.clone()) { continue }
+        try {
+            let side = sent_side(home, id)?
+            if was_listed(home, side, id, mut seen)? { out.push(load_listed(home, side, id)?) }
+        } catch {
+            Problem { .. } => continue
+            std.sys.IoError { .. } => continue
+        }
+    }
+    out
 }
 
 pub fn list_entries(home: str, side: Side) -> Listing needs { std.sys.Fs } fails { std.sys.IoError } {

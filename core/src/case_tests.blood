@@ -265,12 +265,12 @@ test "a link in place of an item's folder is not shown, and not handed over eith
     }
 }
 
-/// Fails to list `/box/out` more than `allowed` times.
-layer FewLists(allowed: u64): std.sys.Fs needs { std.sys.Fs } {
+/// Fails to list the folder `path` more than `allowed` times.
+layer FewLists(move path: str, allowed: u64): std.sys.Fs needs { std.sys.Fs } {
     let lists: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 
     fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
-        if dir == "/box/out" && lists.fetch_add(1, .Relaxed) >= allowed { fail std.sys.io(.Other { code: 5 }, dir) }
+        if dir == path && lists.fetch_add(1, .Relaxed) >= allowed { fail std.sys.io(.Other { code: 5 }, dir) }
         std.sys.Fs.list(dir)?
     }
     ..
@@ -279,10 +279,10 @@ layer FewLists(allowed: u64): std.sys.Fs needs { std.sys.Fs } {
 test "one item is found without a listing where the disk tells case apart, and all of them with one" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
         box_with_folder(.Out, LETTERS)?
-        provide { FewLists(0) } { assert find_sent("/box", LETTERS)?.item.id == LETTERS }
-        provide { FewLists(1) } { assert list_held("/box", DESK)?.len() == 1 }
-        provide { CaselessFs, FewLists(1) } { assert find_sent("/box", LETTERS)?.item.id == LETTERS }
-        provide { CaselessFs, FewLists(1) } { assert list_held("/box", DESK)?.len() == 1 }
+        provide { FewLists("/box/out", 0) } { assert find_sent("/box", LETTERS)?.item.id == LETTERS }
+        provide { FewLists("/box/out", 1) } { assert list_held("/box", DESK)?.len() == 1 }
+        provide { CaselessFs, FewLists("/box/out", 1) } { assert find_sent("/box", LETTERS)?.item.id == LETTERS }
+        provide { CaselessFs, FewLists("/box/out", 1) } { assert list_held("/box", DESK)?.len() == 1 }
     }
 }
 
@@ -406,6 +406,53 @@ test "an item that something in `pinned` hides stops a new permission, and never
                     } else {
                         check_shadow(how, reply, anew)?
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Fails to list the folder `path` the first time only.
+layer FailsFirstList(move path: str): std.sys.Fs needs { std.sys.Fs } {
+    let lists: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == path && lists.fetch_add(1, .Relaxed) == 0 { fail std.sys.io(.Other { code: 5 }, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "several items are found with one listing at most, and only by their exact IDs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        box_with_folder(.Out, LETTERS)?
+        put_text("/f", "x")?
+        let other = save_outgoing("/box", open_home("/box")?, "/f", DESK, "desk", .None)?.item.id
+        let ids = [LETTERS, other.clone(), LETTERS, REPLY, "../out/$LETTERS", std.text.ascii_upper_str(LETTERS)]
+        provide { FewLists("/box/out", 0) } { assert [e.item.id.clone() for e in find_all_sent("/box", ids)] == [LETTERS, other.clone()] }
+        provide { CaselessFs, FewLists("/box/out", 1) } {
+            assert [e.item.id.clone() for e in find_all_sent("/box", ids)] == [LETTERS, other.clone()]
+        }
+        // A listing that fails is not tried again for the next one, and finds nothing.
+        provide { CaselessFs, FailsFirstList("/box/out") } { assert find_all_sent("/box", ids).is_empty() }
+        respell(.Out, std.text.ascii_upper_str(LETTERS))?
+        provide { CaselessFs } { assert [e.item.id.clone() for e in find_all_sent("/box", ids)] == [other] }
+    }
+}
+
+test "a reply whose folder changes on the way is not confirmed" {
+    let asks: Vec<Vec<u8>> = [hello_as(DESK), line(Ask { op: "get", id: LETTERS }), line(Ask { op: "ack", id: LETTERS })]
+    for change in [Change.Nothing, .Respelled, .Linked, .Shadowed] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, CaselessFs } {
+            box_with_folder(.Out, LETTERS)?
+            // The sixth step reads the `ack`, after the greeting, the item and its content.
+            let script = new_script(asks, 5, change)
+            defer std.sync.Shared.release_mutex(move script)
+            let ended = converse_as(identity_of(KEY), script)?
+            assert said(script).contains("patch") && ended.is_none() == (change == .Nothing)
+            if change != .Nothing {
+                for dir in ["/box/out", "/box/pinned", "/box/elsewhere"] {
+                    assert !std.sys.Fs.exists("$dir/$LETTERS/receipt.json")? && !std.sys.Fs.exists("$dir/receipt.json")?
                 }
             }
         }

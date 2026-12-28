@@ -236,7 +236,7 @@ priv fn save_new_pairing(home: str, mine: Identity, card: Card, consent: Consent
             fail Problem { code: .Conflict, text: "${new.name} is already paired. Nothing was changed" }
         }
         // Saving and settling an item take the lock too, so nothing is added before the pairing is there.
-        if !are_exactly(list_held(home, new.id)?, held) {
+        if !are_exactly(review_held(home, new.id)?, held) {
             fail Problem { code: .Conflict, text: "what is held here for ${new.name} has changed. Nothing was paired" }
         }
         place_pairing(home, new)?
@@ -256,7 +256,7 @@ priv fn save_allowed(home: str, was: Pairing, to: Allowed, seen: [str])
             fail Problem { code: .Conflict, text: "what ${p.name} may do has changed meanwhile, and was left like that" }
         }
         if to.collect && !p.collect {
-            let replies = list_held(home, p.id)?.filter { i => i.reply_to.is_some() }
+            let replies = review_held(home, p.id)?.filter { i => i.reply_to.is_some() }
             if !are_exactly(replies, seen) {
                 fail Problem { code: .Conflict, text: "the replies held here for ${p.name} have changed. Nothing was changed" }
             }
@@ -479,7 +479,24 @@ priv fn held_for(home: str, id: str) -> u64
 /// readable again a device paired meanwhile could get the item.
 priv fn list_held(home: str, id: str) -> Vec<Item>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    sort_held(home, id)?.0
+}
+
+/// As `list_held`, before something is allowed because of it. The caller holds the lock. The process that saved a
+/// receipt may have died before it was flushed. A power cut could then take the receipt back, but not the
+/// permission, and the device would get what the user was never shown.
+priv fn review_held(home: str, id: str) -> Vec<Item>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let (held, settled) = sort_held(home, id)?
+    for dir in settled { sync_dir(dir)? }
+    held
+}
+
+/// The items for the device `id` that are not settled, and the folders of those that are.
+priv fn sort_held(home: str, id: str) -> (Vec<Item>, Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let out: Vec<Item> = []
+    let settled: Vec<str> = []
     // Those for another key are counted too, because pairing with that key would release them.
     for side in [Side.Out, .Pinned] {
         let found = list_entries(home, side)?
@@ -499,14 +516,15 @@ priv fn list_held(home: str, id: str) -> Vec<Item>
                 }
             }
             match item_state(home, e.item)? {
-                .Delivered => {}
+                .Delivered => settled.push(item_dir(home, side, e.item.id))
                 // A reply is offered until it is collected, whatever else its receipt says.
-                .Refused { .. } if e.item.reply_to.is_none() => {}
+                .Refused { .. } if e.item.reply_to.is_none() => settled.push(item_dir(home, side, e.item.id))
+                // Also what expired: once the clock is set back, the device could get it after all.
                 _ => out.push(e.item.clone())
             }
         }
     }
-    out
+    (out, settled)
 }
 
 // Asking

@@ -273,3 +273,16 @@ test "a full disk fails the item, keeps the conversation, and recovers" {
         assert inbox_names()? == "big.bin"
     }
 }
+
+test "a desk without a proved key is not handed a collected reply again either, and can confirm it again" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, CapturedConnection, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        seed_box()?
+        std.sys.Fs.write("/fix.patch", b"patch")?
+        let id = save_outgoing("/box", open_home("/box")?, "/fix.patch", DESK, "desk", .Some(ITEM))?.item.id
+        for ask in ["ack", "get", "ack", "list"] {
+            feed_hello()
+            std.sys.Stdio.Capture.feed_text(to_line(Ask { op: ask.clone(), id: id.clone() }))
+            assert session()? == if ask == "ack" { "ok" } else if ask == "get" { "refused" } else { "end" }
+        }
+    }
+}
