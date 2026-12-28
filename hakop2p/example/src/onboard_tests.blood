@@ -438,7 +438,7 @@ test "after a disk error the user is told to look, because the device may be pai
                     hako.Problem { text, .. } => text
                 }
             }
-            assert why.contains("may be paired now or not") && why.contains("$home/pairs") && why.contains("hako peer remove box")
+            assert why.contains("may be paired now or not") && why.contains("hako devices") && why.contains("hako peer remove box")
             // It is, and nothing tried again.
             assert hako.list_paired(home, mine)?.len() == 1
         }?

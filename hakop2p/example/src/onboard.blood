@@ -202,11 +202,11 @@ priv fn save_reviewed(home: str, mine: hako.Identity, card: hako.Card, terms: Te
         hako.pair_new(home, mine, card, consent, [i.id.clone() for i in held])?
     } catch {
         hako.Problem { code, text } if code == .Conflict => {
-            fail hako.Problem { code, text: "$text. Something here is not as it was shown, so nothing was paired. If accept says the same when you start again, an older pairing is in the way, and \"hako peer remove NAME\" ends it" }
+            fail hako.Problem { code, text: "$text. Something here is not as it was shown, so nothing was paired. If accept says the same when you start again, an older pairing is in the way. \"hako devices\" shows it, and \"hako peer remove NAME\" ends it" }
         }
         // The record may have been put in place before the disk failed.
         std.sys.IoError { kind, path } => fail hako.Problem {
-            text: "${hako.printable(path)}: ${hako.storage_reason(kind)}. ${terms.name} may be paired now or not. Do not just try again: see whether ${terms.name}.json is in $home/pairs. \"hako peer remove ${terms.name}\" ends the pairing",
+            text: "${hako.printable(path)}: ${hako.storage_reason(kind)}. ${terms.name} may be paired now or not. Do not just try again: look with \"hako devices\". \"hako peer remove ${terms.name}\" ends the pairing",
         }
         _ => ?
     }
