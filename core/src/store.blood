@@ -298,7 +298,7 @@ pub fn save_peer(home: str, peer: Peer) needs { std.sys.Fs } fails { std.sys.IoE
         fail Problem { code: .NotAllowed, text: "${peer.name} has not proved its ID, so it cannot be saved as p2p" }
     }
     std.sys.Fs.with_lock(lock_file(home), .Exclusive) { =>
-        check_taken(home, peer.name, peer.id, !has_record("$home/peers", peer.name)?)?
+        check_taken(home, peer.name, peer.id, is_new_record("$home/peers", peer.name)?)?
         write_record("$home/peers/${peer.name}.json", std.json.encode(peer))?
     }?
 }
@@ -321,6 +321,19 @@ priv fn check_taken(home: str, name: str, id: str, is_new: bool)
             fail Problem { code: .Conflict, text: "$name differs only in case from $other_name, which is already enrolled" }
         }
     }
+}
+
+/// Whether saving `name` in `dir` makes a new record. Fails if that would replace a file that is not one: a disk
+/// that ignores case also takes "box.JSON" for "box.json".
+priv fn is_new_record(dir: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if has_record(dir, name)? { return false }
+    if std.sys.Fs.exists("$dir/$name.json")? {
+        fail Problem {
+            code: .Conflict,
+            text: "$dir has a file whose name differs only in case from $name.json. Move it away first. Nothing was enrolled",
+        }
+    }
+    true
 }
 
 /// Forgets a device: how to reach it, and what it may ask for if it is paired.
@@ -560,9 +573,34 @@ pub fn save_reply(home: str, id: str, path: str) -> Entry
 
 // Reading items
 
+/// Reads one item by its ID. Finds only what `list_entries` lists, so that no item can be had that was never
+/// shown.
 pub fn load_entry(home: str, side: Side, id: str) -> Entry
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     if !is_id(id) { fail Problem { code: .NotFound, text: "there is no item ${printable(id)}" } }
+    if !is_listed(home, side, id)? { fail Problem { code: .NotFound, text: "there is no item ${short_id(id)}" } }
+    load_listed(home, side, id)?
+}
+
+/// Whether `list_entries` has the item `id`, readable or not: a real folder under exactly this spelling. Opening
+/// it would not tell on a disk that ignores case.
+priv fn is_listed(home: str, side: Side, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = try {
+        std.sys.Fs.stat(item_dir(home, side, id))?.kind
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return false
+        e => fail e
+    }
+    if !(kind is .Dir) { return false }
+    // Listing a long queue for each item is slow, so only where another spelling finds something too.
+    let other = std.text.ascii_upper_str(id)
+    if other == id || !std.sys.Fs.exists(item_dir(home, side, other))? { return true }
+    std.sys.Fs.list(side_dir(home, side))?.any { e => e.name == id }
+}
+
+/// As `load_entry`, for an ID that came from a listing.
+priv fn load_listed(home: str, side: Side, id: str) -> Entry
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let dir = item_dir(home, side, id)
     let record = read_record("$dir/$ORDINARY")?
     if side == .In && read_record("$dir/$FROM_PAIRED")? is .Some(paired) {
@@ -596,7 +634,7 @@ pub fn list_entries(home: str, side: Side) -> Listing needs { std.sys.Fs } fails
     for e in std.sys.Fs.list(side_dir(home, side))? {
         if !(e.kind is .Dir) || !is_id(e.name) { continue }
         try {
-            entries.push(load_entry(home, side, e.name)?)
+            entries.push(load_listed(home, side, e.name)?)
         } catch {
             Problem { text, .. } => damaged.push(Damaged { id: e.name.clone(), reason: text })
             std.sys.IoError { kind, .. } => damaged.push(Damaged { id: e.name.clone(), reason: kind.message() })
@@ -617,7 +655,7 @@ pub fn find_received(home: str, prefix: str) -> Entry needs { std.sys.Fs } fails
         fail Problem { code: .NotFound, text: "no received item starts with ${printable(prefix)}" }
     }
     if matches.len() > 1 { fail Problem { text: "more than one item starts with ${printable(prefix)}" } }
-    load_entry(home, .In, matches[0])?
+    load_listed(home, .In, matches[0])?
 }
 
 // What is known about an item this device sends

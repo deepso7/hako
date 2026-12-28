@@ -338,7 +338,7 @@ priv fn agreed_pairing(home: str, mine: Identity, card: Card, consent: Consent) 
 
 /// The part of `save_pairing` that needs the lock, which the caller holds.
 priv fn place_pairing(home: str, new: Pairing) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    check_taken(home, new.name, new.id, !has_record(pairing_dir(home), new.name)?)?
+    check_taken(home, new.name, new.id, is_new_record(pairing_dir(home), new.name)?)?
     for other in list_pairings(home)? {
         // This device may have changed its key since, but a key was never both its own and another's.
         if is_same(new.identity, other.mine) || is_same(new.mine, other.identity) {
