@@ -682,13 +682,15 @@ priv fn keep_waits(program: str, file: str, north: Device, south: Device)
     fails { std.sys.IoError, std.sys.Nonzero, Failed } {
     let (found, passive) = ("run --lan --listen /ip4/$NET.6/udp/4001/quic-v1 --every 300", "serve --listen /ip4/$NET.6/udp/4001/quic-v1")
     {
+        // Saved first, so that the first contact is the one that sends it.
+        queue(program, north, file, "south")?
         let n = start_with(program, north, "run --lan --every 300")?
         defer std.sys.IoChild.abort(move n)
-        queue(program, north, file, "south")?
         {
             let c = start_with(program, south, found)?
             defer std.sys.IoChild.abort(move c)
-            expect(gets(south, 1, 60)?, "the north knows where the south is")?
+            // Also once the north is done. Cutting this contact off would make it wait for the whole 300 seconds.
+            expect(gets(south, 1, 60)? && says(north, "in contact with south", 30), "the north knows where the south is")?
         }
         let failed = lines_with(north, "could not reach south")
         queue(program, north, file, "south")?
