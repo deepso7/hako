@@ -77,7 +77,9 @@ hako-paired pair box.card --name box --id ID --key KEY --allow send,collect
 
 `setup` prints the ID and key too. Do not copy them from the card, because `pair` is there to compare the two.
 
-If files or replies for that ID are already here, `pair` says how many and stops, because the device could get them once it is paired. Look at them with `hako`, and add `--held` with that number if it may have them.
+If files or replies for that ID are already here, `pair` says how many and stops, because the device could get them once it is paired. Look at them with `hako`, and add `--held` with that number if it may have them. It then pairs only if exactly the items that it counted are still the ones here. If one came or went at that moment, it changes nothing and fails.
+
+**`--held` says how many, not which.** If one item was delivered and another saved since you looked, the number is the same and the new one is released too. So look right before you run it, or use `accept`, where you agree to exactly the items that it lists. After a disk error the device may be paired or not. Run the same command again until it succeeds.
 
 On the box, and then on the desk:
 

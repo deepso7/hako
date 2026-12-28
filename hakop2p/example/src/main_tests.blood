@@ -39,7 +39,11 @@ priv fn finish(move c: std.sys.IoChild) needs { std.sys.Process } {
 /// Waits for the program to end by itself, and kills it after a minute and a half.
 priv fn run_paired(home: str, args: [str]) -> Ran
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    let c = spawn_paired(home, args)?
+    end_of(move spawn_paired(home, args)?)?
+}
+
+/// As `run_paired`, for a program that was started already.
+priv fn end_of(move c: std.sys.IoChild) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
     let _ = try c.wait_within(90_000_000_000)
     let out = std.sys.IoChild.close(move c)?
     let code: u64 = if out.status is .Code(n) { n.to_u64() } else { 999 }
@@ -190,6 +194,165 @@ test "pairing first says what is held for that ID, and releases it only when tol
             args.push("2")
             assert run_paired(desk.home, args)?.code == 0 && std.sys.Fs.list("${desk.home}/pairs")?.len() == 1
         }?
+    }
+}
+
+/// Opens `pipe` to write to it, once the program `c` has opened it to read.
+priv fn open_writer(mut c: std.sys.IoChild, pipe: str) -> std.os.Fd
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    for _ in 0..1_000 {
+        // Without waiting this fails for as long as nobody reads.
+        let opened = try std.os.open(pipe, std.os.O_WRONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0)
+        match move opened {
+            .Ok(fd) => return move fd
+            .Err(_) => if c.wait_within(20_000_000)?.is_some() { break }
+        }
+    }
+    fail std.sys.io(.BrokenPipe, "the program did not read its card")
+}
+
+/// Runs `pair` with the arguments `args`, and `then` after it counted what is held and before it saves. It reads the
+/// card in between, so the card is a pipe here that stays empty until `then` is done.
+priv fn pair_while(root: str, home: str, args: [str], then: () -> () fails E) -> Ran
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, E } {
+    let pipe = "$root/pipe"
+    assert std.sys.run_argvs([["/usr/bin/mkfifo", pipe.clone()]], 1)?[0].status is .Code(0)
+    defer { let _gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove(pipe) }
+    let with_pipe: Vec<str> = [args[0].clone(), pipe.clone()]
+    for a in args[2..] { with_pipe.push(a.clone()) }
+    let c = spawn_paired(home, with_pipe)?
+    {
+        errdefer finish(move c)
+        let card = open_writer(mut c, pipe)?
+        defer std.sys.Fs.close_quiet(move card)
+        then()?
+        std.sys.Fs.write_all(card, std.sys.Fs.read(args[1])?)?
+    }
+    end_of(move c)?
+}
+
+/// Keeps `count` files at the desk for the box, which is enrolled there too. Answers their IDs.
+priv fn keep_files(root: str, desk: Side, box: Side, count: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    enrol_box(desk, box)?
+    std.sys.Fs.write("$root/file", b"file")?
+    [hako.save(desk.home, "box", "$root/file")?.item.id.clone() for _ in 0..count]
+}
+
+test "a script that pairs again replaces what `pair` always did, and an old count stays good once all is settled" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box, other) = (set_up(root, "desk")?, set_up(root, "box")?, set_up(root, "other")?)
+            let args = pair_args("${box.home}.card", "box", box.id, box.key)
+            let one = keep_files(root, desk, box, 1)?
+            let peer = std.sys.Fs.read("${desk.home}/peers/box.json")?
+            for held in ["", "0", "2"] {
+                let tried = args.clone()
+                if !held.is_empty() { tried.push("--held"); tried.push(held.clone()) }
+                let r = run_paired(desk.home, tried)?
+                assert r.code == 1 && r.err.contains("1 unsettled items here are for the ID ${box.id}") && r.err.contains("how many, not which")
+                assert pairs_text(desk.home)? == ""
+            }
+            let agreed = args.clone()
+            agreed.push("--held")
+            agreed.push("1")
+            assert run_paired(desk.home, agreed)?.code == 0
+            let first = pairs_text(desk.home)?
+            assert first.contains(r#""accept":true,"collect":true"#)
+            assert run_paired(desk.home, agreed)?.code == 0 && pairs_text(desk.home)? == first
+            // The same command, long after its file arrived.
+            hako.save_receipt(desk.home, one[0], true, "")?
+            for held in ["1", "5"] {
+                agreed[agreed.len() - 1] = held.clone()
+                let r = run_paired(desk.home, agreed)?
+                assert r.code == 0 && r.out.starts_with("Paired box. It may send files here and may collect replies\n") && r.err.is_empty()
+                assert pairs_text(desk.home)? == first
+            }
+            // Without --allow it takes both back, and the enrolment stays.
+            assert run_paired(desk.home, args[0..8])?.code == 0 && pairs_text(desk.home)?.contains(r#""accept":false,"collect":false"#)
+            assert run_paired(desk.home, args)?.code == 0 && pairs_text(desk.home)? == first
+            assert std.sys.Fs.read("${desk.home}/peers/box.json")? == peer
+
+            // A new key of this device takes the place of its old one. One of the other device does not.
+            std.sys.Fs.remove("${desk.home}/minip2p.key")?
+            assert run_paired(desk.home, ["setup", "--upgrade-folder"])?.code == 0 && run_paired(desk.home, args)?.code == 0
+            let now = pairs_text(desk.home)?
+            assert now != first && hako.list_paired(desk.home, hakop2p_identity(desk.home)?)?.len() == 1
+            let card = std.text.from_utf8_lossy(std.sys.Fs.read("${box.home}.card")?).replace(box.key, other.key)
+            std.sys.Fs.write("$root/changed.card", std.bytes.of_str(card))?
+            let changed = run_paired(desk.home, pair_args("$root/changed.card", "box", box.id, other.key))?
+            assert changed.code == 1 && changed.err.contains("already paired with a different key") && pairs_text(desk.home)? == now
+        }?
+    }
+}
+
+test "pairing by a script releases only the very items that it counted" {
+    provide { std.sys.Host, std.os.Libc } {
+        for paired in [false, true] {
+            std.test.with_temp_dir("hakop2p") { root =>
+                let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+                let args = pair_args("${box.home}.card", "box", box.id, box.key)
+                if paired { assert run_paired(desk.home, args[0..8])?.code == 0 }
+                let before = pairs_text(desk.home)?
+
+                // Nothing was there, and then something is.
+                let kept: Vec<str> = []
+                let came = pair_while(root, desk.home, args) { kept.push(keep_files(root, desk, box, 1)?[0].clone()) }?
+                assert came.code == 1 && came.out.is_empty() && came.err.contains("what is held here for box has changed")
+                assert pairs_text(desk.home)? == before
+
+                // Another one takes its place, so that the number is the same.
+                args.push("--held")
+                args.push("1")
+                let swapped = pair_while(root, desk.home, args) {
+                    hako.save_receipt(desk.home, kept[0], true, "")?
+                    let _ = keep_files(root, desk, box, 1)?
+                }?
+                assert swapped.code == 1 && swapped.out.is_empty() && swapped.err.contains("what is held here for box has changed")
+                assert pairs_text(desk.home)? == before
+
+                // One that cannot be read may be for the box too.
+                let bad = "${desk.home}/out/33333333-3333-4333-8333-333333333333"
+                let damaged = pair_while(root, desk.home, args) {
+                    std.sys.Fs.make_dir_all(bad)?
+                    std.sys.Fs.write("$bad/item.json", b"damaged")?
+                }?
+                assert damaged.code == 1 && damaged.err.contains("cannot be read") && damaged.err.contains(bad)
+                assert pairs_text(desk.home)? == before
+                std.sys.Fs.remove_tree(bad)?
+
+                // Between two runs only the number is compared, as `--held` says.
+                let calm = pair_while(root, desk.home, args) {}?
+                assert calm.code == 0 && pairs_text(desk.home)?.contains(r#""accept":true,"collect":true"#)
+            }?
+        }
+    }
+}
+
+test "after a disk error a script is told to run again, and that settles it" {
+    provide { std.sys.Host } {
+        for paired in [false, true] {
+            std.test.with_temp_dir("hakop2p") { root =>
+                let home = "$root/desk"
+                let _ = hako.init_home(home, "desk")?
+                hako.upgrade_for_pairing(home)?
+                let mine = link_key("KeyOfThisDevice")
+                let card = read_code(sample("linux", "server", "files", SAMPLE_ID, SAMPLE_KEY, "box"))?.card
+                let consent = hako.Consent { name: "box", id: card.id.clone(), identity: card.identity.clone(), accept: true }
+                if paired { hako.pair(home, mine, card, hako.Consent { accept: false, ..consent.clone() })? }
+                let why = provide { PairsUnflushed } {
+                    try {
+                        save_again(home, mine, card, consent, [])?
+                        "it was saved"
+                    } catch {
+                        hako.Problem { text, .. } => text
+                    }
+                }
+                assert why.contains("may be paired like this now, or be as it was before") && why.contains("Run the same command again")
+                save_again(home, mine, card, consent, [])?
+                assert hako.list_paired(home, mine)?[0].accept
+            }?
+        }
     }
 }
 
