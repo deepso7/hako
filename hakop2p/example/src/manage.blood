@@ -32,13 +32,14 @@ priv fn list_all(home: str, mine: Option<hako.Identity>) -> hako.Devices
 priv fn change_device(home: str, device: hako.Device, name: str, to: hako.Allowed) -> u8
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, Terminal }
     fails { std.sys.IoError, hako.Problem } {
-    // Unlike `list_paired`, this goes on when another record cannot be read, and has those with an earlier key.
+    // Unlike `list_paired`, this goes on when another record cannot be read, and has those with an earlier key. Only
+    // the folders `pairs` and `peers` themselves have to be there and readable, also to take something away.
     let all = list_all(home, .None)?
     let found = find_managed(all, name)
     if found.is_none() {
         for r in all.unusable {
             if !r.paired || r.name != name { continue }
-            fail hako.Problem { code: .Damaged, text: "the pairing of $name cannot be used, so it allows nothing now: ${hako.printable(r.reason)}. \"hako-paired unpair $name\" ends it" }
+            fail hako.Problem { code: .Damaged, text: "the pairing of $name cannot be used now: ${hako.printable(r.reason)}. Nothing was changed, and what it allowed before counts again as soon as it can be read. Try again or repair it. \"hako-paired unpair $name\" ends it if it is damaged, but not if the disk fails to read it" }
         }
     }
     let was = pairing_of(found, name)?
@@ -65,8 +66,8 @@ priv fn change_device(home: str, device: hako.Device, name: str, to: hako.Allowe
     } else {
         save_change(home, was, to, [])?
     }
-    say("Changed $name. ${may_text(to.accept, to.collect)}")
-    std.sys.Stdio.write_out(who_text(was.id, was.identity.key))?
+    // It is saved now, so nothing from here on may fail, whether or not anybody still reads it.
+    say("Changed $name. ${may_text(to.accept, to.collect)}\n${who_text(was.id, was.identity.key).trim_end()}")
     if !to.accept && !to.collect {
         say("It is still paired: files that you save for it are sent, and replies from it are collected. \"hako-paired unpair $name\" ends that")
     } else if !gives {
@@ -139,8 +140,7 @@ priv fn unpair(home: str, name: str) -> u8
     let was: Option<hako.Pairing> = if find_managed(list_all(home, .None)?, name) is .Some(d) { d.paired.clone() } else { .None }
     end_managed(home, name, was)?
     if was is .Some(p) {
-        say("Ended the pairing with $name")
-        std.sys.Stdio.write_out(who_text(p.id, p.identity.key))?
+        say("Ended the pairing with $name\n${who_text(p.id, p.identity.key).trim_end()}")
     } else {
         say("Ended the pairing with $name, which could not be used, so nobody can tell its ID and key")
     }
