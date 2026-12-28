@@ -1,5 +1,26 @@
 namespace hakod
 
+/// The waits after runs that lasted so many seconds.
+priv fn waits(pace: Pace, runs: [u64]) -> Vec<u64> {
+    let (r, out) = (Restarts.new(pace), Vec.new<u64>())
+    for lasted in runs { out.push(r.after(pace, lasted * 1_000_000_000)) }
+    out
+}
+
+test "a start that keeps failing is tried less and less often, and never at once" {
+    let quick = Pace { every: 1, longest: 60 }
+    // Longer than `every`, and still no more than a failed start.
+    assert waits(quick, [2, 2, 2, 2, 2, 2, 2, 2]) == [1, 5, 5, 8, 16, 32, 60, 60]
+    // The pace alone would allow one each second.
+    assert waits(Pace { every: 1, longest: 1 }, [0, 0, 4]) == [1, 5, 5]
+    // One that ran and then crashed is started soon, and begins anew.
+    assert waits(quick, [0, 0, 0, 90, 0, 0]) == [1, 5, 5, 1, 2, 5]
+    let usual = Pace { every: 30, longest: 600 }
+    assert waits(usual, [0, 0, 0, 0, 0, 0, 40, 0]) == [30, 60, 120, 240, 480, 600, 30, 60]
+    // No failed start, but not long enough to call it well.
+    assert waits(usual, [10, 10]) == [30, 60]
+}
+
 /// What is told of a run that says `lines` and ends.
 priv fn told(mut t: Talk, lines: [str], failed_start: bool) -> Vec<str> {
     let out: Vec<str> = []

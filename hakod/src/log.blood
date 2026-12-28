@@ -1,23 +1,74 @@
 namespace hakod
 
-// What the daemon says goes through a channel, and one task writes it. So nothing else ever waits for
-// whoever reads the log.
+// What the daemon says waits in a list, and one task writes it. So nothing else ever waits for whoever reads the log.
 
-/// How many lines wait for a reader before new ones are left out.
+/// How many lines wait for a reader before old ones are left out.
 priv const MAX_WAITING: u64 = 1000
-/// How long the last lines may take. Nobody may be reading them any more.
-priv const LAST_LINES_NS: u64 = 1_000_000_000
 
-/// Never waits.
-priv fn say(log: std.sync.Channel<str>, line: str) { let _ = log.try_send(line.clone()) }
+/// The lines that nobody has read yet.
+pub struct Backlog {
+    priv lines: Vec<str>
+    priv left_out: u64
+    /// How much of that the reader was told.
+    priv told: u64
+    priv closed: bool
+}
 
-/// Writes the lines as they come, until the channel is closed.
-priv fn write_log(log: std.sync.Channel<str>) needs { std.sys.Stdio } {
+pub fn Backlog.new() -> Backlog { Backlog { lines: [], left_out: 0, told: 0, closed: false } }
+
+/// Answers whether there was nothing before. When it is full, an older copy of the same line makes room, or else the
+/// oldest line. The latest ones say how things are now, and lasting trouble may be said only once.
+pub fn Backlog.add(mut b: Backlog, line: str) -> bool {
+    if b.closed { return false }
+    let first = b.lines.is_empty()
+    if b.lines.len() >= MAX_WAITING {
+        let at: u64 = 0
+        for i in 0..b.lines.len() {
+            if b.lines[i] == line {
+                at = i
+                break
+            }
+        }
+        let _ = b.lines.try_remove(at)
+        b.left_out += 1
+    }
+    b.lines.push(line.clone())
+    first
+}
+
+/// The next line to write.
+pub fn Backlog.next(mut b: Backlog) -> Option<str> {
+    if b.left_out > b.told {
+        let count = b.left_out - b.told
+        b.told = b.left_out
+        return .Some("left out $count older lines, because nobody read the log")
+    }
+    b.lines.try_remove(0)
+}
+
+/// Never waits. `bell` rings when there is something to write again.
+priv fn say(log: Mutex<Backlog>, bell: std.sync.Semaphore, line: str) {
+    if log.with({ mut b => b.add(line) }) { bell.release(1) }
+}
+
+/// How many lines were left out so far, whoever said them. After it grew, nobody can rely on having said something.
+priv fn count_left_out(log: Mutex<Backlog>) -> u64 { log.with { mut b => b.left_out } }
+
+/// Takes one last line, or none if it is empty. Those that are waiting are still written.
+priv fn close_log(log: Mutex<Backlog>, bell: std.sync.Semaphore, last: str) {
+    log.with { mut b =>
+        if !last.is_empty() { let _ = b.add(last) }
+        b.closed = true
+    }
+    bell.release(1)
+}
+
+/// Writes the lines as they come, until the log is closed.
+priv fn write_log(log: Mutex<Backlog>, bell: std.sync.Semaphore) needs { std.sys.Stdio } {
     while true {
-        let line = try { log.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let was_full = log.len() + 1 >= MAX_WAITING
-        write_line(line)
-        if was_full { write_line("the log was not read for a while, so later lines may be missing") }
+        bell.acquire(1)
+        while log.with({ mut b => b.next() }) is .Some(line) { write_line(line) }
+        if log.with({ mut b => b.closed && b.lines.is_empty() }) { return }
     }
 }
 

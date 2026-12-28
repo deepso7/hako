@@ -1,0 +1,31 @@
+namespace hakod
+
+priv fn read_all(mut b: Backlog) -> Vec<str> {
+    let out: Vec<str> = []
+    while b.next() is .Some(line) { out.push(line) }
+    out
+}
+
+test "a full log keeps the latest lines and says how many it left out" {
+    let b = Backlog.new()
+    assert b.add("trouble") && !b.add("line 0")
+    for i in 1..MAX_WAITING + 10 { let _ = b.add("line $i") }
+    let _ = b.add("the last trouble")
+    let lines = read_all(mut b)
+    assert lines.len() == MAX_WAITING + 1 && lines[0] == "left out 12 older lines, because nobody read the log"
+    assert lines[1] == "line 11" && lines[MAX_WAITING] == "the last trouble"
+    // It is told once, and from then on nothing is missing.
+    assert b.add("next") && read_all(mut b) == ["next"]
+}
+
+test "a line that is said again and again pushes nothing else out" {
+    let b = Backlog.new()
+    let _ = b.add("trouble")
+    for i in 1..MAX_WAITING { let _ = b.add("line $i") }
+    let _ = b.add("line 7")
+    for _ in 0..5000 { let _ = b.add("still here") }
+    let lines = read_all(mut b)
+    // One copy of its own, which took the place of the oldest line.
+    assert lines.len() == MAX_WAITING + 1 && lines[1] == "line 1"
+    assert lines.filter({ l => l == "still here" }).len() == 1 && lines.filter({ l => l == "line 7" }).len() == 1
+}

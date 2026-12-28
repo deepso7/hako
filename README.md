@@ -87,11 +87,11 @@ build/hakod
 - **It stays in the terminal.** Stop it with Ctrl-C or `SIGTERM`. It does not install itself or start at login. Without `--lan` it does not listen for connections either, and only contacts devices you have enrolled.
 - **It syncs every 30 seconds,** or every `--every SECONDS`. While syncs keep failing, the wait doubles up to 10 minutes, or `--longest SECONDS`. One device that is off does not slow down the others while another one answers.
 - **One runs for each Hako folder.** A second one exits `1`. You can still use `hako` meanwhile.
-- **Stopping is quick and safe.** A transfer under way is cut short, and the next sync settles it. If something else holds it up, such as a disk that hangs, it exits after 10 seconds anyway.
+- **Stopping is quick and safe.** A transfer under way is cut short, and the next sync settles it. If something else holds it up, such as a disk that hangs, it exits within 10 seconds anyway.
 - **It logs a lasting problem once,** not on every try. It never mentions expired items: `hako` lists them, and `hako sync` still tells you once.
 - **It connects to local folders and over SSH only.** A device that another program enrolled over a connection of its own stays enrolled, and `hakod` logs once that it leaves the device to that program.
 - **It uses the `hako` program beside it** for a folder on this machine, or the one named by `--hako PATH`.
-- **A log that nobody reads holds nothing up.** `hakod` goes on syncing and still stops when asked. It keeps up to 1000 lines for a slow reader, and then leaves new ones out.
+- **A log that nobody reads holds nothing up.** `hakod` goes on syncing and still stops when asked. It keeps the latest 1000 lines for a slow reader, and says how many older ones it left out. After that it logs again what is still wrong with your enrolled devices.
 
 ### With paired devices too
 
@@ -104,7 +104,7 @@ hakod --lan
 - **It changes no setup.** It never makes a key, pairs a device or upgrades a folder. Until you have done that with `hako-paired`, the log says what is missing, and your enrolled devices are synced as usual.
 - **Devices find each other,** so there are no addresses to give. For that, everyone on the network can see this device's public key and address while `--lan` is on. Read [what that means](hakop2p/README.md#without-addresses) first, and leave `--lan` out where you do not want it.
 - **It picks the network by itself,** and has no `--listen` to change that. If this device is on several networks and you need to decide where its key and address are announced, run `hakod` without `--lan`, and beside it `hako-paired run --lan --listen ADDRESS`. An address looks [like these](hakop2p/README.md#leave-it-running).
-- **`hako-paired` runs as a program of its own,** because it links a native library. `hakod` starts it, puts what it says in the log after `lan: `, and starts it again if it ends, waiting longer each time up to `--longest`. A start that keeps failing in the same way is logged once. Trouble there does not hold up your enrolled devices. It is still your program with your rights, so this is no protection against a harmful one.
+- **`hako-paired` runs as a program of its own,** because it links a native library. `hakod` starts it, puts what it says in the log after `lan: `, and starts it again if it ends, waiting longer each time up to `--longest`. A start that keeps failing in the same way is logged once, and tried again after 5 seconds at the earliest. Trouble there does not hold up your enrolled devices. It is still your program with your rights, so this is no protection against a harmful one.
 - **They stop together.** `hako-paired` gets 8 seconds to stop before it is killed. If `hakod` itself is killed or crashes, `hako-paired` notices and stops too.
 - **Only one program can use this device's key.** If `hako-paired` is already running for this folder, `hakod` logs that and tries again later.
 - **It runs only the `hako-paired` beside it,** wherever you start `hakod` from, and never looks on your `PATH`. `--hako-paired` names another one by its absolute path. If there is none, `hakod --lan` exits `1`.

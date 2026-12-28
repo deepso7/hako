@@ -82,8 +82,9 @@ priv fn hang(home: str)
 }
 
 /// Saves its process ID in `HOME.lan-pid` and its arguments in `HOME.lan-args`. Then it says every line of
-/// `HOME.lan` after the first, and does what the first one tells: "fail" ends at once, "chat" talks without a pause, "deaf" ignores the end of its input, and anything
-/// else waits for that. A deaf one ends within half a minute, or as soon as `HOME.lan-pid` is gone.
+/// `HOME.lan` after the first, and does what the first one tells: "fail" ends at once, "chat" talks without a
+/// pause, "deaf" ignores the end of its input, and anything else waits for that. A deaf one ends within half a
+/// minute, or as soon as `HOME.lan-pid` is gone.
 priv fn pair_up(home: str, args: [str]) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.write("$home.lan-args", std.bytes.of_str(std.text.join(args.to_vec(), " ")))?
@@ -92,11 +93,14 @@ priv fn pair_up(home: str, args: [str]) -> u8
     let plan = if std.sys.Fs.exists("$home.lan")? { std.text.from_utf8_lossy(std.sys.Fs.read("$home.lan")?) } else { "" }
     let lines = plan.lines()
     let how = if lines.is_empty() { "" } else { lines[0].clone() }
-    for i in 1..std.num.max(lines.len(), 1) { std.sys.Stdio.write_out("${lines[i]}\n")? }
+    let text = ""
+    for i in 1..std.num.max(lines.len(), 1) { text.push("${lines[i]}\n") }
     if how == "fail" {
-        std.sys.Stdio.eprintln("no key here")
+        // At once, so that most of it is still unread when this ends.
+        std.sys.Stdio.write_out("${text}no key here\n")?
         return 1
     }
+    std.sys.Stdio.write_out(text)?
     std.sys.Stdio.write_out("paired and ready\n")?
     if how == "deaf" {
         for _ in 0..600 {
