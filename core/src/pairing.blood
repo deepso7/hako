@@ -490,7 +490,9 @@ priv fn list_held(home: str, id: str) -> Vec<Item>
         for e in found.entries {
             if e.item.to != id { continue }
             match item_state(home, e.item)? {
-                .Delivered | .Refused { .. } => {}
+                .Delivered => {}
+                // A reply is offered until it is collected, whatever else its receipt says.
+                .Refused { .. } if e.item.reply_to.is_none() => {}
                 _ => out.push(e.item.clone())
             }
         }

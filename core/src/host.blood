@@ -13,7 +13,8 @@ pub fn make_card(home: str, mine: Identity) -> Card needs { std.sys.Fs } fails {
 pub fn read_card(text: str) -> Card fails { Problem } { parse_card(text)? }
 
 /// How many items and replies for the device `id` are still here, and not known to be settled. The ID
-/// on a card is a claim, and a device paired under it could be handed them, so show this first.
+/// on a card is a claim, and a device paired under it could be handed them, so show this first. A refused
+/// file is settled, but a reply only once it was collected.
 ///
 /// Fails with `Damaged`, and names the item, if the record of any item kept to send or answer with cannot be
 /// read, also for a moment and also if it is for another device. It could be for this one, which would get it
@@ -96,7 +97,9 @@ pub fn change_allowed(home: str, was: Pairing, to: Allowed, replies: [str])
 ///
 /// Without `was` it removes only a record that is damaged or from a later version, or any in a folder that was
 /// not upgraded for pairing, where none counts. A good one is a `Conflict`: look at it first. One that the disk
-/// fails to read is `Damaged` and stays, with or without `was`, because it may be good.
+/// fails to read is `Damaged` and stays, with or without `was`, because it may be good. So does one longer than
+/// `MAX_RECORD`, which is never read and which trying again does not help: repair it, move it out of `pairs/`,
+/// or use `remove_peer`.
 ///
 /// Fails with `NotEnrolled` if there is none, and then none comes back after a power cut either. After a disk
 /// error call it again until it succeeds or says that. Contact under way ends as after `remove_peer`.

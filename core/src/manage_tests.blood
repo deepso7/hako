@@ -700,3 +700,57 @@ test "an end that was reported survives a power cut, even after a failed try, an
     }
     assert failures > 0
 }
+
+test "a reply that was refused still has to be seen, and a file that was refused does not" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let was = box_pairing()?
+        let plain = keep_reply()?
+        put_text("/f", "content")?
+        let pinned = save_copy("/desk", open_home("/desk")?, "/f", BOX, "box", .Some(REPLY), .Some(box_guest()))?.item.id
+        for id in [ITEM, plain.clone(), pinned.clone()] { save_receipt("/desk", id, false, "no")? }
+        // What the box is offered once it may collect.
+        let offered = [e.item.id.clone() for e in takeable("/desk", .Some(box_guest()))? if e.item.reply_to.is_some()]
+        assert offered == [plain.clone(), pinned.clone()]
+        assert [i.id.clone() for i in list_held("/desk", BOX)?] == offered && held_for("/desk", BOX)? == 2
+
+        let wrong: Vec<Vec<str>> = [[], [plain.clone()], [pinned.clone()], [plain.clone(), pinned.clone(), ITEM]]
+        for seen in wrong { assert change_seen(was, true, true, seen)? is .Some(.Conflict) }
+        assert change_seen(was, true, true, offered)?.is_none()
+
+        remove_peer("/desk", "box")?
+        for seen in wrong { assert new_code("box", seen)? is .Some(.Conflict) }
+        assert pairing_names("/desk")?.is_empty() && new_code("box", offered)?.is_none()
+
+        // Collected, they are settled.
+        for id in offered { save_receipt("/desk", id, true, "")? }
+        assert list_held("/desk", BOX)?.is_empty()
+    }
+}
+
+test "a pairing record that is too long to be read is only removed with the whole device" {
+    provide { std.sys.MemFs } {
+        let was = box_pairing()?
+        save_peer("/desk", known_as("box", BOX))?
+        let good = std.sys.Fs.read_text("/desk/pairs/box.json")?
+        let long = good.clone()
+        while long.len() <= MAX_RECORD { long.push(" ") }
+        put_text("/desk/pairs/box.json", long)?
+        for seen in [Option<Pairing>.None, .Some(was.clone())] {
+            assert end_code("box", seen)? is .Some(.Damaged)
+            assert std.sys.Fs.read_text("/desk/pairs/box.json")? == long
+        }
+        // Repaired, it is the one that was seen.
+        put_text("/desk/pairs/box.json", good)?
+        assert end_code("box", .Some(was.clone()))?.is_none() && find_code("box")?.is_none()
+
+        put_text("/desk/pairs/box.json", long)?
+        assert remove_code("box")?.is_none()
+        assert pairing_names("/desk")?.is_empty() && find_code("box")? is .Some(.NotEnrolled)
+
+        // As long as a record can be, it is read, and is known to be of no use.
+        let broken = "{"
+        while broken.len() < MAX_RECORD { broken.push(" ") }
+        put_text("/desk/pairs/box.json", broken)?
+        assert end_code("box", .None)?.is_none()
+    }
+}

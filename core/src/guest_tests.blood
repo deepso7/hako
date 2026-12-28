@@ -234,6 +234,17 @@ test "a paired desk speaks only for itself" {
     }
 }
 
+test "a refused reply is still handed over, so it still counts as held" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        paired_box(true, true)?
+        save_receipt("/box", REPLY, false, "no")?
+        assert held_for("/box", DESK)? == 1
+        assert say([line(Ask { op: "list" }), line(Ask { op: "get", id: REPLY })])? == "reply end item content"
+        let _ = say([line(Ask { op: "ack", id: REPLY })])?
+        assert held_for("/box", DESK)? == 0 && say([line(Ask { op: "list" })])? == "end"
+    }
+}
+
 test "a paired desk sees no local path and nothing that expired" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
         paired_box(true, true)?
