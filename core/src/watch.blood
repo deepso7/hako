@@ -1,0 +1,106 @@
+namespace hako
+
+// Tells a program what changed about the devices since it last asked.
+
+pub enum PresenceEvent {
+    /// The device is new to the subscriber, or was enrolled, paired or allowed something else, or what is known about
+    /// reaching it changed. That it was seen again is not told.
+    Changed { device: DeviceState }
+    /// It is neither enrolled nor paired any more under this name and ID.
+    Removed { name: str, id: str }
+}
+
+/// A subscription. Each has its own memory and writes nothing, so a slow one holds up nobody.
+pub struct PresenceWatch {
+    priv home: str
+    priv mine: Option<Identity>
+    priv told: Vec<DeviceState>
+    /// What could not be used when it last asked.
+    priv unusable: Vec<UnusableRecord>
+    priv unlisted: Vec<UnlistedFolder>
+}
+
+/// `mine` is as for `list_states`.
+pub fn PresenceWatch.new(home: str, mine: Option<Identity>) -> PresenceWatch {
+    PresenceWatch { home: home.clone(), mine: mine.clone(), told: [], unusable: [], unlisted: [] }
+}
+
+/// What is different since the last call, and the first time every device. Ask about once a second: it never waits.
+///
+/// A state that came and went between two calls is not told, and the latest one always is. A record that cannot be read, or
+/// a folder of records that cannot be listed, is no removal. Until that works again the device has a `RouteState` for that
+/// way with nothing known, and `device` has no such record: no key, place or permission from before is kept. After a failure
+/// nothing is forgotten, so ask again.
+pub fn PresenceWatch.poll(mut w: PresenceWatch) -> Vec<PresenceEvent>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let now = list_states(w.home, w.mine)?
+    let events: Vec<PresenceEvent> = []
+    let known: Vec<DeviceState> = []
+    for d in now.known { known.push(with_unreadable(d, w.told, now)) }
+    for old in w.told {
+        if known.any({ d => is_same_device(d, old) }) { continue }
+        let kept = with_unreadable(without_records(old), w.told, now)
+        if kept.enrolled.is_some() || kept.paired.is_some() {
+            known.push(kept)
+        } else {
+            events.push(.Removed { name: old.device.name.clone(), id: old.device.id.clone() })
+        }
+    }
+    for d in known { if !w.told.any({ old => is_same_device(d, old) && is_no_news(d, old) }) { events.push(.Changed(d.clone())) } }
+    w.told = known
+    w.unusable = now.unusable.clone()
+    w.unlisted = now.unlisted.clone()
+    events
+}
+
+/// The records that could not be used at the last `poll`.
+pub fn PresenceWatch.unusable(w: PresenceWatch) -> Vec<UnusableRecord> { w.unusable.clone() }
+
+/// The folders that could not be listed at the last `poll`. A device that was not told before may be missing then.
+pub fn PresenceWatch.unlisted(w: PresenceWatch) -> Vec<UnlistedFolder> { w.unlisted.clone() }
+
+priv fn is_same_device(a: DeviceState, b: DeviceState) -> bool { a.device.name == b.device.name && a.device.id == b.device.id }
+
+/// The device by its name and ID alone. Nothing else that a record once said is kept, as it may not be so any more.
+priv fn without_records(d: DeviceState) -> DeviceState {
+    DeviceState {
+        device: KnownDevice {
+            name: d.device.name.clone(), id: d.device.id.clone(), enrolled: .None, paired: .None, may_send: false, may_collect: false,
+        },
+    }
+}
+
+/// Adds each way that the device had and that may have a record still, which cannot be read or found now. Nothing is known
+/// about it.
+priv fn with_unreadable(d: DeviceState, told: [DeviceState], now: DeviceStates) -> DeviceState {
+    let out = d.clone()
+    for old in told {
+        if !is_same_device(d, old) { continue }
+        if old.paired.is_some() && out.paired.is_none() && may_be_there(now, d.device.name, true) { out.paired = .Some(RouteState {}) }
+        if old.enrolled.is_some() && out.enrolled.is_none() && may_be_there(now, d.device.name, false) { out.enrolled = .Some(RouteState {}) }
+    }
+    out
+}
+
+priv fn may_be_there(now: DeviceStates, name: str, paired: bool) -> bool {
+    now.unlisted.any({ f => f.paired == paired }) || now.unusable.any({ r => r.paired == paired && r.name == name })
+}
+
+priv fn is_no_news(a: DeviceState, b: DeviceState) -> bool {
+    let (x, y) = (a.device.clone(), b.device.clone())
+    live_of(a.enrolled) == live_of(b.enrolled) && live_of(a.paired) == live_of(b.paired) && x.standing == y.standing
+        && x.may_send == y.may_send && x.may_collect == y.may_collect && x.clashes == y.clashes && has_same_records(x, y)
+}
+
+priv fn live_of(r: Option<RouteState>) -> Option<Liveness> { if r is .Some(s) { .Some(s.live) } else { .None } }
+
+/// Whether both were read from the same records.
+priv fn has_same_records(a: KnownDevice, b: KnownDevice) -> bool {
+    let peers = if a.enrolled is .Some(p) && b.enrolled is .Some(q) { std.json.encode(p) == std.json.encode(q) } else {
+        a.enrolled.is_none() && b.enrolled.is_none()
+    }
+    let pairs = if a.paired is .Some(p) && b.paired is .Some(q) { std.json.encode(p) == std.json.encode(q) } else {
+        a.paired.is_none() && b.paired.is_none()
+    }
+    peers && pairs
+}

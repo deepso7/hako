@@ -3,6 +3,9 @@ namespace hako
 // `hako devices`. It contacts nobody, and shows what the programs that do found out. It knows no key of this device, so it
 // never says that a pairing counts.
 
+/// How often `--watch` looks for changes. Looking only reads small files.
+priv const LOOK_NS: u64 = 1_000_000_000
+
 priv fn devices(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Problem } {
     let all = list_states(home, .None)?
     let lines: Vec<str> = [self_text(all.mine)]
@@ -19,6 +22,72 @@ priv fn devices(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
 }
 
 priv fn is_bad(d: KnownDevice) -> bool { !d.clashes.is_empty() || (d.enrolled.is_some() && d.reach is .Invalid { .. }) }
+
+/// Tells every device, and then each one again when something about it changes. That nobody reads its output any more is
+/// the usual end of it, also right at the start, and no error. Trouble with the folder after the start is told once and
+/// does not end it.
+priv fn watch_devices(home: str) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let w = PresenceWatch.new(home, .None)
+    let lines: Vec<str> = [self_text(open_home(home)?)]
+    lines.append_move(move describe_events(w.poll()?))
+    let told: Vec<str> = []
+    while show(lines)? {
+        std.sys.Clock.sleep(std.time.nanos(LOOK_NS))
+        // Without this it would go on until the next change.
+        if !has_reader(1) { break }
+        lines = []
+        let trouble = missing_text(w.unlisted(), w.unusable())
+        try {
+            lines = describe_events(w.poll()?)
+        } catch {
+            Problem { text, .. } => trouble.push(text)
+            std.sys.IoError { kind, path } => trouble.push("${printable(path)}: ${storage_reason(kind)}")
+        }
+        for line in trouble { if !told.contains(line) { complain(line) } }
+        told = trouble
+    }
+    0
+}
+
+priv fn describe_events(events: Vec<PresenceEvent>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events {
+        match e {
+            .Changed(device) => out.append_move(move describe_device(device))
+            .Removed { name, id } => out.push("$name  ID $id  removed")
+        }
+    }
+    out
+}
+
+/// Answers false if nobody has the other end of standard output any more. Any other trouble with it fails.
+priv fn show(lines: [str]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if lines.is_empty() { return true }
+    try {
+        std.sys.Stdio.write_out("${std.text.join(lines.to_vec(), "\n")}\n")?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .BrokenPipe => false
+        e => fail e
+    }
+}
+
+/// Whether what is written to `fd` can still be read, as far as the system knows. Never waits. A file has no other end, so
+/// there it always can. Asks about writing only: that the other end of a socket will send nothing is no sign that it does
+/// not read, and some programs that start this one say so right away.
+priv fn has_reader(fd: i32) -> bool needs { std.sys.Poll } {
+    let ready: Vec<std.sys.PollEvent> = []
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(0))?
+        !ready.any { e => e.hangup || e.error }
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+}
 
 priv fn self_text(d: Device) -> str { "${d.name}  ID ${d.id}  this device" }
 
@@ -62,6 +131,9 @@ priv fn describe_device(state: DeviceState) -> Vec<str> {
         let counts = d.standing == .Unchecked || d.standing == .Current
         out.push("  ${given}it may ${both(counts && p.accept, "send files", counts && p.collect, "collect replies")} here")
     }
+    // Known from before to `--watch`, which does not repeat what the record said.
+    if d.enrolled.is_none() && state.enrolled.is_some() { out.push("  its enrolment cannot be read now; ${state_text(state.enrolled)}") }
+    if d.paired.is_none() && state.paired.is_some() { out.push("  its pairing cannot be read now; ${state_text(state.paired)}") }
     for c in d.clashes { out.push("  conflict: ${clash_text(c)}") }
     out
 }

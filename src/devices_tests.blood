@@ -152,3 +152,145 @@ test "a device is known to answer while a program keeps contact, and only its da
         }?
     }
 }
+
+/// Adds what the command says to `said`, until that has `what`. Answers false if it takes too long.
+priv fn hears(mut c: std.sys.IoChild, mut said: std.bytes.Bytes, what: str) -> bool needs { std.sys.Clock } {
+    let since = std.sys.Clock.now()
+    while std.sys.Clock.now() - since < 20_000_000_000 {
+        if std.text.from_utf8_lossy(said.view_of()).contains(what) { return true }
+        let n = try { c.read_stdout_within(mut said, 500_000_000)? } catch { std.sys.IoError { .. } => 1 }
+        if n == 0 { return false }
+    }
+    false
+}
+
+test "watching tells each change once" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let c = std.sys.spawn_io(hako_command(home, ["devices", "--watch"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let said = std.bytes.Bytes.new()
+            assert hears(mut c, mut said, "; presence unknown\n  this device may send files and collect replies\n")
+            {
+                let k = open_keeper(home, .None, 30, 600)
+                defer close_keeper(move k)
+                assert keeper_trouble(k).is_none()
+                for _ in 0..3 { assert run_hako(home, ["sync"], "")?.code == 0 }
+                assert hears(mut c, mut said, "; last reached ")
+            }
+            // Its evidence goes with it, and the date stays.
+            assert hears(mut c, mut said, "; presence unknown; last seen 20")
+            assert run_hako(home, ["peer", "remove", "box"], "")?.code == 0
+            assert hears(mut c, mut said, "  removed\n")
+            let text = std.text.from_utf8_lossy(said.view_of())
+            assert text.starts_with("desk  ID ") && text.split("; last reached ").len() == 2 && text.split("  removed\n").len() == 2
+        }?
+    }
+}
+
+/// Watches with its output going to `reader`, after `wait`. Answers the exit code, and then what it complained about.
+priv fn watched_by(root: str, wait: str, reader: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let cmd = std.sys.command("sh")
+    let script = "{ $wait; \"$$0\" devices --watch 2>\"$$1/err\"; echo $$? >\"$$1/code\"; } | $reader"
+    for a in ["-c", script, program(), root.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["HAKO_HOME=$root/desk", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"])
+    std.sys.timeout(mut cmd, 20_000_000_000)
+    let _ = std.sys.Process.run(cmd)?
+    "${std.sys.Fs.read_text("$root/code")?.trim()}${std.sys.Fs.read_text("$root/err")?}"
+}
+
+test "the other end of a socket still reads when it will send nothing more" {
+    provide { std.sys.Host } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let ours = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+        defer std.sys.Net.close_quiet(move ours)
+        let theirs = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move theirs)
+        assert has_reader(ours.borrow().raw_fd())
+        // As Bun does right away with the output of a program that it starts.
+        std.sys.Net.shutdown_write(theirs)?
+        for _ in 0..100 { assert has_reader(ours.borrow().raw_fd()) }
+        std.sys.Fs.write_all(ours, b"still read")?
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_some(theirs, mut got)? == 10 && has_reader(ours.borrow().raw_fd())
+    }
+}
+
+test "watching ends well when its reader goes, whenever that is, and not when its output fails" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            for _ in 0..5 {
+                // Gone before it starts, and gone at the first line.
+                assert watched_by(root, "sleep 0.05", ":")? == "0"
+                assert watched_by(root, ":", "head -n 1")? == "0"
+            }
+            // Nothing changes, so no write tells that the reader is gone.
+            assert watched_by(root, ":", "{ head -n 3; sleep 0.2; }")? == "0"
+            if std.sys.Fs.exists("/dev/full")? {
+                let full = std.sys.command("sh")
+                for a in ["-c", "\"$$0\" devices --watch >/dev/full", program()] { std.sys.arg(mut full, a) }
+                full.env = .Some(["HAKO_HOME=$root/desk"])
+                std.sys.timeout(mut full, 20_000_000_000)
+                let failed = try {
+                    let _ = std.sys.Process.run(full)?
+                    ""
+                } catch {
+                    std.sys.Nonzero { output } => std.text.from_utf8_lossy(output.stderr)
+                    _ => ?
+                }
+                assert failed.starts_with("hako: ") && failed.lines().len() == 1
+            }
+        }?
+    }
+}
+
+test "watching goes on when the folder cannot be read" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let home = "$root/desk"
+            let c = std.sys.spawn_io(hako_command(home, ["devices", "--watch"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let said = std.bytes.Bytes.new()
+            assert hears(mut c, mut said, "; presence unknown\n")
+            std.sys.Fs.rename("$home/device.json", "$home/away")?
+            let err = std.bytes.Bytes.new()
+            assert c.read_stderr_within(mut err, 20_000_000_000)? > 0 && c.wait_within(2_500_000_000)?.is_none()
+            std.sys.Fs.rename("$home/away", "$home/device.json")?
+            assert run_hako(home, ["peer", "remove", "box"], "")?.code == 0
+            assert hears(mut c, mut said, "  removed\n")
+            // Told once.
+            let _ = try c.read_stderr_within(mut err, 100_000_000)
+            assert std.text.from_utf8_lossy(err.view_of()).lines().len() == 1
+        }?
+        assert run_hako("/nowhere", ["devices", "--watch"], "")?.code == 1
+    }
+}
+
+test "watching claims nothing about a device while its records cannot be listed, and does not call it removed" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let c = std.sys.spawn_io(hako_command(home, ["devices", "--watch"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let said = std.bytes.Bytes.new()
+            assert hears(mut c, mut said, "; presence unknown\n  this device may send files and collect replies\n")
+            std.sys.Fs.rename("$home/peers", "$home/away")?
+            assert hears(mut c, mut said, "\n  its enrolment cannot be read now; presence unknown\n")
+            let err = std.bytes.Bytes.new()
+            assert c.read_stderr_within(mut err, 20_000_000_000)? > 0
+            assert std.text.from_utf8_lossy(err.view_of()).starts_with("hako: cannot list the enrolments, so devices may be missing: ")
+            std.sys.Fs.rename("$home/away", "$home/peers")?
+            // Told again in full, with what its record allows.
+            let whole = std.bytes.Bytes.new()
+            assert hears(mut c, mut whole, "  this device may send files and collect replies\n")
+            assert !std.text.from_utf8_lossy(said.view_of()).contains("removed") && !std.text.from_utf8_lossy(whole.view_of()).contains("removed")
+        }?
+    }
+}
