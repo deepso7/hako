@@ -927,10 +927,11 @@ test "a program works as always when another one keeps contact already, and what
 test "a warning at the start that nobody reads keeps no program from stopping" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakop2p") { root =>
-            let (desk, _box) = two_paired(root)?
+            let (desk, box) = two_paired(root)?
             // Without this there is nothing to warn of.
             let other = hako.open_keeper(desk.home, .Some(link_key(desk.key)), 300, 600)
             defer hako.close_keeper(move other)
+            assert hako.keeper_trouble(other).is_none()
             let log = "$root/log"
             let make = std.sys.command("mkfifo")
             std.sys.arg(mut make, log)
@@ -948,10 +949,20 @@ test "a warning at the start that nobody reads keeps no program from stopping" {
                 cmd.env = .Some(["HAKO_HOME=${desk.home}"])
                 let a = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
                 defer std.sys.IoChild.abort(move a)
-                if !both { assert route_of(mut a).starts_with("/ip4/127.0.0.1/udp/") }
+                if !both {
+                    // It has said where it is, and answers callers only after the warning. So as long as that is stuck, a
+                    // paired device that calls gets no answer.
+                    let at = route_of(mut a)
+                    assert at.starts_with("/ip4/127.0.0.1/udp/")
+                    let unanswered = run_paired(box.home, send_args("sync", "desk", at))?
+                    assert unanswered.code == 3 && unanswered.err.contains("could not reach desk (")
+                }
                 assert a.wait_within(2 * SECOND)?.is_none()
+                let since = std.sys.Clock.now()
                 a.close_stdin()
                 assert a.wait_within(15 * SECOND)? is .Some(.Code(0))
+                // Something still held it up, or it would have stopped at once.
+                assert std.sys.Clock.now() - since > 5 * SECOND
             }
         }?
     }

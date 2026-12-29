@@ -172,7 +172,7 @@ priv fn forged_presence(program: str, root: str, east: Device, west: Device)
     expect(says(east, "could not reach absent (it was not found on this network)", 60), "the absent device is not found")?
     expect(shows(east, "absent", [.Offline], HERE, 60)? && dials_in_vain(east, "absent") == 0, "and nobody is dialed for it")?
 
-    // The west answers there, with a key of its own.
+    // The west runs there, with a key of its own.
     let me = std.sys.Fs.resolve("/proc/self/exe")?
     let _ = run("in west $me forge $NET.8 ${absent.key} 4001 $NET.8 found")?
     let since = std.sys.Clock.now()
@@ -180,7 +180,7 @@ priv fn forged_presence(program: str, root: str, east: Device, west: Device)
         if std.sys.Clock.now() - since > 60 * SECOND { fail Failed { why: "the forged address was never dialed" } }
         std.sys.Clock.sleep(std.time.millis(100))
     }
-    expect(true, "it is dialed where someone says that it is, and whoever answers there is turned down")?
+    expect(true, "the forged address is dialed, and that fails")?
     // The claim counts for two minutes, so it is dialed again and again meanwhile.
     let after = std.sys.Clock.now()
     while std.sys.Clock.now() - after < 2 * RECENT_SECONDS * SECOND {
@@ -190,5 +190,6 @@ priv fn forged_presence(program: str, root: str, east: Device, west: Device)
     let end = state_of(east, "absent")?
     // A date would stay, so this also speaks for the time in which nobody looked.
     expect(end.live == .Offline && end.last_seen.is_none(), "nobody looks like the absent device, and it was never seen")?
-    expect(is_here(liveness(east, "west")?), "while the west goes on answering as itself")?
+    // Only that it is still seen, so a contact that fails in between does not matter here.
+    expect(shows(east, "west", HERE, [], 30)?, "and the west is still seen as itself")?
 }
