@@ -75,9 +75,21 @@ priv fn change_device(home: str, device: hako.Device, name: str, to: hako.Allowe
         seen = replies.clone()
     }
     // Outside of the above, because after a disk error nobody should be told to go on at once.
-    save_change(home, was, to, seen)?
+    try {
+        save_change(home, was, to, seen)?
+    } catch {
+        // It can be there although it failed, so this matters then too.
+        hako.Problem { code, text } if gives => {
+            let now = own_changes(home, device, was)
+            fail hako.Problem { code, text: if now.is_empty() { text } else { "$text\n$now" } }
+        }
+        _ => ?
+    }
+    // Taking away does not depend on the key or ID of this device, so nothing is said about them then.
+    if gives { check_saved_for(home, device, was, to)? }
     // It is saved now, so nothing from here on may fail, whether or not anybody still reads it.
     say("Changed $name. ${may_text(to.accept, to.collect)}\n${who_text(was.id, was.identity.key).trim_end()}")
+    if gives { say("This device is ${device.name}:\n${who_text(device.id, was.mine.key).trim_end()}") }
     if !to.accept && !to.collect {
         say("It is still paired: files that you save for it are sent, and replies from it are collected. \"hako-paired unpair $name\" ends that")
     } else if !gives {
@@ -89,7 +101,7 @@ priv fn change_device(home: str, device: hako.Device, name: str, to: hako.Allowe
 
 /// Whoever wants to take something away must not think that it is gone because they also asked for more.
 priv fn tell_whole(was: hako.Pairing) needs { std.sys.Stdio } {
-    complain("this would take something away and allow something else, which is done whole or not at all. If taking away is urgent, and \"hako devices\" still shows ${was.name} with ID ${was.id} and key ${was.identity.key}, use \"hako-paired change ${was.name} --allow nothing\" first")
+    complain("this would take something away and allow something else, which is done whole or not at all. If taking away is urgent, and \"hako devices\" still shows ${same_pairing(was)}, use \"hako-paired change ${was.name} --allow nothing\" first")
 }
 
 /// Checks and asks all that has to be before more is allowed. Answers the pairing that it is for and the replies that the
@@ -103,7 +115,7 @@ priv fn ask_to_widen(home: str, device: hako.Device, name: str, to: hako.Allowed
     let seen: Vec<str> = []
     if to.collect && !was.collect {
         let replies = hako.held_items(home, was.id)?.filter { i => i.reply_to.is_some() }
-        if !replies.is_empty() && !agrees(home, was, to, replies)? { return .None }
+        if !replies.is_empty() && !agrees(home, device, mine, was, to, replies)? { return .None }
         for r in replies { seen.push(r.id.clone()) }
     }
     if hakop2p.identity_at(key_path(home))?.key != mine.key || hako.open_home(home)?.id != device.id {
@@ -113,6 +125,50 @@ priv fn ask_to_widen(home: str, device: hako.Device, name: str, to: hako.Allowed
     // once more, under the lock.
     let _ = find_to_widen(home, mine, name)?
     .Some((was, seen))
+}
+
+/// How this device differs from the one that was allowing something, or "" if it does not. `was` has the key that it had
+/// then. Says nothing about whether anything was saved, or which pairing is there now: another program may have paired
+/// the same device again for the new key.
+priv fn own_changes(home: str, device: hako.Device, was: hako.Pairing) -> str needs { minip2p.Native, std.sys.Fs } {
+    let out: Vec<str> = []
+    let unsure = "so nobody can tell whether the pairing that this command was about is for the key that this device has now"
+    try {
+        let key = hakop2p.identity_at(key_path(home))?.key.clone()
+        if key != was.mine.key {
+            out.push("This device has another key now: $key. The pairing that this command was about is for the old one, ${was.mine.key}. As long as that pairing is there, it counts only for a program that still runs with the old key. Another one may be there instead by now.")
+        }
+    } catch {
+        hako.Problem { text, .. } => out.push("The key of this device cannot be read now: $text, $unsure.")
+        std.sys.IoError { kind, .. } => out.push("The key of this device cannot be read now: ${hako.storage_reason(kind)}, $unsure.")
+    }
+    try {
+        let id = hako.open_home(home)?.id.clone()
+        if id != device.id { out.push("This device has another ID now: $id. ${was.name} may still know it by the old one, and then has to pair with it anew.") }
+    } catch {
+        hako.Problem { text, .. } => out.push("The ID of this device cannot be read now: $text.")
+        std.sys.IoError { kind, .. } => out.push("The ID of this device cannot be read now: ${hako.storage_reason(kind)}.")
+    }
+    std.text.join(out, " ")
+}
+
+/// What "hako devices" has to show for `was` to be the pairing that is there. The same device can be paired again for
+/// another key of this one, so its own ID and key are not enough.
+priv fn same_pairing(was: hako.Pairing) -> str {
+    "${was.name} with ID ${was.id}, paired by its key ${was.identity.key} and with this device's key ${was.mine.key}"
+}
+
+/// Fails if this device has another key or ID than when it allowed more, or if that cannot be told, although it is saved. The library does not
+/// compare them while it saves. Never undoes the change, because another program may have made one of its own since.
+priv fn check_saved_for(home: str, device: hako.Device, was: hako.Pairing, to: hako.Allowed)
+    needs { minip2p.Native, std.sys.Fs } fails { hako.Problem } {
+    let now = own_changes(home, device, was)
+    if now.is_empty() { return }
+    let name = was.name.clone()
+    fail hako.Problem {
+        code: .Conflict,
+        text: "the change was saved, but this device may not be the one any more that it was saved for. It said about $name: ${may_text(to.accept, to.collect)}.\nIt was for this device, ${device.name}, with ID ${device.id} and key ${was.mine.key}, and for $name with ID ${was.id} and key ${was.identity.key}.\n$now\nWhat is there now can differ from what this command saved, because another program may have changed it or paired again since, so nothing was undone. Do not just repeat the command, and first look at \"hako devices\".\nCompare both IDs and both keys. It is the pairing that this command changed only if it shows ${same_pairing(was)}. The first line there has the ID of this device, which was ${device.id}. If only that is new, it still is that pairing.\nIf it is, and you do not want it, \"hako-paired change $name --allow nothing\" or \"hako-paired unpair $name\" takes it away, without the key of this device. Both go by the name, so if $name has another ID or either key is another one, they would change or end another pairing.\nA program that still runs with an old key has to be stopped. If there is no pairing for the key that this device has now, both sides have to pair again",
+    }
 }
 
 /// Fails if nothing that the device may do here counts now.
@@ -145,7 +201,7 @@ priv fn tell_doubt(home: str, name: str) needs { minip2p.Native, std.sys.Fs, std
 }
 
 /// Shows the replies that the device could collect at once, and asks.
-priv fn agrees(home: str, p: hako.Pairing, to: hako.Allowed, replies: [hako.Item]) -> bool
+priv fn agrees(home: str, device: hako.Device, mine: hako.Identity, p: hako.Pairing, to: hako.Allowed, replies: [hako.Item]) -> bool
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, Terminal }
     fails { std.sys.IoError, hako.Problem } {
     if replies.len() > MAX_SHOWN {
@@ -153,7 +209,7 @@ priv fn agrees(home: str, p: hako.Pairing, to: hako.Allowed, replies: [hako.Item
     }
     need_terminal("letting ${p.name} collect the ${replies.len()} replies that are kept for it")?
     defer drop_input()
-    let shown = "${p.name} is paired as\n${who_text(p.id, p.identity.key)}These replies are kept here for it, and it could collect them at once:\n"
+    let shown = "This device is ${device.name}:\n${who_text(device.id, mine.key)}${p.name} is paired as\n${who_text(p.id, p.identity.key)}These replies are kept here for it, and it could collect them at once:\n"
     for r in replies { shown.push(kept_text(home, r)?) }
     shown.push("${may_text(to.accept, to.collect)}.\n")
     confirm(shown, "let it have them")?
@@ -163,7 +219,7 @@ priv fn agrees(home: str, p: hako.Pairing, to: hako.Allowed, replies: [hako.Item
 /// stand for another device by the time that the same one is given again. Without `was` there was nothing to read.
 priv fn look_before_retry(name: str, was: Option<hako.Pairing>) -> str {
     let who = if was is .Some(p) {
-        "This was about the device with ID ${p.id} and key ${p.identity.key}. Any other one is not meant."
+        "This was about the device with ID ${p.id} and key ${p.identity.key}. Any other one is not meant. The pairing that it was about is with this device's key ${p.mine.key}, and one with another key is not meant either."
     } else {
         "No pairing of $name could be read before, so its ID and key are not known here."
     }
