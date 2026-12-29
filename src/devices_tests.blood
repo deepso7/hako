@@ -288,10 +288,24 @@ test "watching tells which way to a device cannot be read, and never that it was
             assert next_words(mut c, "files and collect replies here\n").contains("KeyOfBox")
 
             std.sys.Fs.rename("$home/peers", "$home/away")?
-            let unenrolled = next_words(mut c, "  its enrolment cannot be read now; presence unknown\n")
-            assert unenrolled.contains("  what this device may do is not known without its enrolment\n")
+            let unenrolled = next_words(mut c, "  what this device may do is not known\n")
+            assert unenrolled.contains("  its enrolment cannot be read now; presence unknown\n")
             assert unenrolled.contains("KeyOfBox") && !unenrolled.contains("it is, this device may") && !unenrolled.contains("removed")
             std.sys.Fs.rename("$home/away", "$home/peers")?
+            assert next_words(mut c, "files and collect replies here\n").contains("  this device may only send files\n")
+
+            // One that starts now never saw the enrolment. It cannot tell either.
+            std.sys.Fs.rename("$home/peers", "$home/away")?
+            let late = std.sys.spawn_io(hako_command(home, ["devices", "--watch"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move late)
+            let first = next_words(mut late, "  what this device may do is not known\n")
+            assert first.contains("KeyOfBox") && !first.contains("it is, this device may") && !first.contains("its enrolment")
+            // It looks once a second, so it could miss this if it were over sooner.
+            assert next_words(mut c, "  what this device may do is not known\n") != ""
+            // The list by itself says what a program would do now.
+            assert run_hako(home, ["devices"], "")?.out.contains("  if it is, this device may send files and collect replies\n")
+            std.sys.Fs.rename("$home/away", "$home/peers")?
+            assert next_words(mut late, "files and collect replies here\n").contains("  this device may only send files\n")
             assert next_words(mut c, "files and collect replies here\n").contains("  this device may only send files\n")
 
             // Another device has the name after the pairings and enrolments were away.

@@ -9,7 +9,9 @@ priv const LOOK_NS: u64 = 1_000_000_000
 priv fn devices(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Problem } {
     let all = list_states(home, .None)?
     let lines: Vec<str> = [self_text(all.mine)]
-    for d in all.known { lines.append_move(move describe_device(d)) }
+    for d in all.known {
+        lines.append_move(move describe_device(WatchedDevice { device: d.device.clone(), enrolled: d.enrolled, paired: d.paired }))
+    }
     // The list is all that this command does, so unlike `say` it fails if it cannot be printed.
     try {
         std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n")?
@@ -104,7 +106,7 @@ priv fn missing_text(unlisted: [UnlistedFolder], unusable: [UnusableRecord]) -> 
     out
 }
 
-priv fn describe_device(state: DeviceState) -> Vec<str> {
+priv fn describe_device(state: WatchedDevice) -> Vec<str> {
     let d = state.device
     let out: Vec<str> = ["${d.name}  ID ${d.id}"]
     let mine = "this device may ${both(d.may_send, "send files", d.may_collect, "collect replies")}"
@@ -122,7 +124,7 @@ priv fn describe_device(state: DeviceState) -> Vec<str> {
             }
             .Invalid(reason) => {
                 out.push("$place; cannot be used: ${printable(reason)}")
-                if d.paired.is_none() { out.push("  $mine") }
+                if d.paired.is_none() && !state.rights_unknown { out.push("  $mine") }
             }
         }
     }
@@ -130,18 +132,15 @@ priv fn describe_device(state: DeviceState) -> Vec<str> {
         out.push("  paired by its ${p.identity.transport} key ${p.identity.key}; ${state_text(state.paired)}")
         out.push("  paired with this device's key ${p.mine.key}; ${standing_text(d.standing)}")
         let given = if d.standing == .Unchecked { "if it is, " } else { "" }
-        if d.enrolled.is_none() && state.enrolled.is_some() {
-            // Not the same as "may not": nobody can read what the enrolment says about that.
-            out.push("  what this device may do is not known without its enrolment")
-        } else if d.enrolled.is_none() || d.reach is .Invalid { .. } {
-            out.push("  $given$mine")
-        }
+        if (d.enrolled.is_none() || d.reach is .Invalid { .. }) && !state.rights_unknown { out.push("  $given$mine") }
         let counts = d.standing == .Unchecked || d.standing == .Current
         out.push("  ${given}it may ${both(counts && p.accept, "send files", counts && p.collect, "collect replies")} here")
     }
     // Known from before to `--watch`, which does not repeat what the record said.
     if d.enrolled.is_none() && state.enrolled.is_some() { out.push("  its enrolment cannot be read now; ${state_text(state.enrolled)}") }
     if d.paired.is_none() && state.paired.is_some() { out.push("  its pairing cannot be read now; ${state_text(state.paired)}") }
+    // Not the same as "may not".
+    if state.rights_unknown { out.push("  what this device may do is not known") }
     for c in d.clashes { out.push("  conflict: ${clash_text(c)}") }
     out
 }
