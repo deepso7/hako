@@ -345,11 +345,11 @@ test "a key or ID that changes while a pairing is saved is told, and what anothe
             // `accept` looks at the key once more before it saves, and `pair` when it starts. After saving, both look again.
             for (path, nth, what, said) in [
                 ("lock", 1u64, "", ""),
-                ("lock", 1, "new key", "for a key that this device had before"),
+                ("lock", 1, "new key", "for the key that this device had when it began, and the key has changed since"),
                 ("lock", 1, "new ID", if scripted { "the ID of this device has changed" } else { "this folder is not the one that was shown" }),
                 ("minip2p.key", 2, "new ID", "the ID of this device has changed"),
                 ("lock", 1, "no key", "cannot be read now: there is no key"),
-                ("minip2p.key", 2, "new key, other pairing", "for a key that this device had before"),
+                ("minip2p.key", 2, "new key, other pairing", "for the key that this device had when it began, and the key has changed since"),
                 ("minip2p.key", 2, "other pairing", ""),
             ] {
                 std.test.with_temp_dir("hakop2p") { root =>
@@ -370,13 +370,15 @@ test "a key or ID that changes while a pairing is saved is told, and what anothe
                         assert went.contains(said) && !is_there("${desk.home}/pairs/box.json")
                         return
                     }
-                    if said.is_empty() { assert went.is_empty() } else { assert went.contains("box was saved, but") && went.contains(said) }
+                    if said.is_empty() { assert went.is_empty() } else { assert went.contains("this command saved box") && went.contains(said) }
                     assert !went.contains("peer remove") && (said.is_empty() || went.contains("Nothing was taken back"))
                     if went.contains("old key") {
-                        // First to look, then to decide, and what the replacement allows has to be said anew.
-                        let steps = went.split("\"hako devices\"")
-                        assert steps.len() == 2 && !steps[0].contains("hako-paired pair") && steps[1].contains("kept with \"hako\"")
-                        assert steps[1].contains("Only if you still want it") && steps[1].contains("in place of this one") && steps[1].contains("--allow")
+                        // It is true too if another program has replaced the pairing, as in one of these cases.
+                        assert went.contains("may have replaced or ended that pairing by now. If not, a program")
+                        // First to look at both keys, and only then to decide.
+                        let steps = went.split("\"hako-paired pair\"")
+                        assert steps.len() == 2 && steps[0].contains("\"hako devices\" at both keys") && steps[0].contains("that of box")
+                        assert steps[0].contains("Only if the pairing there is not the one you want") && steps[1].contains("--allow")
                     }
                     let now = std.text.from_utf8_lossy(std.sys.Fs.read("${desk.home}/pairs/box.json")?)
                     if what.contains("other pairing") { assert now == theirs } else { assert now.contains(desk.key) && now.contains(r#""accept":true"#) }
@@ -403,7 +405,7 @@ test "a program that runs with the old key goes on using a pairing that was save
             std.sys.Fs.write("$root/file", b"file")?
             while_serving(desk.home) { at =>
                 let send = ["send", "$root/file", "--to", "desk", "--at", at.clone(), "--listen", LOOPBACK]
-                assert pair_meanwhile(desk, box, false, "${desk.home}/lock", 1, "new key")?.contains("can go on using the pairing")
+                assert pair_meanwhile(desk, box, false, "${desk.home}/lock", 1, "new key")?.contains("can go on using it")
                 assert run_paired(box.home, send)?.out.contains("Delivered file") && count(desk.home, .In)? == 1
                 // What the message says to do.
                 assert run_paired(desk.home, pair_args("${box.home}.card", "box", box.id, box.key))?.code == 0

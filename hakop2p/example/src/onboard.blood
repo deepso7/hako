@@ -146,24 +146,25 @@ priv fn pair_confirmed(home: str, mine: hako.Identity, card: hako.Card, terms: T
 /// Whether this device still has the key and ID that `name` was just paired with. The library does not compare them
 /// while it saves, so both may have changed until then, and still may after this.
 ///
-/// Only tells, and never undoes the pairing: another program may have saved it anew by now. It also still counts for a
-/// program that was started with the old key, because a node keeps its key until it is closed. It looks at nothing
-/// else, so that trouble with another device's record does not make a good pairing look bad.
+/// Only tells, and never undoes the pairing: another program may have ended it or saved it anew by now, so this knows
+/// what was saved and not what is there. If it still is there, it counts for a program that was started with the old
+/// key, because a node keeps its key until it is closed. It looks at nothing else, so that trouble with another
+/// device's record does not make a good pairing look bad.
 priv fn check_own(home: str, device: hako.Device, mine: hako.Identity, name: str)
     needs { minip2p.Native, std.sys.Fs } fails { hako.Problem } {
-    let kept = "Nothing was taken back, and a program that still runs with the old key can go on using the pairing"
-    let how = "Stop such programs and see to it that this device has the right key. Look at the pairing with \"hako devices\", and at all that is kept with \"hako\", which can show items for $name under an earlier name. Only if you still want it, \"hako-paired pair\" puts a pairing for the key that is there in place of this one. It allows only what you give it with --allow then, and nothing without that"
+    let kept = "Nothing was taken back. Another program may have replaced or ended that pairing by now. If not, a program that still runs with the old key can go on using it"
+    let how = "Before you change anything, look with \"hako devices\" at both keys of the pairing that is there, this device's and that of $name, and with \"hako\" at all that is kept, which can show items for $name under an earlier name. Stop programs that still run with the old key, and see to it that this device has the right one. Only if the pairing there is not the one you want, \"hako-paired pair\" puts one for the key that this device has then in its place. It allows only what you give it with --allow, and nothing without that"
     let trouble = try {
         if hakop2p.identity_at(key_path(home))?.key != mine.key {
-            "$name was saved, but for a key that this device had before. $kept. $how"
+            "this command saved $name for the key that this device had when it began, and the key has changed since. $kept. $how"
         } else if hako.open_home(home)?.id != device.id {
-            "$name was saved, but the ID of this device has changed. Nothing was taken back. The other device needs the new ID, so use what \"hako-paired code\" prints now"
+            "this command saved $name, but the ID of this device has changed since. Nothing was taken back. The other device needs the new ID, so use what \"hako-paired code\" prints now"
         } else {
             return
         }
     } catch {
-        hako.Problem { text, .. } => "$name was saved, but the key and ID of this device cannot be read now: $text. $kept. $how"
-        std.sys.IoError { kind, path } => "$name was saved, but the key and ID of this device cannot be read now: ${hako.printable(path)}: ${hako.storage_reason(kind)}. $kept. $how"
+        hako.Problem { text, .. } => "this command saved $name, but the key and ID of this device cannot be read now: $text. $kept. $how"
+        std.sys.IoError { kind, path } => "this command saved $name, but the key and ID of this device cannot be read now: ${hako.printable(path)}: ${hako.storage_reason(kind)}. $kept. $how"
     }
     fail hako.Problem { code: .Conflict, text: trouble }
 }
