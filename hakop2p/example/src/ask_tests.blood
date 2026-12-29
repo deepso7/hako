@@ -5,8 +5,6 @@ namespace hakop2p.example
 priv struct Fake {
     /// What the terminal was told, in this order: "f" to forget the input before a number was shown, "F" after that.
     log: str = ""
-    /// Whether nothing would make it wait to forget the input.
-    free: Option<bool> = .Some(true)
     forgets: bool = true
     watched: bool = true
     /// Whether more input comes all the time.
@@ -19,11 +17,10 @@ priv layer FakeTerminal(fake: view Mutex<Fake>): Terminal needs { std.sys.Stdio,
         let old = std.bytes.Bytes.new()
         if fake.with({ mut f => f.forgets }) { let _read: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut old) }
         fake.with { mut f =>
-            f.log.push(if f.free != .Some(true) { "HANGS" } else if asked { "F" } else { "f" })
+            f.log.push(if asked { "F" } else { "f" })
             f.forgets
         }
     }
-    fn is_free() -> Option<bool> { fake.with { mut f => f.free } }
     fn wait(timeout_ns: u64) -> Waited {
         fake.with { mut f => if !f.watched { Waited.Unknown } else if f.endless { .Input } else { .Nothing } }
     }
@@ -69,24 +66,62 @@ test "an answer that waits before the question never counts, even if it is the r
 
 test "nothing is asked if earlier input cannot be thrown away, and to find that out never takes long" {
     let broken = [
-        Fake { forgets: false }, Fake { watched: false }, Fake { endless: true }, Fake { free: .Some(false) }, Fake { free: .None },
+        Fake { forgets: false }, Fake { watched: false }, Fake { endless: true },
     ]
     for f in broken {
         provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
             let (went, shown, log, took) = on_fake(f, true)?
             assert went.contains("could not be thrown away") && went.contains("Nothing was changed")
-            assert shown == "the review\n" && !log.contains("HANGS") && took < 5 * SECOND
+            assert shown == "the review\n" && took < 5 * SECOND
         }
     }
 }
 
 test "input is thrown away at once, even if nobody can see whether more comes" {
-    // While something is in the way it is not tried, because that could take for ever.
-    for (f, want) in [(Fake { watched: false }, "ff"), (Fake { free: .Some(false) }, "")] {
-        provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
-            let (_, _, log, took) = on_fake(f, false)?
-            assert log == want && took < 5 * SECOND
-        }
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        let (_, _, log, _) = on_fake(Fake { watched: false }, false)?
+        assert log == "ff"
+    }
+}
+
+/// Reads our end of a terminal until it shows `what`. Answers false if that does not come.
+priv fn comes(ours: std.os.Fd, what: str) -> bool needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, ours.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let shown = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(shown).contains(what) {
+        let ready: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut poller, mut ready, .Some(2 * SECOND))? == 0 { return false }
+        let _ = std.sys.Fs.read_some(ours, mut shown)?
+    }
+    true
+}
+
+test "only what was typed is thrown away, and not what a program wrote" {
+    provide { std.sys.Host, std.os.Libc, Flush } {
+        let (ours, path) = open_terminal()?
+        defer std.sys.Fs.close_quiet(move ours)
+        let theirs = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move theirs)
+        // A terminal shows what is typed once it has it.
+        std.sys.Fs.write_all(ours, b"typed\n\x04par")?
+        assert comes(ours, "par")?
+        std.sys.Fs.write_all(theirs, b"written")?
+        assert flush_input(theirs.borrow().raw_fd())
+        std.sys.Fs.write_all(ours, b"\n")?
+        assert comes(ours, "written\r\n")? && waiting_at(path) == "\n"
+    }
+}
+
+test "what is no terminal is not taken for one whose input was thrown away" {
+    provide { std.sys.Host, Flush } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            std.sys.Fs.write("$root/file", b"file")?
+            let fd = std.sys.Fs.open("$root/file", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert !flush_input(fd.borrow().raw_fd()) && !flush_input(-1)
+        }?
     }
 }
 
@@ -109,7 +144,7 @@ priv layer Interrupted(signals: u64, what: str): std.sys.Poll needs { std.sys.Po
 test "a wait that a signal ends early does not count as quiet" {
     let wait_ns: u64 = 60_000_000
     for (what, want) in [("nothing", Waited.Nothing), ("input", .Input), ("hangup", .Unknown), ("failure", .Unknown)] {
-        provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Host, Flush } {
             provide { Interrupted(3, what.clone()) } {
                 provide { Terminal.System } {
                     let since = std.sys.Clock.now()

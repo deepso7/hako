@@ -245,7 +245,19 @@ test "a terminal that was paused with Ctrl-S holds up only the text, and nothing
     }
 }
 
-test "another program that is held up while it writes to a paused terminal does not make `accept` hang" {
+/// What a shell could read from the terminal at `path` now.
+priv fn waiting_at(path: str) -> str needs { std.sys.Fs } {
+    let found = std.bytes.Bytes.new()
+    let _all: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // It fails once nothing is waiting any more.
+        for _ in 0..100 { let _ = std.sys.Fs.read_some(fd, mut found)? }
+    }
+    std.text.from_utf8_lossy(found)
+}
+
+test "input is thrown away while the terminal is paused and another program is held up at it" {
     provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let desk = set_up(root, "desk")?
@@ -255,15 +267,18 @@ test "another program that is held up while it writes to a paused terminal does 
             let cmd = std.sys.command("/bin/sh")
             for a in ["-c", "echo held >\"$$0\"", s.theirs.clone()] { std.sys.arg(mut cmd, a) }
             let writer = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })
-            // Time for it to be held up, and then for `accept` to give up clearing the input.
+            // Time for it to be held up, and then for `accept` to throw the rest away.
             let waits = Screen.runs_on(mut s, SECOND / 2)
-            Screen.types(mut s, "not a code\nmarker\n")
-            waits = waits && Screen.runs_on(mut s, MAX_CLEAR_NS + SECOND)
+            Screen.types(mut s, "not a code\nmarker\n\x04marker\n\x04\x04mar")
+            waits = waits && Screen.runs_on(mut s, SECOND)
+            // Still paused. This ends a line that had no end, so that it would show.
+            Screen.types(mut s, "\n")
+            let left = waiting_at(s.theirs)
             // It waits only to say why, as any program would, and so it can be stopped.
             Screen.signals(s, 15)
             let stopped = !Screen.runs_on(mut s, 2 * SECOND)
-            // Goes on in any case, because on Linux nothing else would end one that hangs. The other program was held up
-            // until then, and has to be done before the terminal closes.
+            // Goes on in any case, because on Linux nothing else ends a program that waits in the wrong call. The other
+            // program was held up until then, and has to be done before the terminal closes.
             let held = if move writer is .Ok(w) {
                 let early = try w.wait_within(0)
                 Screen.types(mut s, "\x11")
@@ -272,8 +287,11 @@ test "another program that is held up while it writes to a paused terminal does 
                 early is .Ok(.None) && ended is .Ok(.Some(.Code(0)))
             } else { false }
             Screen.types(mut s, "\x11")
+            // Only input was thrown away, and not what the other program says.
+            held = held && Screen.shows(mut s, "held")
+            let plain = Screen.is_plain(s)
             let code = Screen.end(move s).code
-            assert "$asked $waits $held $stopped $code" == "true true true true 143"
+            assert "$asked $waits <$left> $held $stopped $plain $code" == "true true <\n> true true true 143"
         }?
     }
 }

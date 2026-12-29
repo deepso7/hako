@@ -111,7 +111,7 @@ pub enum Paired {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, minip2p.Native, std.os.Libc, hakop2p.Links.System, Terminal.System } {
+    provide { std.sys.Host, std.tasks.PoolTasks, minip2p.Native, std.os.Libc, hakop2p.Links.System, Flush, Terminal.System } {
         std.sys.Process.ignore_sigpipe()
         cli.run<Paired> { command =>
             try {
