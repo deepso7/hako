@@ -155,8 +155,9 @@ pub fn pair_reviewed(home: str, mine: Identity, card: Card, consent: Consent, he
 /// pairing to be readable and none to contradict this one, as `pair` does. Otherwise it fails with `Damaged`,
 /// `Conflict` or `NotAllowed`, and nothing is changed.
 ///
-/// Taking a permission back, or saving the same once more, reads only this one pairing. So nothing elsewhere ever
-/// prevents that, but do it in a call that allows nothing new.
+/// Taking a permission back, or saving the same once more, reads only the record of this folder, `device.json`, and this
+/// one pairing. So no other device's record and no item prevents that, but do it in a call that allows nothing new. If
+/// `device.json` cannot be used, this changes nothing and fails. `end_pairing` with `was` does not read it.
 ///
 /// After a disk error the change is there whole or not at all, but a power cut may still undo it. Look again and repeat
 /// the call with what is there now, even if that already is what you wanted.
@@ -168,6 +169,9 @@ pub fn change_allowed(home: str, was: Pairing, to: Allowed, replies: [str])
 /// Ends the pairing under exactly this `name`, and nothing else. An enrolment under that name stays, and may
 /// still reach the device, such as over SSH. So do all items: those for its key wait for the same two keys.
 /// `remove_peer` forgets the device altogether.
+///
+/// A key that two pairings have counts for neither. So if one of them ends, here or with `remove_peer`, the other one can
+/// let its device in from then on. `list_devices` shows both with `Clash.Key`. Look at it before, and tell your user.
 ///
 /// `was` is the pairing as the user saw it. Fails with `Conflict` if the device was paired anew with another ID
 /// or key at either end. What it may do does not matter, so a change of that never keeps it from being ended.
