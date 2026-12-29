@@ -200,7 +200,7 @@ priv fn run(command: Paired) -> u8
             let node = hakop2p.open_node(key_path(home), listen)?
             defer hakop2p.close_node(move node)
             let hello = "serving ${device.name} at ${hakop2p.node_route(node)}"
-            let asked = serve_until_stopped(node, home, hello, .Nobody, Pace { every: 0, longest: 0 }, false)?
+            let asked = serve_until_stopped(node, home, hello, .None, .Nobody, Pace { every: 0, longest: 0 }, false)?
             let code: u8 = if asked { 0 } else { 1 }
             say_or_exit("stopped", code)
             code
@@ -215,12 +215,17 @@ priv fn run(command: Paired) -> u8
             let node = if lan { hakop2p.open_lan_node(key_path(home), listen)? } else { hakop2p.open_node(key_path(home), listen ?? "")? }
             defer hakop2p.close_node(move node)
             let whom: Whom = if lan { .Found } else { .Named(routes_of(home, hakop2p.node_identity(node), peer)?) }
-            // For `hako devices` and other programs. Without it this one works as always.
+            // For `hako devices` and other programs, and before anyone is contacted. Without it this one works as always.
             let keeper = hako.open_keeper(home, .Some(hakop2p.node_identity(node)), pace.every, pace.longest)
             defer hako.close_keeper(move keeper)
-            if hako.keeper_trouble(keeper) is .Some(why) { complain("other programs cannot see which devices answer: $why") }
+            // If another program is in the way, others may well see it, by what that one shows.
+            let warning: Option<str> = if hako.keeper_trouble(keeper) is .Some(why) {
+                .Some("cannot tell other programs that this one keeps contact, so they may not see which devices answer: $why")
+            } else {
+                .None
+            }
             let hello = "running ${device.name}${if lan { "" } else { " at ${hakop2p.node_route(node)}" }}"
-            let asked = serve_until_stopped(node, home, hello, whom, pace, until_eof)?
+            let asked = serve_until_stopped(node, home, hello, warning, whom, pace, until_eof)?
             let code: u8 = if asked { 0 } else { 1 }
             say_or_exit("stopped", code)
             code
@@ -398,12 +403,12 @@ priv fn contact(node: Shared<Mutex<hakop2p.Node>>, home: str, remote: hako.Ident
     if failed { 1 } else if waiting { 3 } else { 0 }
 }
 
-/// Says `hello`, and also keeps contact with the devices that `whom` says. A conversation that is under way when it
-/// stops is cut off, and the next sync settles it. With `until_eof` the end of standard input stops it too.
-/// Answers whether it was stopped, and did not end by itself.
+/// Says `hello` and then `warning`, and also keeps contact with the devices that `whom` says. A conversation that is
+/// under way when it stops is cut off, and the next sync settles it. With `until_eof` the end of standard input stops
+/// it too. Answers whether it was stopped, and did not end by itself.
 /// If something does not end within `GRACE_NS`, it ends the whole program instead.
 priv fn serve_until_stopped(
-    node: Shared<Mutex<hakop2p.Node>>, home: str, hello: str, whom: Whom, pace: Pace, until_eof: bool,
+    node: Shared<Mutex<hakop2p.Node>>, home: str, hello: str, warning: Option<str>, whom: Whom, pace: Pace, until_eof: bool,
 ) -> bool
     needs {
         minip2p.Native, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals,
@@ -427,6 +432,8 @@ priv fn serve_until_stopped(
         let work = fork {
             say(hello)
             greeted.notify_all()
+            // Here, because nobody may be reading it, and that must not keep the program from stopping.
+            if warning is .Some(why) { complain(why) }
             serve_for_ever(node, home, heard, whom)
             ended.store(true, .Release)
             if running.fetch_sub(1, .AcqRel) == 1 { quiet.notify_all() }
