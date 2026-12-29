@@ -51,6 +51,21 @@ pub enum Paired {
         @cli.Command(value_name: "COUNT")
         held: Option<u64>
     }
+    /// Changes what a paired device may do here. Taking away never asks. A change that also allows more is made whole or not at all. Its enrolment for SSH stays as it is
+    Change {
+        /// What it is called here
+        @cli.Command(positional: true)
+        name: str
+        /// All that it may do from now on: "send" files to this device, "collect" the replies you save for it, both, or "nothing"
+        @cli.Command(value_name: "send,collect|nothing", delimiter: ",")
+        allow: Vec<str>
+    }
+    /// Ends the pairing with a device, and nothing else. "hako peer remove" also forgets how to reach it over SSH
+    Unpair {
+        /// What it is called here
+        @cli.Command(positional: true)
+        name: str
+    }
     /// Answers paired devices until you stop it
     Serve {
         /// This device's own private address
@@ -179,6 +194,8 @@ priv fn run(command: Paired) -> u8
         .Pair { card, name, id, key, allow, held } => pair(home, device, card, allow, held ?? 0, hako.Consent {
             name: name.clone(), id: id.clone(), identity: hako.Identity { transport: hakop2p.TRANSPORT, key: key.clone() },
         })?
+        .Change { name, allow } => change_device(home, device, name, read_change(allow)?)?
+        .Unpair(name) => unpair(home, name)?
         .Serve(listen) => {
             let node = hakop2p.open_node(key_path(home), listen)?
             defer hakop2p.close_node(move node)

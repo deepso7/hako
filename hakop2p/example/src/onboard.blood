@@ -8,7 +8,7 @@ priv const HOW_TO_PASTE: str = "Copy the code from the other device itself, and 
 /// The most kept items that one question names. It never leaves any out.
 priv const MAX_SHOWN: u64 = 50
 /// For a conflict, because the library's reason can say to remove a device. That also forgets how to reach it.
-priv const LOOK_FIRST: str = "Before you remove anything, \"hako devices\" shows what is paired and enrolled. \"hako-paired pair\" changes what a paired device may do"
+priv const LOOK_FIRST: str = "Before you remove anything, \"hako devices\" shows what is paired and enrolled. \"hako-paired change\" changes what a paired device may do, and \"hako-paired unpair\" ends only its pairing"
 priv const VERSION: str = "hakop2p1"
 /// Longer than any code, and checked before anything else about one.
 priv const MAX_CODE: u64 = 256
@@ -184,18 +184,20 @@ priv fn review_text(home: str, mine: hako.Identity, offer: Offer, terms: Terms, 
     if !seen.held.is_empty() {
         let files = if send { "files may be sent to it" } else { "files are not sent to it as long as its enrolment forbids that" }
         out.push("These are kept here for this ID. Once it is paired, $files, and it can collect replies only if you allow that:\n")
-        for item in seen.held {
-            let what = if item.reply_to is .Some(_) { "reply" } else { "file" }
-            let pinned = std.sys.Fs.exists(hako.item_dir(home, .Pinned, item.id))?
-            let only = if pinned { "  (only for the key it was saved for)" } else { "" }
-            out.push("  ${hako.short_id(item.id)}  $what  ${hako.size_text(item.size)}  ${hako.printable(item.name)}$only\n")
-        }
+        for item in seen.held { out.push(kept_text(home, item)?) }
     }
     out.push("Here it will be called $name. ${may_text(terms.accept, terms.collect)}.\n")
     out.push("This device may ${if send { "" } else { "not " }}send files to it and may ${if back { "" } else { "not " }}collect its replies")
     out.push(if send && back { ".\n" } else { ", because its enrolment holds here too.\n" })
     out.push("Compare the whole ID and key of $name with what that device itself shows. Capital and small letters differ.\n")
     out
+}
+
+priv fn kept_text(home: str, item: hako.Item) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let what = if item.reply_to is .Some(_) { "reply" } else { "file" }
+    let pinned = std.sys.Fs.exists(hako.item_dir(home, .Pinned, item.id))?
+    let only = if pinned { "  (only for the key it was saved for)" } else { "" }
+    "  ${hako.short_id(item.id)}  $what  ${hako.size_text(item.size)}  ${hako.printable(item.name)}$only\n"
 }
 
 /// How an enrolled device is reached.
