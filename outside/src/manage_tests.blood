@@ -145,6 +145,56 @@ test "a command that is repeated pairs anew, but releases only the items that we
     }
 }
 
+/// Pairs the tower as `seen` was shown to the user. Answers false if they have to be asked again.
+priv fn pair_shown(home: str, card: hako.Card, seen: hako.BeforePairing) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    let consent = hako.Consent { name: "tower", id: card.id.clone(), identity: card.identity.clone(), accept: true }
+    try {
+        hako.pair_as_seen(home, manage_key("KeyA"), card, consent, seen)?
+        true
+    } catch {
+        hako.Problem { code, .. } if code == .Conflict => false
+        _ => ?
+    }
+}
+
+test "a program asks again when the device was enrolled, changed or removed while its user was asked" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("manage") { root =>
+            let (a, b) = ("$root/a", "$root/b")
+            let id = hako.init_home(a, "laptop")?.id
+            let far = hako.init_home(b, "tower")?.id
+            hako.upgrade_for_pairing(a)?
+            let (mine, card) = (manage_key("KeyA"), hako.make_card(b, manage_key("KeyB"))?)
+            let peer = hako.Peer {
+                v: hako.LAYOUT, name: "tower", id: far, transport: "outside.manage", address: "b", send: true, back: true,
+            }
+
+            let none = hako.look_before_pairing(a, mine, card, "tower")?
+            assert none.mine.id == id && none.enrolled.is_none() && none.held.is_empty()
+            hako.save_peer(a, peer)?
+            assert !pair_shown(a, card, none)?
+
+            let first = hako.look_before_pairing(a, mine, card, "tower")?
+            assert first.enrolled is .Some(p) && p.send
+            hako.save_peer(a, hako.Peer { send: false, ..peer.clone() })?
+            assert !pair_shown(a, card, first)?
+
+            let second = hako.look_before_pairing(a, mine, card, "tower")?
+            assert second.enrolled is .Some(p) && !p.send
+            hako.remove_peer(a, "tower")?
+            assert !pair_shown(a, card, second)? && hako.list_paired(a, mine)?.is_empty()
+
+            // Another device does not matter.
+            let third = hako.look_before_pairing(a, mine, card, "tower")?
+            hako.save_peer(a, hako.Peer { name: "shed", id: hako.new_id()?, ..peer.clone() })?
+            assert pair_shown(a, card, third)?
+            let now = hako.list_paired(a, mine)?
+            assert now.len() == 1 && now[0].accept && !now[0].collect
+        }?
+    }
+}
+
 /// An item that the device in `home` saves for the device `to`.
 priv fn arrived(home: str, path: str, to: str) -> hako.Item
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, hako.Problem } {

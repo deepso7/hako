@@ -56,7 +56,8 @@ pub enum Standing {
     Unchecked
     /// It is with the key that was given.
     Current
-    /// It is with another key of this device, so it allows nothing until both sides pair again.
+    /// It is with another key of this device than the one given, so it allows nothing to a program that uses that one
+    /// until both sides pair again. A program that still runs with the other key goes on letting the device in.
     OldKey
     /// It allows nothing, whatever the key: `Clash.Key`, `Clash.Own` or `Clash.Ends` says why.
     Refused
