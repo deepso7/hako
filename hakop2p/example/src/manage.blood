@@ -100,7 +100,7 @@ priv fn change_device(home: str, device: hako.Device, name: str, to: hako.Allowe
     say("Changed $name. ${may_text(to.accept, to.collect)}\n${who_text(was.id, was.identity.key).trim_end()}")
     if gives { say("This device is ${device.name}:\n${who_text(device.id, was.mine.key).trim_end()}") }
     if !to.accept && !to.collect {
-        say("It is still paired: files that you save for it are sent, and replies from it are collected. \"hako-paired unpair $name\" ends that")
+        say("It is still paired: files that you save for it may still be sent, and replies from it collected. \"hako-paired unpair $name\" ends that")
     } else if !gives {
         tell_doubt(home, name)
     }
@@ -276,7 +276,7 @@ priv fn look_after_unpair(name: str, was: Option<hako.Pairing>) -> str {
     } else {
         ("No pairing of $name could be read before, so its ID and keys are not known here.", "If $name is not listed as paired")
     }
-    "The pairing with $name may have ended or not, and a power cut could still change that. Do not repeat the command, and let no script do that: it goes by the name, and could end another pairing that has the name by now. It has no way to make sure of exactly this one.\n$who\nLook at \"hako devices\", which shows the whole ID and both keys of each pairing. $still, it has ended as far as can be told now. What is there after the next restart of this device is there to stay, so look once more then."
+    "The pairing with $name may have ended or not, and a power cut could still change that. Do not repeat the command, and let no script do that: it goes by the name, and could end another pairing that has the name by now. It has no way to make sure of exactly this one.\n$who\nLook at \"hako devices\", which shows the whole ID and both keys of each pairing. $still, it has ended as far as can be told now. What is there after the next restart of this device is there to stay, so look once more then. If the device must not get in, stop all that serves this folder and whatever starts that again by itself, and keep it stopped until you have looked after that restart."
 }
 
 /// Also when no pairing was found: it makes sure that one that was ended before, but not flushed, stays gone.

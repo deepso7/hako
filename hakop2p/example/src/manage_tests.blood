@@ -78,7 +78,7 @@ test "every change of what a device may do is saved, and changes nothing else" {
                     let r = run_paired(desk.home, change_args("box", word))?
                     assert r.code == 0 && r.err == "" && r.out.contains(may_text(to_accept, to_collect)) && r.out.contains(who_text(box.id, box.key))
                     assert pairs_text(desk.home)? == before.replace(rights(accept, collect), rights(to_accept, to_collect))
-                    assert r.out.contains("It is still paired") == (word == "nothing")
+                    assert r.out.contains("It is still paired: files that you save for it may still be sent") == (word == "nothing")
                     assert r.out.contains("The device with ID ${box.id} is also enrolled with \"hako peer\" as box") && r.out.contains("does not limit what is done that way")
                     assert rest_of(desk.home)? == rest
                 }
@@ -566,6 +566,7 @@ priv fn says_unsure(why: str) -> bool {
     why.contains("may have ended or not, and a power cut could still change that") && why.contains("Do not repeat the command, and let no script do that")
         && why.contains("could end another pairing that has the name by now") && why.contains("It has no way to make sure of exactly this one")
         && why.contains("\"hako devices\", which shows the whole ID and both keys") && why.contains("after the next restart of this device is there to stay")
+        && why.contains("stop all that serves this folder and whatever starts that again by itself, and keep it stopped until you have looked after that restart")
         && why.contains("so the record has to be repaired")
         && !why.contains("hako-paired unpair") && !why.contains("peer remove") && !why.contains("until it succeeds") && !why.contains("gone for good")
 }
@@ -1422,7 +1423,7 @@ test "ending one of two pairings with the same key while the folder record is da
     }
 }
 
-test "a device that may do nothing here still gets what is saved for it, until it is unpaired" {
+test "a device that may do nothing here can still get what is saved for it, until it is unpaired" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = two_paired(root)?
