@@ -472,8 +472,8 @@ test "asking costs no more than the list itself, and one look more at each folde
             std.sys.Fs.rename("/desk/$part", "/desk/away")?
             let _ = w.poll()?
             let (missing, bare) = looks(mut w)?
-            // However many devices were enrolled there. That their folder is missing is in the list already, and only the
-            // other one is looked at.
+            // However many devices were enrolled there. That their folder is missing is in the list already, and only
+            // the other one is looked at.
             assert missing == bare.replace("2 ", if part == "pairs" { "4 " } else { "3 " })
             std.sys.Fs.rename("/desk/away", "/desk/$part")?
         }
@@ -822,6 +822,50 @@ test "a device that is enrolled just as its pairing ends was never removed" {
         assert news(mut w)? == "box paired unknown"
         provide { MovesBetween } { assert is_bare(only_news(mut w)?) && trouble_of(w) == "" }
         assert news(mut w)? == "box enrolled unknown" && news(mut w)? == ""
+    }
+}
+
+/// The box is paired just after the pairings were listed for the first time, so only a second look can find that.
+layer PairsAfterScan(record: str): std.sys.Fs needs { std.sys.Fs } {
+    let lists: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == "/desk/pairs" && lists.fetch_add(1, .Relaxed) == 1 {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write("$dir/box.json", std.bytes.of_str(record))?
+        }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "a pairing that only the second look found is remembered when its folder goes next" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        // Nobody had ever paired, or somebody had and there is an empty folder.
+        for was_made in [false, true] {
+            for ends in [false, true] {
+                idle_desk()?
+                let record = std.sys.Fs.read_text("/desk/pairs/box.json")?
+                if was_made { std.sys.Fs.remove("/desk/pairs/box.json")? } else { std.sys.Fs.remove_tree("/desk/pairs")? }
+                save_peer("/desk", ssh_route(true, true))?
+                let w = PresenceWatch.new("/desk", .None)
+                assert news(mut w)? == "box enrolled unknown" && trouble_of(w) == ""
+                std.sys.Fs.remove("/desk/peers/box.json")?
+                provide { PairsAfterScan(record) } { assert is_bare(only_news(mut w)?) && trouble_of(w) == "" }
+
+                std.sys.Fs.rename("/desk/pairs", "/desk/away")?
+                for _ in 0..3 { assert news(mut w)? == "" && trouble_of(w) == "pairs unlisted" }
+                // Its pairing ends while nobody can look, or only later.
+                if ends { std.sys.Fs.remove("/desk/away/box.json")? }
+                std.sys.Fs.rename("/desk/away", "/desk/pairs")?
+                if !ends {
+                    assert news(mut w)? == "box paired unknown" && trouble_of(w) == ""
+                    std.sys.Fs.remove("/desk/pairs/box.json")?
+                }
+                assert news(mut w)? == "box removed" && trouble_of(w) == "" && news(mut w)? == ""
+                std.sys.Fs.remove_tree("/desk")?
+            }
+        }
     }
 }
 
