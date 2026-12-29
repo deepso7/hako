@@ -77,10 +77,13 @@ priv struct Link {
     /// Why the peer does not let this device collect, once it has said so.
     denied: Option<str> = .None
     progress: Progress
+    /// When it turned out that this contact does not work.
+    ended: Option<Instant> = .None
 }
 
 /// Waits for more bytes from the peer, for as long as the link's patience lasts.
-priv fn fill(mut link: Link) needs { Transport } fails { Lost } {
+priv fn fill(mut link: Link) needs { std.sys.Fs, Transport, std.sys.Clock } fails { Lost } {
+    note_waiting(mut link.progress)
     let n = try {
         Transport.read_within(mut link.buf, link.patience_ns)?
     } catch {
@@ -88,9 +91,11 @@ priv fn fill(mut link: Link) needs { Transport } fails { Lost } {
         std.sys.IoError { kind, .. } => fail Lost { reason: kind.message() }
     }
     if n == 0 { fail Lost { reason: "" } }
+    // Before the greeting nobody knows whose words these are.
+    if link.greeted { note_moved(mut link.progress, .Came) }
 }
 
-priv fn hear(mut link: Link) -> Answer needs { Transport } fails { Lost } {
+priv fn hear(mut link: Link) -> Answer needs { std.sys.Fs, Transport, std.sys.Clock } fails { Lost } {
     while true {
         let line = try {
             take_line(mut link.buf)?
@@ -110,7 +115,7 @@ priv fn hear(mut link: Link) -> Answer needs { Transport } fails { Lost } {
 }
 
 /// Waits for the answer to content that may still be on its way.
-priv fn hear_receipt(mut link: Link) -> Answer needs { Transport } fails { Lost } {
+priv fn hear_receipt(mut link: Link) -> Answer needs { std.sys.Fs, Transport, std.sys.Clock } fails { Lost } {
     let usual = link.patience_ns
     link.patience_ns = link.receipt_ns
     let a = hear(mut link)?
@@ -123,24 +128,24 @@ priv fn unexpected(got: std.bytes.Bytes) -> str {
     "unexpected reply: ${printable(std.text.from_utf8_lossy(got.view_range(0, n)))}"
 }
 
-/// Writes everything, giving up when the peer accepts nothing for the link's patience.
-priv fn tell_bytes(link: Link, bytes: [u8]) needs { Transport } fails { Lost } {
-    let at: u64 = 0
-    while at < bytes.len() {
-        let n = try {
-            Transport.write_within(bytes[at..], link.patience_ns)?
-        } catch {
-            std.sys.IoError { kind, .. } if kind is .TimedOut => fail Lost { reason: "it stopped reading" }
-            std.sys.IoError { kind, .. } if kind is .BrokenPipe => fail Lost { reason: "" }
-            std.sys.IoError { kind, .. } => fail Lost { reason: kind.message() }
-        }
-        if n == 0 { fail Lost { reason: "" } }
-        at += n
+/// Writes the start of `bytes`, giving up when the peer accepts nothing for the link's patience. Answers how much it took.
+priv fn tell_some(link: Link, bytes: [u8]) -> u64 needs { Transport } fails { Lost } {
+    let n = try {
+        Transport.write_within(bytes, link.patience_ns)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => fail Lost { reason: "it stopped reading" }
+        std.sys.IoError { kind, .. } if kind is .BrokenPipe => fail Lost { reason: "" }
+        std.sys.IoError { kind, .. } => fail Lost { reason: kind.message() }
     }
+    if n == 0 { fail Lost { reason: "" } }
+    n
 }
 
-priv fn tell(link: Link, ask: Ask) needs { Transport } fails { Lost } {
-    tell_bytes(link, std.bytes.of_str(to_line(ask)))?
+priv fn tell(mut link: Link, ask: Ask) needs { Transport, std.sys.Clock } fails { Lost } {
+    note_asking(mut link.progress, !link.buf.is_empty())
+    let bytes = std.bytes.of_str(to_line(ask))
+    let at: u64 = 0
+    while at < bytes.len() { at += tell_some(link, bytes[at..])? }
 }
 
 /// Turns the end of a conversation into something the user can act on.
@@ -151,8 +156,9 @@ priv fn explain(link: Link, reason: str) -> str needs { Transport } {
 }
 
 /// Says hello and learns who answered. `expected` is the pinned ID, or empty while enrolling.
-priv fn greet(mut link: Link, device: Device, expected: str) -> Answer needs { Transport } fails { Lost } {
-    tell(link, Ask { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
+priv fn greet(mut link: Link, device: Device, expected: str) -> Answer
+    needs { std.sys.Fs, Transport, std.sys.Clock } fails { Lost } {
+    tell(mut link, Ask { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
     let hello = hear(mut link)?
     if hello.op == "error" { fail Lost { reason: printable(hello.reason) } }
     if hello.op != "hello" || !is_id(hello.id) || !is_device_name(hello.name) {
@@ -170,10 +176,24 @@ priv fn greet(mut link: Link, device: Device, expected: str) -> Answer needs { T
 /// Connects to the peer, checks who it is, runs the errand and always closes the connection.
 priv fn converse(peer: Peer, device: Device, errand: Option<Errand>, mut link: Link, mut report: SyncReport) -> Answer
     needs { std.sys.Fs, Transport, std.sys.Clock, std.sys.Random, Report } fails { Lost } {
-    let party = link.progress.party.clone()
-    note_sight(party, .Trying, instant())
-    Transport.open(peer)?
+    let enrolled = link.progress.party.guest.is_none()
+    let before = instant()
+    if !enrolled { note_sight(link.progress.party, .Trying, before) }
+    // What an earlier contact left there, which can have gone elsewhere, is not about this one.
+    let _ = Transport.take_dialed()
+    let failed: Option<Lost> = try {
+        Transport.open(peer)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if enrolled { link.progress.party.dialed = Transport.take_dialed() is .Some(p) && is_same_way(p, peer) }
+    if failed is .Some(e) {
+        link.ended = .Some(instant())
+        fail Lost { reason: e.reason.clone() }
+    }
     defer Transport.close()
+    if enrolled { note_sight(link.progress.party, .Trying, before) }
     try {
         if errand is .Some(e) {
             check_proved(e, mut link)?
@@ -183,19 +203,26 @@ priv fn converse(peer: Peer, device: Device, errand: Option<Errand>, mut link: L
         let asked = instant()
         let hello = greet(mut link, device, peer.id)?
         if errand is .Some(e) {
-            while_talking(party, asked) { =>
-                for entry in e.push {
-                    let outcome = push_item(mut link, e, entry)?
-                    add_sent(mut report, entry.item, move outcome)
-                }
-                if e.collect { collect(mut link, device, e, mut report)? }
+            let held = begin_talk(mut link.progress, asked)
+            defer let_go(move held)
+            for entry in e.push {
+                let outcome = push_item(mut link, e, entry)?
+                add_sent(mut report, entry.item, move outcome)
             }
+            if e.collect { collect(mut link, device, e, mut report)? }
         }
         Transport.finish()
         hello
     } catch {
-        Lost { reason } => fail Lost { reason: explain(link, reason) }
+        Lost { reason } => {
+            link.ended = .Some(instant())
+            fail Lost { reason: explain(link, reason) }
+        }
     }
+}
+
+priv fn is_same_way(a: Peer, b: Peer) -> bool {
+    a.transport == b.transport && a.address == b.address && a.remote_dir == b.remote_dir
 }
 
 // Sending
@@ -231,15 +258,17 @@ priv fn push_item(mut link: Link, e: Errand, entry: Entry) -> SentOutcome
         check_paired(e, .Send)?
         // The peer stores an empty file at once, whether or not its answer gets here.
         if item.size == 0 { mark_offered(e, item.id)? }
-        tell(link, Ask { op: "put", item: entry.text.clone() })?
+        tell(mut link, Ask { op: "put", item: entry.text.clone() })?
         let last = hear(mut link)?
         let verdict = judge(last, item.id, false)
+        if verdict != .Unexpected { note_answered(mut link.progress) }
         if verdict == .Ready {
             mark_offered(e, item.id)?
             stream_file(mut link, e, fd, item.size)?
             last = hear_receipt(mut link)?
-            note_moved(mut link.progress, .Came)
             verdict = judge(last, item.id, true)
+            // Only this needs all of the content. The device can give up on an item before it has that.
+            if verdict == .Stored { note_answered(mut link.progress) }
         }
         // From here on the peer may have the item, whatever goes wrong on this device.
         answered = true
@@ -322,8 +351,12 @@ priv fn stream_file(mut link: Link, e: Errand, fd: std.os.Fd, size: u64)
         if n == 0 { fail Lost { reason: "the saved copy ended early" } }
         // A large file takes a while, so a removal stops it on the way.
         check_paired(e, .Send)?
-        tell_bytes(link, chunk)?
-        note_moved(mut link.progress, .Sent)
+        let at: u64 = 0
+        while at < n {
+            note_asking(mut link.progress, !link.buf.is_empty())
+            at += tell_some(link, chunk.view_range(at, n))?
+            note_moved(mut link.progress, .Sent)
+        }
         left -= n
     }
 }
@@ -333,10 +366,11 @@ priv fn stream_file(mut link: Link, e: Errand, fd: std.os.Fd, size: u64)
 priv fn collect(mut link: Link, device: Device, e: Errand, mut report: SyncReport)
     needs { std.sys.Fs, Transport, std.sys.Clock, std.sys.Random, Report } fails { Lost } {
     check_paired(e, .Collect)?
-    tell(link, Ask { op: "list" })?
+    tell(mut link, Ask { op: "list" })?
     let offers: Vec<Answer> = []
     while true {
         let a = hear(mut link)?
+        if offers.is_empty() { note_answered(mut link.progress) }
         if a.op == "end" { break }
         // The peer is still there and has not lost anything. The next sync asks again.
         if a.op == "refused" && offers.is_empty() {
@@ -414,7 +448,7 @@ priv fn collect_one(mut link: Link, device: Device, e: Errand, offer: Answer, mu
         return
     }
     check_paired(e, .Collect)?
-    tell(link, Ask { op: "get", id: item.id.clone() })?
+    tell(mut link, Ask { op: "get", id: item.id.clone() })?
     let a = hear(mut link)?
     if a.op == "refused" {
         // Another sync of this device may have collected it since it was offered. Nothing is confirmed here: if the
@@ -426,6 +460,7 @@ priv fn collect_one(mut link: Link, device: Device, e: Errand, offer: Answer, mu
         fail Problem { text: "$from could not hand over ${item.name}: ${printable(a.reason)}" }
     }
     if a.op != "item" || a.item != offer.item { fail Lost { reason: "unexpected reply to get" } }
+    note_answered(mut link.progress)
 
     let left = item.size
     let unsaved: Option<std.sys.IoError> = .None
@@ -459,7 +494,6 @@ priv fn receive_reply(mut link: Link, e: Errand, item: Item, text: str, mut left
     errdefer { let _ = drop_stage(dir) }
     let content = stage_content(dir, item.name) { mut chunk =>
         let n = hear_bytes(mut link, left, mut chunk)?
-        note_moved(mut link.progress, .Came)
         left -= n
         n
     }?
@@ -475,21 +509,23 @@ priv fn receive_reply(mut link: Link, e: Errand, item: Item, text: str, mut left
 }
 
 /// Takes up to `left` bytes of content from the link.
-priv fn hear_bytes(mut link: Link, left: u64, mut out: std.bytes.Bytes) -> u64 needs { Transport } fails { Lost } {
+priv fn hear_bytes(mut link: Link, left: u64, mut out: std.bytes.Bytes) -> u64
+    needs { std.sys.Fs, Transport, std.sys.Clock } fails { Lost } {
     if left == 0 { return 0 }
     if link.buf.is_empty() { fill(mut link)? }
     take_some(mut link.buf, left, mut out)
 }
 
-priv fn acknowledge(mut link: Link, e: Errand, id: str) needs { std.sys.Fs, Transport } fails { Lost } {
+priv fn acknowledge(mut link: Link, e: Errand, id: str) needs { std.sys.Fs, Transport, std.sys.Clock } fails { Lost } {
     check_paired(e, .Collect)?
-    tell(link, Ask { op: "ack", id: id.clone() })?
+    tell(mut link, Ask { op: "ack", id: id.clone() })?
     let a = hear(mut link)?
     if a.op == "refused" && a.id == id {
         link.denied = .Some(printable(a.reason))
         return
     }
     if a.op != "ok" || a.id != id { fail Lost { reason: "unexpected reply to ack" } }
+    note_answered(mut link.progress)
 }
 
 // Enrolling
@@ -683,9 +719,10 @@ priv fn pending(home: str, peer: Peer, guest: Option<Guest>, mut report: SyncRep
 pub fn contact(home: str, device: Device, peer: Peer, patience_ns: u64, mut report: SyncReport)
     needs { std.sys.Fs, Transport, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
+    let party = meet_peer(home, peer)
     let push = pending(home, peer, .None, mut report)?
     let errand = Errand { home: home.clone(), peer: peer.clone(), push, collect: peer.back, guest: .None }
-    run_errand(errand, device, patience_ns, mut report)?
+    run_errand(errand, party, device, patience_ns, mut report)?
 }
 
 /// Contacts the paired device `guest.who`. The peer comes from its pairing and is saved nowhere.
@@ -693,7 +730,7 @@ priv fn contact_paired(home: str, guest: Guest, address: str) -> SyncReport
     needs { std.sys.Fs, Transport, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
-    let paired = admit(home, guest)?
+    let (paired, party) = admit_party(home, guest)?
     check_other(device, paired.id)?
     let transport = paired.identity.transport.clone()
     if is_built_in(transport) || !is_other_address(address) {
@@ -709,7 +746,7 @@ priv fn contact_paired(home: str, guest: Guest, address: str) -> SyncReport
     let report = SyncReport {}
     let push = pending(home, peer, .Some(guest.clone()), mut report)?
     let errand = Errand { home: home.clone(), peer: peer.clone(), push, collect: peer.back, guest: .Some(guest.clone()) }
-    run_errand(errand, device, PATIENCE_NS, mut report)?
+    run_errand(errand, party, device, PATIENCE_NS, mut report)?
     // Nobody can tell whom these were for, so nobody gets them.
     for d in list_entries(home, .Pinned)?.damaged {
         Report.tell(.ItemDamaged { id: d.id.clone(), reason: d.reason.clone() })
@@ -724,7 +761,7 @@ priv fn add_peer(mut report: SyncReport, peer: Peer, move outcome: PeerOutcome) 
 
 /// Contacts the errand's peer, if there is a reason to. The peer and each item it was to be sent get
 /// one entry each in the report.
-priv fn run_errand(e: Errand, device: Device, patience_ns: u64, mut report: SyncReport)
+priv fn run_errand(e: Errand, party: Party, device: Device, patience_ns: u64, mut report: SyncReport)
     needs { std.sys.Fs, Transport, std.sys.Clock, std.sys.Random, Report }
     fails { std.sys.IoError, Problem } {
     let peer = e.peer
@@ -733,7 +770,6 @@ priv fn run_errand(e: Errand, device: Device, patience_ns: u64, mut report: Sync
         return
     }
     let receipt_ns = if peer.transport == "local" { patience_ns } else { FAR_RECEIPT_NS }
-    let party = meet_party(e.home, peer.id, .Some(peer.clone()), e.guest)
     let link = Link { buf: std.bytes.Bytes.new(), patience_ns, receipt_ns, progress: new_progress(party) }
     let first = report.sent.len()
     let lost: Option<str> = try {
@@ -749,7 +785,7 @@ priv fn run_errand(e: Errand, device: Device, patience_ns: u64, mut report: Sync
             Lost { reason: ended } => ended
         })
     }
-    if !link.greeted { note_sight(link.progress.party, if link.wrong_device { .Replaced } else { .Failed }, instant()) }
+    if !link.greeted { note_sight(link.progress.party, if link.wrong_device { .Replaced } else { .Failed }, link.ended ?? instant()) }
     let .Some(reason) = lost else {
         add_peer(mut report, peer, move .Finished)
         if link.denied is .Some(why) {
@@ -876,8 +912,9 @@ pub fn deliver_over(home: str, id: str) -> SyncReport
         return report
     }
     Transport.check(peer)?
+    let party = meet_peer(home, peer)
     let errand = Errand { home: home.clone(), peer: peer.clone(), push: [entry], collect: false, guest: .None }
-    run_errand(errand, device, PATIENCE_NS, mut report)?
+    run_errand(errand, party, device, PATIENCE_NS, mut report)?
     report
 }
 

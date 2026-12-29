@@ -60,7 +60,7 @@ priv fn take_back(what: Sight) needs { std.sys.Fs } fails { std.sys.IoError } {
     try {
         let s = std.json.decode<Sighting>(std.sys.Fs.read_text(sighting_path("/desk", true, "box"))?)?
         s.failed = s.reached
-        if what == .Replaced { s.replaced = true }
+        if what == .Replaced { s.replaced = s.reached }
         keep_note("/desk", paired_way(paired_now()?), s)?
         put_text(THEN, "")?
     } catch {
@@ -97,7 +97,7 @@ test "a reviewed pairing that replaces one with an earlier key of this device st
             let k = keep("OldKey")
             defer close_keeper(move k)
             let old = Guest { mine: identity_of("OldKey"), who: identity_of(KEY) }
-            note_sight(meet_party("/desk", BOX, .None, .Some(old)), .Reached, instant())
+            note_sight(guest_party(old), .Reached, instant())
             assert look()? == "box paired recent@1000"
         }
         let k = keep(OWN_KEY)

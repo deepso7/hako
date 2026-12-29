@@ -26,13 +26,15 @@ pub enum Liveness {
     /// contacts. It may be gone since.
     Recent
     /// A conversation is open in which it proved who it is, and something moved in it within the last 45 seconds: the
-    /// greeting, an answer, or content either way. Content that was sent only shows that the connection took it. If
-    /// nothing moves for longer, as while a slow device saves a large file, this ends although the conversation goes on.
+    /// greeting, an answer, or content either way. Content that was sent only shows that the connection took it, so it
+    /// keeps this up and never brings it back. If nothing moves for longer, as while a slow device saves a large file,
+    /// this ends although the conversation goes on.
     Connected
 }
 
 /// What is known about one way to a device. How well it proves who it is depends on the way: with a pairing by its key,
-/// over SSH by the host key and its ID, and in a folder of this machine only by the ID.
+/// over SSH by the host key and its ID, and in a folder of this machine only by the ID. For an enrolment only contacts
+/// count that `Transport.Processes` made as the record says.
 @derive(Copy)
 pub struct RouteState {
     pub live: Liveness = .Unknown
@@ -111,21 +113,21 @@ priv fn look_up(home: str, way: Way, mine: Option<Identity>) -> RouteState needs
     if s.run != run.number { return state }
     let now = instant()
     state.ago_ns = age(s.reached, now)
-    state.live = live_now(s, run, is_talking(home, way, record, run.number), now)
+    state.live = live_now(s, run, is_talking(home, s, now), now)
     state
 }
 
 priv fn live_now(s: Sighting, run: Run, talking: bool, now: Instant) -> Liveness {
-    if !s.replaced {
-        // An open conversation alone says nothing: either end may hang, or be gone, while the other one waits for it.
-        if talking && age(s.moved, now) is .Some(past) && past < STILL_NS { return .Connected }
+    // Only a greeting that was asked for after another device had answered shows that this one is back.
+    if !(s.replaced is .Some(t) && t.ticks > s.asked) {
+        if talking { return .Connected }
         if age(s.reached, now) is .Some(past) && past < run.every * 3 * SEC { return .Recent }
     }
     // The tries after one that failed change nothing until one works.
-    if s.failed.is_some() {
+    if s.failed is .Some(t) && t.ticks > s.greeted {
         return if age(s.failed, now) is .Some(past) && past < run.longest * SEC + LATE_NS { .Offline } else { .Unknown }
     }
-    if age(s.trying, now) is .Some(past) && past < TRY_NS { .Connecting } else { .Unknown }
+    if s.trying is .Some(t) && t.ticks > s.greeted && age(s.trying, now) is .Some(past) && past < TRY_NS { .Connecting } else { .Unknown }
 }
 
 /// The part of it that `Presence` can say.

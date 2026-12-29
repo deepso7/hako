@@ -170,11 +170,12 @@ phone  ID c2a9…
 
 IDs and keys are shown whole; they are cut short here.
 
-- **It shows what `hakod` found out.** The command contacts nobody itself. `hakod` notes in the Hako folder whether your enrolled devices answer, for as long as it runs.
-- **"Connected now" means that something moved** in an open conversation within the last 45 seconds. A long transfer stays so while its content moves. While nothing moves, as when a slow device saves a large file or has gone without a word, it soon ends.
+- **It shows what `hakod` found out.** The command contacts nobody itself. `hakod` notes in the Hako folder whether your enrolled devices answer, for as long as it runs. Only a contact that began while it ran counts as more than a date.
+- **It does not know yet whether paired devices answer.** `hako-paired` notes nothing about that, also when `hakod` runs it, so a pairing shows "presence unknown".
+- **"Connected now" means that something moved** in an open conversation within the last 45 seconds. A long transfer stays so while its content moves. While nothing moves, as when a slow device saves a large file or has gone without a word, it soon ends. While a file is sent, "moved" only means that the connection took more of it, so this can be a little late to end.
 - **"Last reached 12 s ago" is no connection.** The device answered then, and may be gone since. It is shown for three times `--every`.
 - **"Offline" means that the last try failed** and that the device has not answered for that long. It may be on all the same.
-- **"Presence unknown" does not mean off.** Nobody looks, as when `hakod` does not run, or there is no fresh evidence yet. That is also so right after `hakod` was started, and after this machine slept or its clock jumped, until the next contact. A device that you only send to is contacted only when something waits for it.
+- **"Presence unknown" does not mean off.** Nobody looks, as when `hakod` does not run, or there is no fresh evidence yet. That is also so right after `hakod` was started, and after this machine slept or its clock jumped, until the device answers something that was asked after that. In the middle of a long transfer that can take until the file is through, because what still comes in may have waited on this machine. A sleep or jump of less than 5 seconds goes unnoticed. A device that you only send to is contacted only when something waits for it.
 - **"Last seen" is a date** that also stays when `hakod` ends, until you remove the device.
 - **Only proof counts.** Over SSH that is the accepted host key and the enrolled ID. For a folder on this machine it is only the ID.
 - **It gives nobody any rights,** and stays on this machine. Other devices are not told whom you know or who answers.
@@ -315,8 +316,8 @@ Every report lists the expired items it met, again each time, so your program ke
 
 `list_states` fills that in by itself, and says more: a `Liveness` for each way to a device, and when it was last seen. The library notes who answered in every contact that proves it, in `seen/` in the Hako folder. Two things decide whether that says something about now:
 
-- **A program has to keep contact.** Call `open_keeper` with your transport's identity and your usual and longest wait, and hold it for as long as your program contacts its devices. Without one there is only the date. It never fails, and `keeper_trouble` says why others see nothing. What was noted before you opened it does not count.
-- **It is no permission.** Use `standing` and the calls themselves for that, never a `Liveness`. What a transport of your own proves about a device that is only enrolled is not known here, so such a device is always `Unknown`.
+- **A program has to keep contact.** Call `open_keeper` with your transport's identity and your usual and longest wait, and hold it for as long as your program contacts its devices. Without one there is only the date. It never fails, and `keeper_trouble` says why others see nothing. Open it before you contact anyone: a contact that began earlier gives only a date, also if it goes on.
+- **It is no permission.** Use `standing` and the calls themselves for that, never a `Liveness`. What a transport of your own proves about a device that is only enrolled is not known here, so such a contact is not noted, also if the record says `ssh` or `local`. For those only `Transport.Processes` with `Start.Program` counts, because it says with `take_dialed` that it went where the record says. Hako trusts that answer, so a layer of yours that goes elsewhere must not pass it on as if it went there.
 
 A list can be incomplete, so look at its `unusable` and `unlisted` too.
 

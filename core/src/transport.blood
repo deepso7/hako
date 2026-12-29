@@ -21,6 +21,12 @@ pub service Transport {
     /// Never something the other device said, or what was only asked for. `sync_paired_over` says nothing
     /// to a device whose key this does not answer, so without a proof there is no contact.
     fn proved() -> Option<Identity> { .None }
+    /// Where the last `open` really went, whether or not it worked, if that was the way that the peer's record says.
+    /// Answers once and then forgets it. Hako takes a contact as a sign of an enrolled device only if this is the place
+    /// that is enrolled, and trusts the answer. So leave it out in a transport of your own: such a contact works as any
+    /// other, and says nothing about whether the device answers in the place that is recorded. A layer that only passes
+    /// calls on passes this on too.
+    fn take_dialed() -> Option<Peer> { .None }
     /// Adds the next bytes to `into`, waiting at most `timeout_ns` for the first. Answers how many, or
     /// 0 at the end. Fails with `TimedOut` when none came. Read a bounded amount: what the device has
     /// sent beyond that should wait on its side.
@@ -53,18 +59,26 @@ pub layer Transport.Processes(move start: Start): Transport needs { std.sys.Proc
     // The child of the open connection, if there is one.
     let held: Shared<Mutex<Vec<std.sys.IoChild>>> = std.sync.Shared.new_mutex(Vec.new_linear<std.sys.IoChild>())
     defer release_child(move held)
+    // Whom `open` started a program for as the record says, until that is asked for.
+    let dialed: Shared<Mutex<Option<Peer>>> = std.sync.Shared.new_mutex(Option<Peer>.None)
 
     fn check(peer: Peer) fails { Problem } {
         let _ = start_command(start, peer)?
     }
     fn open(peer: Peer) fails { Lost } {
+        dialed.with_mutex { mut d => d = .None }
         let cmd = try { start_command(start, peer)? } catch { Problem { text, .. } => fail Lost { reason: text } }
+        // A command that is the same for every peer does not go by the record.
+        if start is .Program { .. } { dialed.with_mutex { mut d => d = .Some(peer.clone()) } }
         let child = try {
             std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
         } catch {
             std.sys.IoError { kind, .. } => fail Lost { reason: "could not start ${cmd.program}: ${kind.message()}" }
         }
         held.with_mutex { mut h => h.push_linear(move child) }
+    }
+    fn take_dialed() -> Option<Peer> {
+        dialed.with_mutex { mut d => std.mem.replace(mut d, Option<Peer>.None) }
     }
     fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
         held.with_mutex { mut h => h[0].read_stdout_within(mut into, timeout_ns)? }

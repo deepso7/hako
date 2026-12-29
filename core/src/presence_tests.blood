@@ -66,8 +66,29 @@ priv fn reach_box() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.
     assert try_box(KEY, idle_answers())? == "finished"
 }
 
+/// Runs `then` in a conversation in which the other end has just greeted. `asked` is when it was asked to.
+@inline
+priv fn while_talking<R>(party: Party, asked: Instant, then: (mut Progress) -> R fails E) -> R
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails E {
+    let p = new_progress(party)
+    let held = begin_talk(mut p, asked)
+    defer let_go(move held)
+    then(mut p)?
+}
+
+/// The box as it is enrolled now, on a way that went there.
+priv fn ssh_party(peer: Peer) -> Party needs { std.sys.Fs } { Party { dialed: true, ..meet_peer("/desk", peer) } }
+
+/// The device with these keys, or nobody.
+priv fn guest_party(guest: Guest) -> Party needs { std.sys.Fs } {
+    try { admit_party("/desk", guest)?.1 } catch {
+        Problem { .. } => Party { home: "/desk" }
+        std.sys.IoError { .. } => Party { home: "/desk" }
+    }
+}
+
 /// The box as it is paired now.
-priv fn box_party() -> Party needs { std.sys.Fs } { meet_party("/desk", BOX, .None, .Some(box_guest())) }
+priv fn box_party() -> Party needs { std.sys.Fs } { guest_party(box_guest()) }
 
 priv fn keep(key: str) -> Keeper needs { std.sys.Fs, std.sys.Random } { open_keeper("/desk", .Some(identity_of(key)), 30, 600) }
 
@@ -237,12 +258,12 @@ test "a device is connected from its greeting to the end of the conversation" {
 test "several conversations do not end each other, and one that is quiet does not count for long" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         idle_desk()?
-        let (box, content) = (box_party(), new_progress(box_party()))
         {
             let k = keep(OWN_KEY)
             defer close_keeper(move k)
-            while_talking(box, instant()) { =>
-                while_talking(box, instant()) { => assert look()? == "box paired connected@1000" }
+            let box = box_party()
+            while_talking(box, instant()) { mut content =>
+                while_talking(box, instant()) { mut _other => assert look()? == "box paired connected@1000" }
                 assert look()? == "box paired connected@1000"
                 // Content that leaves shows that the conversation goes on, and is no answer.
                 for _ in 0..20 {
@@ -254,6 +275,10 @@ test "several conversations do not end each other, and one that is quiet does no
                 assert look()? == "box paired connected@1000"
                 wait_s(1)
                 assert look()? == "box paired unknown@1000"
+                // Content that comes after that is a sign again, and what leaves is not.
+                note_moved(mut content, .Sent)
+                assert look()? == "box paired unknown@1000"
+                note_waiting(mut content)
                 note_moved(mut content, .Came)
                 assert look()? == "box paired connected@1645"
                 wait_s(45)
@@ -262,7 +287,7 @@ test "several conversations do not end each other, and one that is quiet does no
             assert look()? == "box paired recent@1645"
         }
         // One that began before the program that keeps contact now is no evidence for it.
-        while_talking(box, instant()) { =>
+        while_talking(box_party(), instant()) { mut content =>
             let k = keep(OWN_KEY)
             defer close_keeper(move k)
             wait_s(20)
@@ -272,7 +297,7 @@ test "several conversations do not end each other, and one that is quiet does no
         // The end of one is not noted. Without its lock it does not count, however fresh the note is.
         let k = keep(OWN_KEY)
         defer close_keeper(move k)
-        while_talking(box, instant()) { => assert look()? == "box paired connected@1710" }
+        while_talking(box_party(), instant()) { mut _content => assert look()? == "box paired connected@1710" }
         assert look()? == "box paired recent@1710"
     }
 }
@@ -325,18 +350,19 @@ test "only the paired key with the paired ID is seen, and nothing in a note lets
         reach_box()?
         assert look()? == "box paired recent@1000"
         // Another device in its place ends it at once.
+        wait_s(1)
         assert try_box(KEY, [hello_from(REPLY)])? == "wrong" && look()? == "box paired offline@1000"
         reach_box()?
         let good = std.sys.Fs.read_text(sighting_path("/desk", true, "box"))?
         put_text(sighting_path("/desk", true, "ghost"), good)?
         put_text(sighting_path("/desk", false, "box"), good)?
-        assert look()? == "box paired recent@1000" && pairing_names("/desk")? == ["box"] && peer_names("/desk")?.is_empty()
+        assert look()? == "box paired recent@1001" && pairing_names("/desk")? == ["box"] && peer_names("/desk")?.is_empty()
         for text in ["", "{", good.replace("\"bond\":\"", "\"bond\":\"0"), good.replace(BOX, REPLY), good.replace(r#""v":1"#, r#""v":2"#)] {
             put_text(sighting_path("/desk", true, "box"), text)?
             assert look()? == "box paired unknown"
         }
         reach_box()?
-        assert look()? == "box paired recent@1000"
+        assert look()? == "box paired recent@1001"
     }
 }
 
@@ -376,11 +402,23 @@ test "a program with a new key has no evidence for a pairing with the old one" {
     }
 }
 
+/// Says that it went where it was told to, as Hako's own transport does.
+layer GoesThere: Transport needs { Transport } {
+    let went: Shared<Mutex<Option<Peer>>> = std.sync.Shared.new_mutex(Option<Peer>.None)
+
+    fn open(peer: Peer) fails { Lost } {
+        went.with_mutex { mut w => w = .Some(peer.clone()) }
+        Transport.open(peer)?
+    }
+    fn take_dialed() -> Option<Peer> { went.with_mutex { mut w => std.mem.replace(mut w, Option<Peer>.None) } }
+    ..
+}
+
 /// One contact with the box over SSH, answered as written here.
 priv fn try_ssh(answers: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
     let talk = new_talk(answers, 0)
     defer std.sync.Shared.release_mutex(move talk)
-    provide { ScriptedTransport(talk, .None, .None), Report.Silent } { let _ = sync_all_over("/desk")? }
+    provide { ScriptedTransport(talk, .None, .None), GoesThere, Report.Silent } { let _ = sync_all_over("/desk")? }
 }
 
 test "being enrolled and being paired are two ways with states of their own" {
@@ -392,6 +430,7 @@ test "being enrolled and being paired are two ways with states of their own" {
         defer close_keeper(move enrolled)
         try_ssh(idle_answers())?
         assert look()? == "box enrolled recent@1000 paired unknown"
+        wait_s(1)
         try_ssh([hello_from(REPLY)])?
         assert look()? == "box enrolled offline@1000 paired unknown"
         // Another place, where nobody has looked.
@@ -408,10 +447,10 @@ test "being enrolled and being paired are two ways with states of their own" {
         // A place that no sync takes any more.
         save_peer("/desk", ssh_route(true, true))?
         try_ssh(idle_answers())?
-        assert look()? == "box enrolled recent@1000 paired unknown"
+        assert look()? == "box enrolled recent@1001 paired unknown"
         let bad = Peer { address: "-x", ..ssh_route(true, true) }
         save_peer("/desk", bad)?
-        note_sight(meet_party("/desk", BOX, .Some(bad), .None), .Reached, instant())
+        note_sight(ssh_party(bad), .Reached, instant())
         assert look()? == "box enrolled unknown paired unknown"
     }
 }
@@ -528,8 +567,8 @@ test "a conversation from before a device was paired or enrolled anew does not h
         let (paired, enrolled) = (keep(OWN_KEY), open_keeper("/desk", .None, 30, 600))
         defer close_keeper(move paired)
         defer close_keeper(move enrolled)
-        while_talking(box_party(), instant()) { =>
-            while_talking(meet_party("/desk", BOX, .Some(ssh_route(true, true)), .None), instant()) { =>
+        while_talking(box_party(), instant()) { mut _paired =>
+            while_talking(ssh_party(ssh_route(true, true)), instant()) { mut _enrolled =>
                 assert look()? == "box enrolled connected@1000 paired connected@1000"
                 remove_peer("/desk", "box")?
                 save_peer("/desk", ssh_route(true, true))?
@@ -589,10 +628,10 @@ test "an answer counts from before it was asked for, also if the machine slept i
         provide { AheadOnceSlept } {
             let k = keep(OWN_KEY)
             defer close_keeper(move k)
-            let talk = new_talk(idle_answers(), 0)
+            let talk = new_talk([hello_from(BOX)], 0)
             defer std.sync.Shared.release_mutex(move talk)
             provide { ScriptedTransport(talk, .None, .Some(identity_of(KEY))), SleepsAtHello } {
-                assert outcome_text(contact_paired("/desk", box_guest(), "test")?) == "finished"
+                assert outcome_text(contact_paired("/desk", box_guest(), "test")?) == "lost"
             }
             assert look()? == "box paired unknown@1000"
             reach_box()?
@@ -631,10 +670,8 @@ test "a piece of content costs no look at the disk until it is time for another 
         idle_desk()?
         let k = keep(OWN_KEY)
         defer close_keeper(move k)
-        reach_box()?
         std.sys.Fs.write("/all", b"")?
-        provide { CountingAll } {
-            let content = new_progress(box_party())
+        while_talking(box_party(), instant()) { mut content => provide { CountingAll } {
             let start = std.sys.Fs.read("/all")?.len()
             for round in 0u64..4 {
                 let before = std.sys.Fs.read("/all")?.len()
@@ -650,25 +687,66 @@ test "a piece of content costs no look at the disk until it is time for another 
                 assert std.sys.Fs.read("/all")?.len() == after
                 wait_s(20)
             }
-        }
+        } }
     }
 }
 
-test "what comes right after the machine slept is no sign of when it was sent" {
+test "what comes after the machine slept counts only once the device has answered something said since" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         idle_desk()?
         let k = keep(OWN_KEY)
         defer close_keeper(move k)
-        while_talking(box_party(), instant()) { =>
-            let content = new_progress(box_party())
-            wait_s(30)
+        while_talking(box_party(), instant()) { mut content =>
+            wait_s(10)
+            note_asking(mut content, false)
+            wait_s(20)
             provide { Ahead(60) } {
-                note_moved(mut content, .Came)
+                // However much of it waited here, in whatever buffers, and whatever is sent meanwhile.
+                for _ in 0..100 {
+                    for what in [Moved.Came, .Sent] { note_moved(mut content, what) }
+                    wait_s(1)
+                }
+                // It may have answered this before.
+                note_answered(mut content)
                 assert look()? == "box paired unknown@1000"
+                // An answer that was there already when it was asked is none.
+                note_asking(mut content, true)
+                note_answered(mut content)
+                assert look()? == "box paired unknown@1000"
+                note_asking(mut content, false)
                 wait_s(1)
-                note_moved(mut content, .Came)
-                assert look()? == "box paired connected@1091"
+                note_answered(mut content)
+                assert look()? == "box paired connected@1191"
+                wait_s(20)
+                note_moved(mut content, .Sent)
+                wait_s(30)
+                assert look()? == "box paired connected@1191"
             }
+        }
+    }
+}
+
+test "content that piled up while this side was busy is no sign that the device is there" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        while_talking(box_party(), instant()) { mut content =>
+            // A long wait for the device is another matter.
+            note_waiting(mut content)
+            wait_s(50)
+            note_moved(mut content, .Came)
+            assert look()? == "box paired connected@1050"
+            wait_s(50)
+            for _ in 0..3 {
+                note_waiting(mut content)
+                note_moved(mut content, .Came)
+                wait_s(20)
+            }
+            assert look()? == "box paired unknown@1050"
+            note_asking(mut content, false)
+            note_answered(mut content)
+            assert look()? == "box paired connected@1160"
         }
     }
 }
@@ -753,7 +831,7 @@ test "content in many small pieces is not held up by notes, also when they canno
                     provide { Counting, ScriptedConnection(script), Slowly(ns, false) } {
                         serve_guest("/box", identity_of(OWN_KEY), identity_of(KEY))?
                     }
-                    assert ops_in(said(script)) == "ready stored" && length_of("/tries") <= most && length_of("/looks") <= 4 * most
+                    assert ops_in(said(script)) == "ready stored" && length_of("/tries") <= most && length_of("/looks") <= 4 * most + 4
                     // The one note that waits for its turn is the one for the greeting.
                     assert std.sys.Clock.now() - began - 1027 * ns.to_u64() <= TURNS * 5_000_000
                 }
@@ -906,11 +984,13 @@ test "no record that someone wrote by hand stops a reader or counts for more tha
         for wall in limits {
             for ticks in [0u64, std.u64.MAX] {
                 let at = Option<Instant>.Some(Instant { ticks, wall })
-                let s = Sighting { last: .Some(wall), reached: at, trying: at, failed: at, moved: at, ..std.json.decode<Sighting>(good)? }
+                let s = Sighting { last: .Some(wall), reached: at, trying: at, failed: at, talks: [Movement { talk: ticks, at: Instant { ticks, wall } }], ..std.json.decode<Sighting>(good)? }
                 put_text(note, std.json.encode(s))?
                 assert look()?.starts_with("box paired unknown")
-                while_talking(box, instant()) { => {} }
-                note_moved(mut new_progress(box), .Came)
+                while_talking(box, instant()) { mut content =>
+                    content.heard = 0
+                    note_moved(mut content, .Came)
+                }
                 put_text(note, good)?
             }
         }

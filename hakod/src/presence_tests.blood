@@ -146,6 +146,24 @@ layer Away: hako.Transport needs { std.sys.Clock } {
     fn close() {}
 }
 
+/// Says where it went, as Hako's own transport does.
+layer Told(went: hako.Peer): hako.Transport needs { hako.Transport } {
+    fn take_dialed() -> Option<hako.Peer> { .Some(went.clone()) }
+    ..
+}
+
+test "where a contact went is passed on" {
+    provide { std.sys.Clock.Test } {
+        let contacts: Mutex<Vec<Contact>> = Mutex.new([])
+        defer drop_contacts(move contacts)
+        let there = enrolled("box", "1")
+        provide { Away, Told(there), Timed(contacts) } {
+            assert hako.Transport.take_dialed() is .Some(p) && p.address == there.address
+        }
+        provide { Away, Timed(contacts) } { assert hako.Transport.take_dialed().is_none() }
+    }
+}
+
 test "the time of a contact is taken before connecting" {
     provide { std.sys.Clock.Test } {
         let contacts: Mutex<Vec<Contact>> = Mutex.new([])
