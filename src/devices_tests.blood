@@ -344,8 +344,9 @@ test "a closed end shows at once on this machine, and over TCP only once somethi
     }
 }
 
-// The outputs of a scripted watch, kept in files of a simulated disk: what was written in `/log`, one write after the other
-// with a "|" before each, how many pieces find room in `/room`, and how many nanoseconds were waited for some in `/waited`.
+// The outputs of a scripted watch, kept in files of a simulated disk. `/log` has what was written, with a "|" before each
+// output and each error line, and `/err` the very bytes of the errors. `/room` is how many bytes find room, `/waited` how
+// many nanoseconds were waited for some, and `/stuck` how many writes a real pipe would have made wait.
 
 priv fn number_in(path: str) -> i64 needs { std.sys.Fs } {
     let text: Option<str> = try std.sys.Fs.read_text(path)
@@ -361,12 +362,19 @@ priv fn script_log() -> str needs { std.sys.Fs } {
     text ?? ""
 }
 
+priv fn error_bytes() -> Vec<u8> needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = try std.sys.Fs.read("/err")
+    got ?? []
+}
+
 priv fn log_more(text: str) needs { std.sys.Fs } {
     let _saved: Option<()> = try std.sys.Fs.write("/log", std.bytes.of_str("${script_log()}|$text"))
 }
 
-/// An error line starts with "!". The reader leaves at the output numbered `leaves`, and every piece of an error takes room.
-layer Script(leaves: i64, code: i32, blocks: bool): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+/// An error line starts with "!". The reader leaves at the output numbered `leaves`. Each write of an error takes
+/// `cost_ns`.
+layer Script(leaves: i64, code: i32, blocks: bool, cost_ns: i64): std.sys.Stdio
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock.TestControl } {
     fn write_out(bytes: [u8]) fails { std.sys.IoError } {
         log_more(std.text.from_utf8_lossy(bytes))
         add_to("/outputs", 1)
@@ -374,17 +382,27 @@ layer Script(leaves: i64, code: i32, blocks: bool): std.sys.Stdio needs { std.sy
     }
     fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
         if blocks { fail std.sys.io(.WouldBlock, "<stderr>") }
-        add_to("/room", -1)
-        log_more("!${std.text.from_utf8_lossy(bytes)}")
+        let size = bytes.len().to_i64()
+        if size > number_in("/room") { add_to("/stuck", 1) }
+        add_to("/room", -size)
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: cost_ns })
+        let all = error_bytes()
+        // The next piece of a line that is not ended yet belongs to it.
+        let is_new = all.is_empty() || all[all.len() - 1] == '\n'
+        for b in bytes { all.push(b) }
+        std.sys.Fs.write("/err", all)?
+        let text = std.text.from_utf8_lossy(bytes)
+        if is_new { log_more("!$text") } else { std.sys.Fs.write("/log", std.bytes.of_str("${script_log()}$text"))? }
     }
     ..
 }
 
-layer Room: std.sys.Poll needs { std.sys.Poll, std.sys.Fs, std.sys.Clock.TestControl } {
+/// Says that there is room once at least `least` bytes are free.
+layer Room(least: i64): std.sys.Poll needs { std.sys.Poll, std.sys.Fs, std.sys.Clock.TestControl } {
     fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {}
     fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
         out.clear()
-        if number_in("/room") > 0 {
+        if number_in("/room") >= least {
             out.push(std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: false, writable: true, hangup: false, error: false })
             return 1
         }
@@ -395,39 +413,121 @@ layer Room: std.sys.Poll needs { std.sys.Poll, std.sys.Fs, std.sys.Clock.TestCon
     ..
 }
 
-test "a warning is told whole and once however slowly it is read, and nothing waits long for that" {
+/// Everything that was written to standard error so far.
+priv fn all_errors() -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(error_bytes()) }
+
+test "a warning is told whole and once however slowly it is read, and no write waits" {
+    // A pipe on Linux, and a named one on macOS.
+    for (piece, least) in [(512u64, 4096i64), (1, 1)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.SystemStdio } {
+            // Two bytes for each of these, after seven others, so that a piece ends within a character.
+            let long = "x"
+            for _ in 0..600 { long.push("é") }
+            let all: Vec<str> = [long.clone(), "second", "third"]
+            let c = Complaints { piece }
+            provide { Room(least), Script(0, 0, false, 0) } {
+                tell_trouble(mut c, all)
+                // One grace for the whole look, not one for each warning.
+                assert number_in("/waited") == GRACE_NS.to_i64() && c.told.is_empty() && c.line.is_empty() && script_log() == ""
+                add_to("/room", least + 700)
+                tell_trouble(mut c, all)
+                let begun = error_bytes().len()
+                assert begun > 0 && begun < 1208 && c.told.len() == 1 && number_in("/stuck") == 0
+                // A line that was begun is ended, although it is not so any more. One that never was is not told late.
+                add_to("/room", 100_000)
+                tell_trouble(mut c, ["third"])
+                assert all_errors() == "hako: $long\nhako: third\n" && c.told.len() == 1 && c.told.contains("third")
+                tell_trouble(mut c, ["third"])
+                assert all_errors() == "hako: $long\nhako: third\n"
+                // It came back.
+                tell_trouble(mut c, [])
+                tell_trouble(mut c, ["third"])
+                assert all_errors() == "hako: $long\nhako: third\nhako: third\n"
+            }
+            provide { Room(least), Script(0, 0, true, 0) } {
+                tell_trouble(mut c, ["fourth"])
+                assert c.done == 0 && std.text.from_utf8_lossy(c.line) == "hako: fourth\n"
+            }
+            provide { Room(least), Script(0, 0, false, 0) } {
+                tell_trouble(mut c, ["fourth"])
+                assert all_errors().ends_with("hako: third\nhako: fourth\n") && c.done == c.line.len() && number_in("/stuck") == 0
+            }
+        }
+    }
+}
+
+test "a warning goes on at the very byte where there was no more room, also within a character" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.SystemStdio } {
-        let filler: Vec<u8> = Vec.filled(1200, 'x')
-        let long = std.text.from_utf8_lossy(filler)
-        let all: Vec<str> = [long.clone(), "second", "third"]
-        let c = Complaints {}
-        provide { Room, Script(0, 0, false) } {
-            tell_trouble(mut c, all)
-            // One grace for the whole look, not one for each warning.
-            assert number_in("/waited") == GRACE_NS.to_i64() && c.told.is_empty() && c.rest.is_empty() && script_log() == ""
-            add_to("/room", 1)
-            tell_trouble(mut c, all)
-            assert script_log().len() == 2 + COMPLAINT_PIECE && c.told.len() == 1
-            // A line that was begun is ended, although it is not so any more. One that never was is not told late.
-            add_to("/room", 9)
-            tell_trouble(mut c, ["third"])
-            assert script_log().replace("|!", "") == "hako: $long\nhako: third\n" && c.told.len() == 1 && c.told[0] == "third"
-            let so_far = script_log()
-            tell_trouble(mut c, ["third"])
-            assert script_log() == so_far
-            // It came back.
-            tell_trouble(mut c, [])
-            tell_trouble(mut c, ["third"])
-            assert script_log() == "$so_far|!hako: third\n"
+        let c = Complaints { piece: 1 }
+        let want = std.bytes.of_str("hako: é漢🙂 z\nhako: ü\n")
+        provide { Room(1), Script(0, 0, false, 0) } {
+            for i in 0..want.len() {
+                add_to("/room", 1)
+                tell_trouble(mut c, ["é漢🙂 z", "ü"])
+                assert error_bytes() == want[0..i + 1].to_vec() && number_in("/stuck") == 0
+            }
+            add_to("/room", 100)
+            tell_trouble(mut c, ["é漢🙂 z", "ü"])
+            assert error_bytes() == want
         }
-        provide { Room, Script(0, 0, true) } {
-            tell_trouble(mut c, ["fourth"])
-            assert std.text.from_utf8_lossy(c.rest) == "hako: fourth\n"
+    }
+}
+
+test "many warnings take no look for longer than its grace, however fast they are read, and all are told in the end" {
+    for piece in [512u64, 1] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.SystemStdio } {
+            let all: Vec<str> = []
+            for i in 0..300 { all.push("trouble $i") }
+            let c = Complaints { piece }
+            add_to("/room", 1_000_000)
+            // Each write takes a millisecond.
+            let cost: i64 = 1_000_000
+            provide { Room(1), Script(0, 0, false, cost) } {
+                let looks: u64 = 0
+                while c.told.len() < all.len() || c.done < c.line.len() {
+                    let (since, before) = (std.sys.Clock.now(), error_bytes().len())
+                    tell_trouble(mut c, all)
+                    assert error_bytes().len() > before && std.sys.Clock.now() - since <= GRACE_NS + cost.to_u64()
+                    looks += 1
+                    assert looks < 100
+                }
+                let want = std.text.join(["hako: $line\n" for line in all], "")
+                assert looks > 1 && all_errors() == want
+            }
         }
-        provide { Room, Script(0, 0, false) } {
-            tell_trouble(mut c, ["fourth"])
-            assert script_log().ends_with("|!hako: fourth\n") && c.rest.is_empty()
-        }
+    }
+}
+
+test "writing and waiting for room share the grace of one look" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let c = Complaints { piece: 1 }
+        add_to("/room", 1)
+        let since = std.sys.Clock.now()
+        provide { Room(1), Script(0, 0, false, 60_000_000) } { tell_trouble(mut c, ["trouble"]) }
+        assert error_bytes().len() == 1 && std.sys.Clock.now() - since == GRACE_NS && number_in("/waited") == 40_000_000
+    }
+}
+
+test "only what surely has room for more is written to in longer pieces" {
+    let st = std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 1, mode: 4480, dev: 0 }
+    assert piece_for(true, .None) == LONG_PIECE && piece_for(false, .None) == 1
+    for (mode, dev, kind, piece) in [
+        // An unnamed pipe, a named one, a socket, a terminal and a file.
+        (4480u16, 0u64, std.sys.FileKind.Other, LONG_PIECE), (4480, 9, .Other, 1), (49536, 0, .Other, 1), (8592, 9, .Other, 1),
+        (33152, 9, .File, LONG_PIECE),
+    ] {
+        assert piece_for(false, .Some(std.sys.Stat { mode, dev, kind, ..st })) == piece && piece_for(true, .Some(st)) == LONG_PIECE
+    }
+}
+
+test "looking at standard error leaves it open" {
+    provide { std.sys.Host } {
+        for _ in 0..3 { assert error_piece() > 0 }
+        std.sys.Stdio.write_err_bytes(b"")?
+        let fd = std.os.from_raw(2)
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+        let _ = std.os.into_raw(move fd)
+        assert st.is_some()
     }
 }
 
@@ -457,9 +557,9 @@ layer Changes(steps: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
 /// Each line that a watch tells while `steps` happen, and how it ended.
 priv fn scripted(steps: str, leaves: i64, code: i32) -> (Vec<str>, str)
     needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl } {
-    for path in ["/log", "/outputs"] { let _gone: Option<()> = try std.sys.Fs.remove(path) }
-    add_to("/room", 9999)
-    let end = provide { Changes(steps), Room, Script(leaves, code, false) } {
+    for path in ["/log", "/outputs", "/err"] { let _gone: Option<()> = try std.sys.Fs.remove(path) }
+    add_to("/room", 1_000_000)
+    let end = provide { Changes(steps), Room(4096), Script(leaves, code, false, 0) } {
         try { "${watch_devices("/home")?}" } catch {
             Problem { text, .. } => text
             std.sys.IoError { kind, .. } => kind.message()
@@ -486,7 +586,8 @@ test "watching tells trouble with the look that found it, again if it comes back
         let looks = script_log().split("~")
         assert looks[0].contains(bad) && looks[1].contains(gone) && !looks[2].contains("!")
         assert first.len() == 6 && first[0..2].to_vec() == ["desk", "box"] && first[2].starts_with(bad) && first[3..].to_vec() == ["box", gone, "box"]
-        // Two ways in which nothing can be read, one after the other and back. The other trouble goes on, and is not told again.
+        // Two ways in which nothing can be read, one after the other and back. The other trouble goes on, and is not
+        // told again.
         std.sys.Fs.write("/good.json", std.sys.Fs.read("/home/device.json")?)?
         let (all, _) = scripted("lose damage lose mend away", 2, std.os.EPIPE)
         assert all.len() == 7 && all[2].starts_with(bad) && all[3] == all[5] && all[3].starts_with("!hako: ") && all[4] != all[3] && all[6] == "box"
@@ -501,10 +602,12 @@ test "a reader that is gone ends the watch well, and any other trouble with its 
     }
 }
 
-/// Starts a watch whose errors go into a pipe at `$root/err` that nobody reads yet, and which it can never find closed.
+/// Starts a watch whose errors can go into a pipe at `$root/err`. Another program keeps that open and never reads it, until
+/// this test lets go of its end. So also a watch that waits there for ever ends with the test.
 priv fn watch_unheard(root: str, then: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("sh")
-    let script = "mkfifo \"$$1/err\" && exec 9<>\"$$1/err\" && $then"
+    let keep = "{ { exec 9<>\"$$1/err\"; exec cat <&6 >/dev/null; } & }"
+    let script = "mkfifo \"$$1/err\" && exec 6<&0 && $keep && $then"
     for a in ["-c", script, program(), root.clone()] { std.sys.arg(mut cmd, a) }
     cmd.env = .Some(["HAKO_HOME=$root/desk", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"])
     std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
@@ -514,6 +617,11 @@ priv fn damage_many(root: str, count: u64) needs { std.sys.Fs } fails { std.sys.
     for i in 0..count { std.sys.Fs.write("$root/desk/peers/bad$i.json", b"{")? }
 }
 
+/// How long the 1000 warnings of the test below may take in all once somebody reads them. Each look tells some for 100 ms
+/// at most, and there is one each second. On macOS each byte into a named pipe is a write of its own, about 100,000 of
+/// them, so that takes more looks, and how many depends on the machine. Nothing else in the test may take longer there.
+priv const LATE_NS: u64 = if std.os.linux() { 20_000_000_000 } else { 60_000_000_000 }
+
 test "warnings that nobody reads hold up neither the news nor the end, and one who reads them late gets each once" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("hako") { root =>
@@ -521,7 +629,7 @@ test "warnings that nobody reads hold up neither the news nor the end, and one w
             // More than any pipe takes.
             damage_many(root, 1000)?
             {
-                let c = watch_unheard(root, "exec \"$$0\" devices --watch 2>&9")?
+                let c = watch_unheard(root, "exec \"$$0\" devices --watch 2>\"$$1/err\"")?
                 defer std.sys.IoChild.abort(move c)
                 let said = std.bytes.Bytes.new()
                 assert hears(mut c, mut said, "  this device may send files and collect replies\n")
@@ -533,7 +641,7 @@ test "warnings that nobody reads hold up neither the news nor the end, and one w
                 let got = std.bytes.Bytes.new()
                 let since = std.sys.Clock.now()
                 let lines: u64 = 0
-                while lines < 1000 && std.sys.Clock.now() - since < 20_000_000_000 {
+                while lines < 1000 && std.sys.Clock.now() - since < LATE_NS {
                     let n = try { std.sys.Fs.read_some(late, mut got)? } catch { std.sys.IoError { .. } => 0 }
                     if n == 0 { let _ = c.wait_within(20_000_000)? }
                     lines = std.text.from_utf8_lossy(got.view_of()).split("\n").len() - 1
@@ -546,7 +654,26 @@ test "warnings that nobody reads hold up neither the news nor the end, and one w
             }
             // Its reader leaves while they are stuck.
             std.sys.Fs.remove("$root/err")?
-            let c = watch_unheard(root, "{ \"$$0\" devices --watch 2>&9; echo \"ended $$?\" >&2; } | { head -n 1; sleep 1.5; }")?
+            let c = watch_unheard(root, "{ \"$$0\" devices --watch 2>\"$$1/err\"; echo \"ended $$?\" >&2; } | { head -n 1; sleep 1.5; }")?
+            defer std.sys.IoChild.abort(move c)
+            let end = std.bytes.Bytes.new()
+            assert c.read_stderr_within(mut end, 20_000_000_000)? > 0 && std.text.from_utf8_lossy(end.view_of()) == "ended 0\n"
+        }?
+    }
+}
+
+test "an unnamed pipe of errors that nobody reads does not keep the watch from ending" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            damage_many(root, 1000)?
+            let cmd = std.sys.command("sh")
+            // Its errors go to one who keeps that pipe open and never reads it, until this test lets go of its own end.
+            let watch = "{ \"$$0\" devices --watch 2>&3; echo \"ended $$?\" >&5; }"
+            let script = "{ { $watch | { head -n 1; sleep 1.5; } >/dev/null; } 3>&1 | { exec 7<&0; cat <&6 >/dev/null; }; } 5>&2 6<&0"
+            for a in ["-c", script, program()] { std.sys.arg(mut cmd, a) }
+            cmd.env = .Some(["HAKO_HOME=$root/desk", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"])
+            let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
             defer std.sys.IoChild.abort(move c)
             let end = std.bytes.Bytes.new()
             assert c.read_stderr_within(mut end, 20_000_000_000)? > 0 && std.text.from_utf8_lossy(end.view_of()) == "ended 0\n"
