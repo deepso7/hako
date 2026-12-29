@@ -79,7 +79,7 @@ test "every change of what a device may do is saved, and changes nothing else" {
                     assert r.code == 0 && r.err == "" && r.out.contains(may_text(to_accept, to_collect)) && r.out.contains(who_text(box.id, box.key))
                     assert pairs_text(desk.home)? == before.replace(rights(accept, collect), rights(to_accept, to_collect))
                     assert r.out.contains("It is still paired") == (word == "nothing")
-                    assert r.out.contains("That stays as it is, and \"hako peer remove box\" forgets it")
+                    assert r.out.contains("The device with ID ${box.id} is also enrolled with \"hako peer\" as box") && r.out.contains("does not limit what is done that way")
                     assert rest_of(desk.home)? == rest
                 }
             }
@@ -341,7 +341,8 @@ test "what was saved is no failure, although nobody reads what is said then" {
             assert run_unread(desk.home, change_args("box", "nothing"))? == "exit 0\n" && pairs_text(desk.home)?.contains(rights(false, false))
             assert run_unread(desk.home, ["unpair", "box"])? == "exit 0\n" && pairs_text(desk.home)? == ""
             std.sys.Fs.write("${desk.home}/pairs/box.json", b"{")?
-            assert run_unread(desk.home, ["unpair", "box"])? == "exit 0\n" && pairs_text(desk.home)? == ""
+            let damaged = run_unread(desk.home, ["unpair", "box"])?
+            assert damaged.contains("These are enrolled, and stay as they are: box") && damaged.ends_with("exit 0\n") && pairs_text(desk.home)? == ""
             assert run_unread(desk.home, ["unpair", "box"])?.ends_with("exit 1\n") && hako.find_peer(desk.home, "box")?.id == box.id
         }?
     }
@@ -435,7 +436,8 @@ test "any record that cannot be used stops giving, is named, and never stops tak
                         assert std.sys.Fs.read_text("${desk.home}/pairs/box.json")?.contains(rights(true, false))
                     }
                     let less = run_paired(desk.home, change_args("box", "nothing"))?
-                    assert less.code == 0 && less.err == "" && std.sys.Fs.read_text("${desk.home}/pairs/box.json")?.contains(rights(false, false))
+                    assert less.code == 0 && std.sys.Fs.read_text("${desk.home}/pairs/box.json")?.contains(rights(false, false))
+                    assert less.err.contains("these enrolments cannot be read, so nobody can tell whether one is for the device of this pairing: far.") == (folder == "peers")
                     // It could have the same key, if it is a pairing.
                     let ended = run_paired(desk.home, ["unpair", "box"])?
                     assert ended.code == 0 && ended.err.contains("the pairing of far cannot be read") == (folder == "pairs")
@@ -511,7 +513,7 @@ test "ending a pairing leaves the enrolment and everything kept, and says so" {
             let _ = hako.save_paired(desk.home, link_key(desk.key), link_key(box.key), "$root/file")?
             let rest = rest_of(desk.home)?
             let r = run_paired(desk.home, ["unpair", "box"])?
-            assert r.code == 0 && r.out.contains(who_text(box.id, box.key)) && r.out.contains("\"hako peer remove box\" forgets it")
+            assert r.code == 0 && r.out.contains(who_text(box.id, box.key)) && r.out.contains("is also enrolled with \"hako peer\" as box") && r.out.contains("can still be a way to it")
             assert pairs_text(desk.home)? == "" && rest_of(desk.home)? == rest
             let again = run_paired(desk.home, ["unpair", "box"])?
             assert again.code == 1 && again.err.contains("box is not paired here") && hako.find_peer(desk.home, "box")?.id == box.id
@@ -559,12 +561,21 @@ priv fn on_bad_disk(home: str, to: Option<hako.Allowed>) -> (str, str)
     (why, std.text.from_utf8_lossy(std.sys.Fs.read(path)?))
 }
 
+/// Whether it says after a disk error that nobody can tell yet, and how to look, and not to use `unpair` again to make sure.
+priv fn says_unsure(why: str) -> bool {
+    why.contains("may have ended or not, and a power cut could still change that") && why.contains("Do not repeat the command, and let no script do that")
+        && why.contains("could end another pairing that has the name by now") && why.contains("It has no way to make sure of exactly this one")
+        && why.contains("\"hako devices\", which shows the whole ID and both keys") && why.contains("after the next restart of this device is there to stay")
+        && why.contains("so the record has to be repaired")
+        && !why.contains("hako-paired unpair") && !why.contains("peer remove") && !why.contains("until it succeeds") && !why.contains("gone for good")
+}
+
 /// Whether the advice after a disk error is to look first, and never to repeat the command as it was.
 priv fn says_to_look(why: str) -> bool {
     why.contains("do not just repeat this one, and let no script do that") && why.contains("\"hako devices\", which shows the whole ID and key")
         && why.contains("Nothing is certain until a command succeeds") && why.contains("at all that is kept, with \"hako\"")
         && why.contains("is not listed as paired any more") && why.contains("nobody can tell whose it is")
-        && why.contains("which does not have to count now") && why.contains("or it is too long. Those have to be repaired")
+        && why.contains("which does not have to count now") && why.contains("so the record has to be repaired") && !why.contains("hako-paired unpair")
         && !why.contains("until it succeeds") && !why.contains("same command") && !why.contains("peer remove")
 }
 
@@ -596,7 +607,7 @@ test "after a disk error nobody is told to repeat a command, but which device it
 
             // The name is another device by now. What was said names the old one, so that comparing shows it.
             let (gone, _) = on_bad_disk(desk.home, .None)?
-            assert says_to_look(gone) && gone.contains("may have ended or not") && gone.contains(about) && gone.contains("once more. It then fails and says that box is not paired here, which confirms that it is gone for good")
+            assert says_unsure(gone) && gone.contains("This was about box with ID ${box.id}, paired by its key ${box.key} and with this device's key ${desk.key}. No other pairing is meant.")
             assert run_paired(desk.home, ["unpair", "box"])?.err.contains("box is not paired here") && pairs_text(desk.home)? == ""
             pair_for(desk, other, false, false)?
             let now = hako.list_devices(desk.home, .None)?.known[0].clone()
@@ -614,7 +625,7 @@ test "after a disk error nobody is told to repeat a command, but which device it
 
             std.sys.Fs.write("${desk.home}/pairs/box.json", b"{")?
             let (torn, _) = on_bad_disk(desk.home, .None)?
-            assert says_to_look(torn) && torn.contains("its ID and key are not known here") && !torn.contains("This was about")
+            assert says_unsure(torn) && torn.contains("its ID and keys are not known here") && !torn.contains("This was about")
         }?
     }
 }
@@ -627,8 +638,8 @@ test "an unpair that the disk failed still names the other pairing with that key
             let twin = std.sys.Fs.read_text("${desk.home}/pairs/box.json")?.replace(r#""name":"box""#, r#""name":"twin""#).replace(box.id, SAMPLE_ID)
             std.sys.Fs.write("${desk.home}/pairs/twin.json", std.bytes.of_str(twin))?
             let (why, said) = on_bad_disk(desk.home, .None)?
-            assert says_to_look(why) && said.contains("the pairing of twin has the same key as the one of box")
-            assert said.contains("${may_text(true, false)}. It was left as it is") && said.contains("\"hako-paired unpair twin\" ends it too")
+            assert says_unsure(why) && said.contains("the pairing of twin has the same key as the one of box")
+            assert said.contains("${may_text(true, false)}. It was left as it is") && said.contains("still shows it with ID $SAMPLE_ID, \"hako-paired unpair twin\" ends it too")
             assert std.sys.Fs.read_text("${desk.home}/pairs/twin.json")? == twin
             // The next try has nothing to compare, so it could not say so any more.
             let again = run_paired(desk.home, ["unpair", "box"])?
@@ -1171,5 +1182,177 @@ test "a program that still runs with the old key goes by what is taken away, and
                 }?
             }?
         }
+    }
+}
+
+/// What another program can put in place of `was` under the same name.
+priv fn replacements(was: hako.Pairing, other: Side) -> Vec<(str, hako.Pairing)> {
+    [
+        ("other device", hako.Pairing { id: other.id.clone(), identity: link_key(other.key), ..was.clone() }),
+        ("other ID", hako.Pairing { id: SAMPLE_ID, ..was.clone() }), ("other key", hako.Pairing { identity: link_key(other.key), ..was.clone() }),
+        ("other key of this device", hako.Pairing { mine: link_key(SAMPLE_KEY), ..was.clone() }),
+        ("other sending", hako.Pairing { accept: !was.accept, ..was.clone() }), ("other collecting", hako.Pairing { collect: !was.collect, ..was.clone() }),
+    ]
+}
+
+test "a change is only for the pairing that it found first, and never touches one that takes its place" {
+    provide { std.sys.Host, minip2p.Native, Flush, Terminal.System } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box, other) = (set_up(root, "desk")?, set_up(root, "box")?, set_up(root, "other")?)
+            pair_for(desk, box, false, false)?
+            let record = "${desk.home}/pairs/box.json"
+            let first = hako.list_paired(desk.home, link_key(desk.key))?[0].clone()
+            // The key is read before each look at the pairing. Taking away does not read it, and only the library looks again.
+            let looks: Vec<(str, u64)> = [("minip2p.key", 1), ("minip2p.key", 2), ("lock", 1)]
+            for (accept, collect, to, gives) in [
+                (false, false, hako.Allowed { accept: true, collect: false }, true), (false, false, hako.Allowed { accept: true, collect: true }, true),
+                // Whoever takes sending back meanwhile must not get it undone, and neither is what they allow taken away.
+                (true, false, hako.Allowed { accept: true, collect: true }, true), (false, true, hako.Allowed { accept: true, collect: true }, true),
+                (true, false, hako.Allowed { accept: false, collect: true }, true), (false, true, hako.Allowed { accept: true, collect: false }, true),
+                (true, true, hako.Allowed { accept: false, collect: false }, false), (true, true, hako.Allowed { accept: true, collect: false }, false),
+            ] {
+                let was = hako.Pairing { accept, collect, ..first.clone() }
+                for (what, next) in replacements(was, other) {
+                    for (path, nth) in looks {
+                        if !gives && path != "lock" { continue }
+                        let theirs = std.json.encode(next)
+                        std.sys.Fs.write(record, std.bytes.of_str(std.json.encode(was)))?
+                        std.sys.Fs.write("${desk.home}/next.pairing", std.bytes.of_str(theirs))?
+                        let (how, said) = change_meanwhile(desk, to, path, nth, "other pairing", false)?
+                        let at = "$what at $path $nth"
+                        // It came in time, and it stays as the other program made it.
+                        assert !std.sys.Fs.exists("${desk.home}/next.pairing")? && "$at ${std.sys.Fs.read_text(record)?}" == "$at $theirs"
+                        assert !how.starts_with("exit ") && !how.contains("was saved") && !said.contains("Changed box")
+                        let refused = if path != "lock" {
+                            "is not as it was when this command began"
+                        } else if what.starts_with("other sending") || what.starts_with("other collecting") {
+                            "has changed meanwhile, and was left like that"
+                        } else {
+                            "was paired anew with another ID or key"
+                        }
+                        assert "$at: $how".contains(refused) && how.contains("changed nothing, so what is paired there now still counts as it is") && how.contains("decide anew")
+                        // The hint for a mixed change is about the first one, by its ID and both keys.
+                        let mixed = gives && (accept || collect) && !(to.accept && to.collect) && path != "lock"
+                        assert said.contains("whole or not at all") == mixed
+                        if mixed { assert said.contains("still shows box with ID ${box.id}, paired by its key ${box.key} and with this device's key ${desk.key}, use") }
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// Unpairs "box" while `next` takes its place right before the lock is taken. Answers why it failed, or "exit " and its code.
+priv fn unpair_meanwhile(home: str, next: hako.Pairing) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$home/next.pairing", std.bytes.of_str(std.json.encode(next)))?
+    provide { Meanwhile(home, "$home/lock", 1, "other pairing"), std.sys.Stdio.Capture } {
+        try { "exit ${unpair(home, "box")?}" } catch {
+            hako.Problem { text, .. } => text
+            e => fail e
+        }
+    }
+}
+
+test "unpair ends the pairing that it found first, whatever that allows by then, and no other one" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box, other) = (set_up(root, "desk")?, set_up(root, "box")?, set_up(root, "other")?)
+            pair_for(desk, box, true, false)?
+            let record = "${desk.home}/pairs/box.json"
+            let was = hako.list_paired(desk.home, link_key(desk.key))?[0].clone()
+            for (what, next) in replacements(was, other) {
+                std.sys.Fs.write(record, std.bytes.of_str(std.json.encode(was)))?
+                let how = unpair_meanwhile(desk.home, next)?
+                if what.starts_with("other sending") || what.starts_with("other collecting") {
+                    assert "$what $how" == "$what exit 0" && pairs_text(desk.home)? == ""
+                } else {
+                    assert "$what $how".contains("was paired anew with another ID or key") && how.contains("still counts as it is") && std.sys.Fs.read_text(record)? == std.json.encode(next)
+                }
+            }
+            // One that was damaged when it looked, and is a good one by then.
+            std.sys.Fs.write(record, b"{")?
+            assert unpair_meanwhile(desk.home, was)?.contains("can be read, so look at it first") && std.sys.Fs.read_text(record)? == std.json.encode(was)
+        }?
+    }
+}
+
+test "enrolments are told by the ID of the device, under any name, and never with advice to remove one" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+            let peer = hako.Peer { v: hako.LAYOUT, name: "box", id: box.id.clone(), transport: "ssh", address: "me@box", send: true, back: true }
+            let same = std.json.encode(peer)
+            let other = std.json.encode(hako.Peer { id: SAMPLE_ID, ..peer.clone() })
+            let renamed = std.json.encode(hako.Peer { name: "attic", ..peer.clone() })
+            let neighbour = std.json.encode(hako.Peer { name: "shed", id: SAMPLE_ID, ..peer.clone() })
+            // What is enrolled, and then what has to be told: the names with this ID, whether the name is another device's,
+            // and the names that cannot be read. "@" stands for a link, which is never read.
+            let cases: Vec<(str, Vec<(str, str)>, Vec<str>, bool, str)> = [
+                ("nothing", [], [], false, ""), ("same", [("box", same.clone())], ["box"], false, ""),
+                ("other device", [("box", other.clone())], [], true, ""), ("other name", [("attic", renamed.clone())], ["attic"], false, ""),
+                ("both names", [("attic", renamed.clone()), ("box", same.clone())], ["attic", "box"], false, ""),
+                ("other device and other name", [("attic", renamed.clone()), ("box", other.clone())], ["attic"], true, ""),
+                ("neighbour", [("shed", neighbour.clone())], [], false, ""), ("damaged", [("box", "{")], [], false, "box"),
+                ("unreadable", [("box", "@")], [], false, "box"), ("others unreadable", [("attic", "{"), ("shed", "@")], [], false, "attic, shed"),
+            ]
+            for (what, records, names, taken, unread) in cases {
+                for command in ["change", "unpair", "unpair a damaged one"] {
+                    pair_for(desk, box, true, true)?
+                    for (name, text) in records {
+                        let path = "${desk.home}/peers/$name.json"
+                        if text == "@" { std.sys.Fs.symlink("/nowhere", path)? } else { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+                    }
+                    if command == "unpair a damaged one" { std.sys.Fs.write("${desk.home}/pairs/box.json", b"{")? }
+                    let args: Vec<str> = if command == "change" { change_args("box", "nothing") } else { ["unpair", "box"] }
+                    let r = run_paired(desk.home, args)?
+                    assert "$what $command ${r.code}" == "$what $command 0" && !r.out.contains("peer remove") && !r.err.contains("peer remove")
+                    if command == "unpair a damaged one" {
+                        // Its ID is not known, so none of them can be ruled out.
+                        assert !r.out.contains("enrolled") && r.err.contains("nobody can tell whether the device of that pairing is also enrolled") != records.is_empty()
+                        for (name, _) in records { assert r.err.contains(name) }
+                    } else {
+                        assert r.out.split("The device with ID ${box.id} is also enrolled").len() == names.len() + 1
+                        for name in names { assert r.out.contains("as $name, for example over SSH. That stays as it is") }
+                        assert r.out.contains(if command == "change" { "does not limit what is done that way" } else { "can still be a way to it" }) != names.is_empty()
+                        assert r.err.contains("but for another device, with ID $SAMPLE_ID. That is not the device of this pairing, which has ID ${box.id}") == taken
+                        assert r.err.contains("these enrolments cannot be read") != unread.is_empty()
+                        assert unread.is_empty() || r.err.contains("is for the device of this pairing: $unread.")
+                        assert taken || !unread.is_empty() || r.err == ""
+                    }
+                    // Each is as before.
+                    for (name, text) in records {
+                        let path = "${desk.home}/peers/$name.json"
+                        if text != "@" { assert std.sys.Fs.read_text(path)? == text }
+                        std.sys.Fs.remove(path)?
+                    }
+                    if pairs_text(desk.home)? != "" { std.sys.Fs.remove("${desk.home}/pairs/box.json")? }
+                }
+            }
+        }?
+    }
+}
+
+test "without the record of this folder nothing is taken away and nobody is let in, and the pairing counts once it is repaired" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = two_paired(root)?
+            let (file, record) = ("$root/file", "${box.home}/device.json")
+            std.sys.Fs.write(file, b"file")?
+            let (good, pairs) = (std.sys.Fs.read(record)?, pairs_text(box.home)?)
+            while_serving(box.home) { at =>
+                std.sys.Fs.write(record, b"{")?
+                assert !run_paired(desk.home, send_args("send", file, at))?.out.contains("Delivered") && count(box.home, .In)? == 0
+                for args in [change_args("desk", "nothing"), ["unpair", "desk"]] {
+                    let r = run_paired(box.home, args)?
+                    assert r.code == 1 && r.out == "" && r.err.contains("device.json is damaged") && pairs_text(box.home)? == pairs
+                }
+            }?
+            std.sys.Fs.write(record, good)?
+            while_serving(box.home) { at =>
+                assert run_paired(desk.home, send_args("sync", "box", at))?.out.contains("Delivered file") && count(box.home, .In)? == 1
+                assert run_paired(box.home, ["unpair", "desk"])?.code == 0
+                assert !run_paired(desk.home, send_args("send", file, at))?.out.contains("Delivered") && count(box.home, .In)? == 1
+            }?
+        }?
     }
 }
