@@ -900,3 +900,284 @@ test "a program with the old key goes by what was allowed at that moment, until 
         }
     }
 }
+
+/// Says when it is ready, waits for the file "$$1", lets the box collect too, and then reads one line as a shell would for
+/// its next command. With `any_key` every key ends a pause and not only Ctrl-Q, which is how macOS starts a terminal.
+priv fn gated(any_key: bool) -> str {
+    let mode = if any_key { "ixany" } else { "-ixany" }
+    "stty ixon $mode && echo ready; until [ -e \"$$1\" ]; do sleep 0.05; done; \"$$0\" change box --allow send,collect; echo \"exit $$?\"; read -r x; echo \"got <$$x>\""
+}
+
+priv fn start_gated(home: str, any_key: bool) -> Screen
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    let gate = "$home.gate"
+    if std.sys.Fs.exists(gate)? { std.sys.Fs.remove(gate)? }
+    on_screen("/bin/sh", ["-c", gated(any_key), built("build/hako-paired"), gate], home)?
+}
+
+/// Trouble shows in that nothing is asked then.
+priv fn open_gate(home: str) needs { std.sys.Fs } {
+    let _opened: Result<(), std.sys.IoError> = try std.sys.Fs.write("$home.gate", b"")
+}
+
+/// Reads all that the terminal shows for `wait_ns`, so that what is missing in `Screen.text` after this was not shown.
+/// `Screen.runs_on` reads nothing. Answers false if the program ended.
+priv fn watched(mut s: Screen, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let since = std.sys.Clock.now()
+    while std.sys.Clock.now() - since < wait_ns {
+        let ended = try { s.child.wait_within(20_000_000)?.is_some() } catch { std.sys.IoError { .. } => true }
+        while try { std.sys.Fs.read_some(s.ours, mut s.said)? > 0 } catch { std.sys.IoError { .. } => false } {}
+        if ended { return false }
+    }
+    true
+}
+
+/// Starts another program that writes "held" to the terminal at `path`. Linux makes it wait while the terminal is paused.
+/// macOS can take what it writes and show it later.
+priv fn start_writer(path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "echo held >\"$$0\"", path.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+}
+
+/// Whether the other program ended by itself, once the terminal is not paused any more. Kills it if it did not.
+priv fn end_writer(move w: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    let ended = try w.wait_within(5 * SECOND)
+    std.sys.IoChild.abort(move w)
+    ended is .Ok(.Some(.Code(0)))
+}
+
+/// A desk that keeps one reply for the box, which may only send files.
+priv fn one_reply(root: str) -> (Side, Side)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.test.Asserts }
+    fails { std.sys.IoError, hako.Problem, std.Malformed } {
+    let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
+    pair_for(desk, box, true, false)?
+    let _ = keep_reply(desk, box, "one")?
+    (desk, box)
+}
+
+priv fn has_rights(home: str, want: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text("$home/pairs/box.json")?.contains(want) } catch { std.sys.IoError { .. } => false, std.Malformed { .. } => false }
+}
+
+/// Pastes `early` before `change` starts, and answers once it asks. Every step is only taken if the ones before it went as
+/// they should, and the terminal is closed in any case. Answers "" or the first step that did not.
+priv fn paste_early(desk: Side, early: str, agrees: bool) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let s = start_gated(desk.home, false)?
+    let went = Screen.shows(mut s, "ready")
+    let step = if went { "" } else { "ready" }
+    Screen.types(mut s, early)
+    // The terminal shows it once it has it, and nothing has read it yet.
+    if step == "" && !(Screen.shows(mut s, "marker") && !Screen.text(s).contains(QUESTION)) { step = "pasted" }
+    open_gate(desk.home)
+    if step == "" && !Screen.shows(mut s, QUESTION) { step = "asked" }
+    if step == "" && !(watched(mut s, SECOND / 2) && !Screen.text(s).contains("exit ") && has_rights(desk.home, rights(true, false))) { step = "not answered" }
+    if step == "" {
+        Screen.types(mut s, if agrees { "yes ${Screen.number(s)}\nmarker\n\x04marker" } else { "no\nmarker" })
+        if !Screen.shows(mut s, if agrees { "exit 0" } else { "exit 1" }) || !Screen.is_plain(s) { step = "ended" }
+    }
+    if step == "" {
+        Screen.types(mut s, "mine\n")
+        if !Screen.shows(mut s, "got <mine>") { step = "nothing left" }
+    }
+    let _ = Screen.close(move s)
+    if step == "" && !has_rights(desk.home, rights(true, agrees)) { "rights" } else { step }
+}
+
+test "what was pasted before `change` asks answers nothing, and is not left for the shell" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = one_reply(root)?
+            for early in ["yes\nyes 1234\nmarker\n", "no\nmarker", "\x04yes\n\x04\x04marker\n", "marker"] {
+                for agrees in [false, true] {
+                    pair_for(desk, box, true, false)?
+                    assert paste_early(desk, early, agrees)? == ""
+                }
+            }
+        }?
+    }
+}
+
+/// Pauses the terminal at the question and has another program write to it, and then answers. Otherwise as `paste_early`.
+priv fn answer_paused(desk: Side, any_key: bool, agrees: bool) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let s = start_gated(desk.home, any_key)?
+    open_gate(desk.home)
+    let step = if Screen.shows(mut s, QUESTION) { "" } else { "asked" }
+    Screen.types(mut s, "\x13")
+    let _ = watched(mut s, SECOND / 10)
+    let writer = try start_writer(s.theirs)
+    // Nothing else than the pause keeps this from being shown.
+    if step == "" && !(watched(mut s, SECOND) && !Screen.text(s).contains("held")) { step = "paused" }
+    let end = if agrees { "exit 0" } else { "exit 1" }
+    if step == "" {
+        Screen.types(mut s, "${if agrees { "yes ${Screen.number(s)}" } else { "no" }}\nmarker\n\x04marker\n\x04\x04mar")
+        if !any_key {
+            // The answer counts, and only the text about it waits for Ctrl-Q.
+            for _ in 0..50 { if watched(mut s, SECOND / 10) && has_rights(desk.home, rights(true, agrees)) { break } }
+            if !has_rights(desk.home, rights(true, agrees)) { step = "counts" }
+            if step == "" && !(watched(mut s, SECOND) && !Screen.text(s).contains("held") && !Screen.text(s).contains(end)) { step = "still paused" }
+            Screen.types(mut s, "\x11")
+        }
+    }
+    if step == "" && !(Screen.shows(mut s, end) && Screen.shows(mut s, "held") && Screen.is_plain(s)) { step = "ended" }
+    if step == "" {
+        Screen.types(mut s, "mine\n")
+        if !Screen.shows(mut s, "got <mine>") { step = "nothing left" }
+    }
+    // Also if a step failed, so that nothing is left waiting.
+    Screen.types(mut s, "\x11")
+    let wrote = if move writer is .Ok(w) { end_writer(move w) } else { false }
+    let _ = Screen.close(move s)
+    if step == "" && !wrote { step = "wrote" }
+    if step == "" && !has_rights(desk.home, rights(true, agrees)) { "rights" } else { step }
+}
+
+test "an answer to `change` counts at a paused terminal that another program writes to, and nothing is left for the shell" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = one_reply(root)?
+            for any_key in [false, true] {
+                for agrees in [false, true] {
+                    pair_for(desk, box, true, false)?
+                    assert "$any_key $agrees ${answer_paused(desk, any_key, agrees)?}" == "$any_key $agrees "
+                }
+            }
+        }?
+    }
+}
+
+/// Pastes, pauses the terminal, and only then lets `change` start. Otherwise as `paste_early`.
+priv fn ask_paused(desk: Side) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    let s = start_gated(desk.home, false)?
+    let step = if Screen.shows(mut s, "ready") { "" } else { "ready" }
+    Screen.types(mut s, "yes\nyes 1234\nmarker\nmarker")
+    if step == "" && !Screen.shows(mut s, "marker\nmarker") { step = "pasted" }
+    Screen.types(mut s, "\x13")
+    let _ = watched(mut s, SECOND / 10)
+    open_gate(desk.home)
+    if step == "" && !(watched(mut s, 3 * SECOND) && !Screen.text(s).contains("is paired as") && !Screen.text(s).contains(QUESTION)) { step = "paused" }
+    Screen.types(mut s, "\x11")
+    if step == "" && !Screen.shows(mut s, QUESTION) { step = "asked" }
+    if step == "" && !(watched(mut s, SECOND / 2) && !Screen.text(s).contains("exit ")) { step = "not answered" }
+    if step == "" {
+        Screen.types(mut s, "no\n")
+        if !Screen.shows(mut s, "exit 1") { step = "ended" }
+    }
+    if step == "" {
+        Screen.types(mut s, "mine\n")
+        if !Screen.shows(mut s, "got <mine>") { step = "nothing left" }
+    }
+    let _ = Screen.close(move s)
+    if step == "" && !has_rights(desk.home, rights(true, false)) { "rights" } else { step }
+}
+
+test "a terminal that is paused before `change` asks shows the question after Ctrl-Q, and an earlier paste does not answer it" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, _) = one_reply(root)?
+            assert ask_paused(desk)? == ""
+        }?
+    }
+}
+
+test "on Linux `change` throws input away while it and another program are held up at the terminal, and can be stopped" {
+    // macOS takes what they write while the terminal is paused, so neither has to be held up there.
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = one_reply(root)?
+            for agrees in [false, true] {
+                pair_for(desk, box, true, false)?
+                let s = on_screen(built("build/hako-paired"), change_args("box", "send,collect"), desk.home)?
+                let asked = Screen.shows(mut s, QUESTION)
+                Screen.types(mut s, "\x13")
+                let _ = watched(mut s, SECOND / 10)
+                let writer = try start_writer(s.theirs)
+                let paused = watched(mut s, SECOND / 2) && !Screen.text(s).contains("held")
+                Screen.types(mut s, "${if agrees { "yes ${Screen.number(s)}" } else { "no" }}\nmarker\n\x04marker\n\x04\x04mar")
+                paused = paused && watched(mut s, SECOND) && !Screen.text(s).contains("held")
+                // What was answered counts already. This ends a line that had no end, so that it would show.
+                let counts = has_rights(desk.home, rights(true, agrees))
+                Screen.types(mut s, "\n")
+                let left = waiting_at(s.theirs)
+                // It waits only to say how it went.
+                Screen.signals(s, 15)
+                let stopped = !Screen.runs_on(mut s, 2 * SECOND)
+                let held = if move writer is .Ok(w) {
+                    let early = try w.wait_within(0)
+                    Screen.types(mut s, "\x11")
+                    end_writer(move w) && early is .Ok(.None)
+                } else { false }
+                Screen.types(mut s, "\x11")
+                held = held && Screen.shows(mut s, "held")
+                let code = Screen.close(move s)
+                assert "$agrees $asked $paused $counts <$left> $stopped $held $code" == "$agrees true true true <\n> true true 143"
+            }
+        }?
+    }
+}
+
+/// A terminal whose input cannot be thrown away.
+layer StuckInput: Terminal {
+    fn forget_input() -> bool { false }
+    fn wait(_ns: u64) -> Waited { .Nothing }
+}
+
+layer SaysTerminal: std.sys.Stdio needs { std.sys.Stdio } {
+    fn is_tty(_fd: i32) -> bool { true }
+    ..
+}
+
+test "`change` does not ask if earlier input cannot be thrown away, saves nothing, and says so of a mixed change" {
+    provide { std.sys.Host, minip2p.Native, StuckInput } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = one_reply(root)?
+            let before = pairs_text(desk.home)?
+            let (why, said) = provide { std.sys.Stdio.Capture } {
+                let why = provide { SaysTerminal } {
+                    try {
+                        let _ = change_device(desk.home, hako.open_home(desk.home)?, "box", hako.Allowed { accept: false, collect: true })?
+                        "it was saved"
+                    } catch {
+                        hako.Problem { text, .. } => text
+                        _ => ?
+                    }
+                }
+                (why, std.sys.Stdio.Capture.stderr_text()?)
+            }
+            assert why.contains("so it was not asked. Nothing was changed") && !said.contains(QUESTION) && said.contains("whole or not at all")
+            assert said.contains(box.key) && pairs_text(desk.home)? == before
+        }?
+    }
+}
+
+test "a program that still runs with the old key goes by what is taken away, and is not said to let nobody in" {
+    provide { std.sys.Host } {
+        for ends in [false, true] {
+            std.test.with_temp_dir("hakop2p") { root =>
+                let (desk, box) = two_paired(root)?
+                let file = "$root/file"
+                std.sys.Fs.write(file, b"file")?
+                while_serving(box.home) { at =>
+                    std.sys.Fs.remove("${box.home}/minip2p.key")?
+                    hakop2p.make_key("${box.home}/minip2p.key")?
+                    assert run_paired(desk.home, send_args("send", file, at))?.code == 0 && count(box.home, .In)? == 1
+                    // More is refused, and less works.
+                    let less = run_paired(box.home, change_args("desk", "send"))?
+                    assert less.code == 0 && less.err.contains("may not count") && less.err.contains("only for a program that still runs with that key")
+                    assert run_paired(box.home, change_args("desk", "send,collect"))?.code == 1
+                    // Its replies are refused by now, so this is no full success, and the file still arrives.
+                    let sent = run_paired(desk.home, send_args("send", file, at))?
+                    assert sent.out.contains("Delivered file") && sent.err.contains("does not let its replies be collected") && count(box.home, .In)? == 2
+                    let last: Vec<str> = if ends { ["unpair", "desk"] } else { change_args("desk", "nothing") }
+                    assert run_paired(box.home, last)?.code == 0
+                    assert run_paired(desk.home, send_args("send", file, at))?.code != 0 && count(box.home, .In)? == 2
+                }?
+            }?
+        }
+    }
+}
