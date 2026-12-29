@@ -88,6 +88,9 @@ pub struct KnownDevice {
     /// was kept for exactly this pairing, or if there are `clashes`, because then nobody can tell who said it. An enrolment
     /// or another pairing that cannot be read can hide such a clash, and so can a folder of records that cannot be listed
     /// or is missing. This is still shown then, if this pairing itself can be read. So look at `unusable` and `unlisted`.
+    ///
+    /// Both can be empty and a clash hidden all the same: a record that is changed, replaced or removed while the records
+    /// are read can be missed, and nothing says so. The device said this itself, so never allow anything because of it.
     pub claims: Option<Claims> = .None
 }
 
