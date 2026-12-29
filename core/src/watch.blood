@@ -19,7 +19,9 @@ pub struct WatchedDevice {
     /// The same for its pairing.
     pub paired: Option<RouteState> = .None
     /// Whether nobody can tell now if this device may send files to it or collect its replies, because a record that decides
-    /// that cannot be read. `may_send` and `may_collect` are false then, which does not mean that it is forbidden.
+    /// that cannot be read: an enrolment, which may forbid it, or the pairing, if no enrolment with a usable place decides
+    /// alone. `may_send` and `may_collect` are false then, which does not mean that it is forbidden. `list_states` has no
+    /// such mark, and shows what the records that it can read allow.
     ///
     /// **It is no protection.** Hako takes a folder without `peers/` for one in which nothing is enrolled. So while that is
     /// missing it may send to a paired device what its enrolment forbids, and refuse that again once the folder is back.
@@ -37,6 +39,8 @@ pub struct PresenceWatch {
     /// Whether the folder of pairings had any when that was last known. A Hako folder in which nobody ever paired has none,
     /// and that is no trouble.
     priv had_pairings: bool = false
+    /// Whether any `poll` has worked yet.
+    priv has_asked: bool = false
 }
 
 /// `mine` is as for `list_states`.
@@ -48,6 +52,9 @@ pub fn PresenceWatch.new(home: str, mine: Option<Identity>) -> PresenceWatch {
 ///
 /// A record or a whole folder that went missing is looked for once more, so a device is `Removed` only if its records are
 /// known to be gone. While nobody can tell what this device may do with it, `rights_unknown` says so.
+///
+/// The records are read one after the other, so this is no snapshot of a single moment. One that is saved or replaced
+/// meanwhile can be missing or unknown until the next call.
 ///
 /// A state that came and went between two calls is not told, and the latest one always is. A record that cannot be read, or
 /// a folder of records that cannot be listed, is no removal. Until that works again the device has a `RouteState` for that
@@ -72,11 +79,12 @@ pub fn PresenceWatch.poll(mut w: PresenceWatch) -> Vec<PresenceEvent>
             events.push(.Removed { name: old.device.name.clone(), id: old.device.id.clone() })
         }
     }
-    // An enrolment that could not be used before, and was not even found just now.
+    // Enrolments that were there, and were not even found just now.
+    let before = if w.has_asked { [r.name.clone() for r in w.unusable if !r.paired] } else { enrolled_names(w.home, mut now) }
     let doubtful: Vec<str> = []
-    for r in w.unusable {
-        if r.paired || now.known.any({ d => d.device.name == r.name && d.device.enrolled.is_some() }) { continue }
-        if !is_gone(w.home, r.name, "", false, mut now) { doubtful.push(r.name.clone()) }
+    for name in before {
+        if now.known.any({ d => d.device.name == name && d.device.enrolled.is_some() }) { continue }
+        if !is_gone(w.home, name, "", false, mut now) { doubtful.push(name.clone()) }
     }
     let unsure = [doubtful.contains(d.device.name) || has_unknown_rights(d, known, now) for d in known]
     for i in 0..known.len() {
@@ -88,6 +96,7 @@ pub fn PresenceWatch.poll(mut w: PresenceWatch) -> Vec<PresenceEvent>
     for d in known { if !w.told.any({ old => is_same_device(d, old) && is_no_news(d, old) }) { events.push(.Changed(d.clone())) } }
     w.told = known
     w.had_pairings = had
+    w.has_asked = true
     w.unusable = now.unusable.clone()
     w.unlisted = now.unlisted.clone()
     events
@@ -140,13 +149,28 @@ priv fn with_unsure(home: str, d: WatchedDevice, told: [WatchedDevice], mut now:
     out
 }
 
+/// The names in the folder of enrolments. The first `poll` has nothing to compare with, so only this tells it that one was
+/// listed and then not found.
+priv fn enrolled_names(home: str, mut now: DeviceStates) -> Vec<str> needs { std.sys.Fs } {
+    if now.unlisted.any({ f => !f.paired }) { return [] }
+    try { record_names(records_of(home, false))? } catch {
+        std.sys.IoError { kind, .. } => {
+            now.unlisted.push(UnlistedFolder { paired: false, reason: storage_reason(kind) })
+            []
+        }
+    }
+}
+
 /// Whether what this device may do with `d` depends on a record that cannot be read. An enrolment forbids by its name, so
 /// one that cannot be read counts here whichever device it is for. That says nothing about who that device is.
 priv fn has_unknown_rights(d: WatchedDevice, known: [WatchedDevice], now: DeviceStates) -> bool {
-    let is_lost = d.paired.is_some() && d.device.paired.is_none()
-    // Its enrolment decides alone, unless nobody can be reached that way.
-    if d.device.enrolled.is_some() { return is_lost && d.device.reach is .Invalid { .. } }
     let name = d.device.name
+    let is_lost = d.paired.is_some() && d.device.paired.is_none()
+    if d.device.enrolled.is_some() {
+        // It decides alone, unless nobody can be reached that way. Then a pairing may still allow something.
+        return d.device.reach is .Invalid { .. } && d.device.paired.is_none()
+            && (is_lost || now.unlisted.any({ f => f.paired }) || now.unusable.any({ r => r.paired && r.name == name }))
+    }
     is_lost || now.unlisted.any({ f => !f.paired }) || now.unusable.any({ r => !r.paired && r.name == name })
         || known.any({ k => k.device.name == name && k.enrolled.is_some() && k.device.enrolled.is_none() })
 }

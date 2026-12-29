@@ -619,3 +619,75 @@ test "a missing folder of enrolments forbids nothing, and what was forbidden is 
         assert !may_send(enrolled_as("/desk", box)?) && !may_collect(enrolled_as("/desk", box)?) && rights(mut w)? == "box"
     }
 }
+
+test "the first look finds out that an enrolment went missing while it looked" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for (what, first, trouble, next) in [
+            (Midway.Blink, "box ?", "", "box send"), (.NeverFound, "box ?", "box enrolment unusable", "box send"),
+            (.FolderGone, "box ?", "peers unlisted", ""), (.RecordGone, "box send collect", "", ""),
+        ] {
+            idle_desk()?
+            save_peer("/desk", ssh_route(true, false))?
+            let w = PresenceWatch.new("/desk", .None)
+            // One that failed is no first look.
+            let device = std.sys.Fs.read_text("/desk/device.json")?
+            put_text("/desk/device.json", "{")?
+            let none: Option<Vec<PresenceEvent>> = try w.poll()
+            assert none.is_none()
+            put_text("/desk/device.json", device)?
+            provide { ChangesMidway("/desk/peers", what) } { assert rights(mut w)? == first && trouble_of(w) == trouble }
+            assert rights(mut w)? == next && trouble_of(w) == if what is .FolderGone { trouble } else { "" } && rights(mut w)? == ""
+            if what is .FolderGone {
+                std.sys.Fs.rename("/desk/peers-away", "/desk/peers")?
+                assert rights(mut w)? == "box send" && trouble_of(w) == ""
+            }
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "a place that cannot be used decides nothing, so a pairing that cannot be read leaves rights unknown, whoever saw it before" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for (address, damaged, healthy) in [("-x", "box ?", "box send collect"), ("me@far.example", "box send", "box send")] {
+            idle_desk()?
+            save_peer("/desk", Peer { address: address.clone(), ..ssh_route(true, address == "-x") })?
+            let old = PresenceWatch.new("/desk", .None)
+            assert rights(mut old)? == healthy
+            let pairing = std.sys.Fs.read_text("/desk/pairs/box.json")?
+            put_text("/desk/pairs/box.json", "{")?
+            let first = PresenceWatch.new("/desk", .None)
+            assert rights(mut first)? == damaged && rights(mut old)? == damaged && rights(mut first)? == ""
+            put_text("/desk/pairs/box.json", pairing)?
+            assert rights(mut first)? == healthy && rights(mut old)? == healthy
+            provide { Unlistable("/desk/pairs", .Denied) } {
+                let second = PresenceWatch.new("/desk", .None)
+                assert rights(mut second)? == damaged && rights(mut old)? == damaged && trouble_of(second) == "pairs unlisted"
+            }
+            assert rights(mut old)? == healthy
+            // Another pairing says nothing about this one, and without any there is no trouble at all.
+            std.sys.Fs.remove("/desk/pairs/box.json")?
+            put_text("/desk/pairs/shed.json", "{")?
+            let alone = if address == "-x" { "box" } else { "box send" }
+            assert rights(mut PresenceWatch.new("/desk", .None))? == alone
+            std.sys.Fs.remove_tree("/desk/pairs")?
+            let never = PresenceWatch.new("/desk", .None)
+            for i in 0..3 { assert rights(mut never)? == if i == 0 { alone } else { "" } && trouble_of(never) == "" }
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "only the first look lists the enrolments once more" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        let w = PresenceWatch.new("/desk", .None)
+        let (first, alone) = looks(mut w)?
+        assert alone.starts_with("2 ") && first == alone.replace("2 ", "3 ")
+        for _ in 0..3 { assert looks(mut w)? == (alone.clone(), alone.clone()) }
+        // One that cannot be listed at all is not tried again.
+        std.sys.Fs.rename("/desk/peers", "/desk/away")?
+        let (missing, bare) = looks(mut PresenceWatch.new("/desk", .None))?
+        assert missing == bare
+    }
+}
