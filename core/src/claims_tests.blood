@@ -503,3 +503,110 @@ test "repeating a pairing by script goes on with what the device said, only whil
         assert box_claims()?.is_none()
     }
 }
+
+/// What is listed about the device `name`: its conflicts, whether its pairing counts, and the system that it named.
+priv fn shown_as(d: KnownDevice) -> (Vec<Clash>, Standing, Option<Platform>) {
+    (d.clashes.clone(), d.standing, if d.claims is .Some(c) { .Some(c.platform) } else { .None })
+}
+
+/// The one of `events` about `name`, which has to be a change.
+priv fn change_of(events: [PresenceEvent], name: str) -> WatchedDevice fails { Problem } {
+    for e in events { if e is .Changed(d) && d.device.name == name { return d.clone() } }
+    fail Problem { text: "no change of $name" }
+}
+
+test "a pairing that cannot be read hides that another one has its key, and only until it can be read again" {
+    for (hidden, hidden_id, left, left_id, system) in [
+        ("twin", REPLY, "box", BOX, Platform.Linux), ("box", BOX, "twin", REPLY, .MacOs),
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = claimed_box()?
+            // Hako refuses to make this one, but a restored folder can have it.
+            put_pairing("twin", REPLY, KEY)?
+            let .Some(twin) = read_pairing("/desk", "twin")? else { fail Problem { text: "the twin is not paired" } }
+            assert keep_claims("/desk", twin, words_of("macos", "phone", "files"))
+            let mine: Option<Identity> = .Some(identity_of(OWN_KEY))
+            let w = PresenceWatch.new("/desk", mine)
+            for round in 0..2 {
+                // Both can be read, at first and again after each time that one could not.
+                let both = list_devices("/desk", mine)?
+                let news = w.poll()?
+                assert both.known.len() == 2 && both.unusable.is_empty() && news.len() == 2 && w.unusable().is_empty()
+                for (name, id) in [("box", BOX), ("twin", REPLY)] {
+                    let d = known(both, name, id)?
+                    assert shown_as(d) == ([Clash.Key], Standing.Refused, Option<Platform>.None) && !is_admitted(d)?
+                    assert shown_as(change_of(news, name)?.device) == ([Clash.Key], Standing.Refused, Option<Platform>.None)
+                }
+                assert w.poll()?.is_empty()
+                if round == 1 { break }
+
+                provide { Unreadable("/desk/pairs/$hidden.json") } {
+                    let one = list_devices("/desk", mine)?
+                    assert one.known.len() == 1 && one.unusable.len() == 1 && one.unusable[0].paired && one.unusable[0].name == hidden
+                    // It counts for now, as what is shown says.
+                    let d = known(one, left, left_id)?
+                    assert shown_as(d) == (Vec<Clash>.new(), Standing.Current, .Some(system)) && is_admitted(d)?
+                    let told = w.poll()?
+                    assert told.len() == 2 && shown_as(change_of(told, left)?.device) == (Vec<Clash>.new(), Standing.Current, .Some(system))
+                    let gone = change_of(told, hidden)?
+                    assert gone.device.id == hidden_id && gone.paired.is_some() && gone.device.paired.is_none()
+                    assert shown_as(gone.device) == (Vec<Clash>.new(), Standing.Unchecked, Option<Platform>.None)
+                    assert w.poll()?.is_empty() && w.unusable().len() == 1
+                }
+            }
+        }
+    }
+}
+
+test "what a device said goes and comes back with the folder of pairings" {
+    for enrolled in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = claimed_box()?
+            if enrolled { save_peer("/desk", known_as("box", BOX))? }
+            let .Some(before) = box_claims()? else { fail Problem { text: "nothing was kept" } }
+            let w = PresenceWatch.new("/desk", .Some(identity_of(OWN_KEY)))
+            assert w.poll()?.len() == 1
+
+            std.sys.Fs.rename("/desk/pairs", "/desk/away")?
+            let news = w.poll()?
+            let d = change_of(news, "box")?
+            assert news.len() == 1 && d.paired.is_some() && d.device.paired.is_none() && d.device.enrolled.is_some() == enrolled
+            assert shown_as(d.device) == (Vec<Clash>.new(), Standing.Unchecked, Option<Platform>.None)
+            assert w.unlisted().len() == 1 && w.unlisted()[0].paired && w.poll()?.is_empty()
+            assert !list_devices("/desk", .None)?.known.any({ k => k.claims.is_some() })
+
+            std.sys.Fs.rename("/desk/away", "/desk/pairs")?
+            let back = w.poll()?
+            let again = change_of(back, "box")?.device
+            assert back.len() == 1 && again.standing == .Current && again.claims is .Some(c) && is_same_claims(c, before)
+            assert w.unlisted().is_empty() && w.poll()?.is_empty()
+        }
+    }
+}
+
+test "what a device said stays while the enrolments are away, and what it may do is not known then" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = claimed_box()?
+        save_peer("/desk", Peer { back: false, ..known_as("box", BOX) })?
+        let .Some(before) = box_claims()? else { fail Problem { text: "nothing was kept" } }
+        let w = PresenceWatch.new("/desk", .Some(identity_of(OWN_KEY)))
+        let first = change_of(w.poll()?, "box")?.device
+        assert first.may_send && !first.may_collect && first.claims.is_some()
+
+        std.sys.Fs.rename("/desk/peers", "/desk/away")?
+        let news = w.poll()?
+        let d = change_of(news, "box")?
+        assert news.len() == 1 && d.device.claims is .Some(c) && is_same_claims(c, before)
+        assert d.device.paired.is_some() && d.device.standing == .Current && d.device.clashes.is_empty()
+        // It is known that there was an enrolment, and not what it forbids.
+        assert d.enrolled is .Some(r) && r.live == .Unknown && d.device.enrolled.is_none() && d.rights_unknown && !d.device.may_send && !d.device.may_collect
+        assert w.unlisted().len() == 1 && !w.unlisted()[0].paired && w.poll()?.is_empty()
+
+        std.sys.Fs.rename("/desk/away", "/desk/peers")?
+        let back = w.poll()?
+        let whole = change_of(back, "box")?
+        let again = whole.device
+        assert back.len() == 1 && !whole.rights_unknown && again.enrolled.is_some() && again.may_send && !again.may_collect
+        assert again.claims is .Some(e) && is_same_claims(e, before) && w.unlisted().is_empty() && w.poll()?.is_empty()
+    }
+}

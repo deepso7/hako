@@ -86,7 +86,8 @@ pub struct KnownDevice {
     pub clashes: Vec<Clash> = []
     /// What it said about itself when it was paired. **Not proved,** so show it only as its own words. `.None` if nothing
     /// was kept for exactly this pairing, or if there are `clashes`, because then nobody can tell who said it. An enrolment
-    /// that cannot be read, or a folder of them that cannot be listed, can hide such a clash, and then this is still shown.
+    /// or another pairing that cannot be read can hide such a clash, and so can a folder of records that cannot be listed
+    /// or is missing. This is still shown then, if this pairing itself can be read. So look at `unusable` and `unlisted`.
     pub claims: Option<Claims> = .None
 }
 
