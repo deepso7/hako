@@ -118,6 +118,21 @@ pub struct Devices {
 /// `mine` is this device's own identity, as for `list_paired`, which leaves out pairings with an earlier key.
 /// Here they are listed as `OldKey`. Without `mine` nothing tells them apart, and they are `Unchecked`.
 pub fn list_devices(home: str, mine: Option<Identity>) -> Devices needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    scan_devices(home, mine, mut [])?
+}
+
+/// A record by its exact name alone.
+priv struct RecordName {
+    name: str
+    paired: bool
+    /// Whether the folder had it a moment before.
+    was_listed: bool = false
+}
+
+/// As `list_devices`. Adds to `missed` each record that was listed and then not found: it was removed just then, or its
+/// folder was moved, or something is replacing it.
+priv fn scan_devices(home: str, mine: Option<Identity>, mut missed: Vec<RecordName>) -> Devices
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let out = Devices { mine: open_home(home)?, known: [], unusable: [], unlisted: [] }
     // As `enrolled_as` decides: without the folder there is no enrolment, but one that cannot be listed may
     // hold one that forbids something.
@@ -136,6 +151,8 @@ pub fn list_devices(home: str, mine: Option<Identity>) -> Devices needs { std.sy
                     name: p.name.clone(), id: p.id.clone(), enrolled: .Some(p.clone()), reach: reach_of(p), paired: .None,
                     may_send: p.send, may_collect: p.back,
                 })
+            } else {
+                missed.push(RecordName { name: name.clone(), paired: false, was_listed: true })
             }
             continue
         } catch {
@@ -153,7 +170,11 @@ pub fn list_devices(home: str, mine: Option<Identity>) -> Devices needs { std.sy
     for name in paired {
         let reason = try {
             if out.mine.v != PAIRED_LAYOUT { fail Problem { text: "this folder has not been upgraded for pairing" } }
-            if read_pairing(home, name)? is .Some(p) { add_pairing(mut out, p, barred) }
+            if read_pairing(home, name)? is .Some(p) {
+                add_pairing(mut out, p, barred)
+            } else {
+                missed.push(RecordName { name: name.clone(), paired: true, was_listed: true })
+            }
             continue
         } catch {
             Problem { text, .. } => text

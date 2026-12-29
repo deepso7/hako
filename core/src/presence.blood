@@ -70,7 +70,10 @@ pub struct DeviceStates {
 /// that does not count, or a place that is `Invalid`.
 pub fn list_states(home: str, mine: Option<Identity>) -> DeviceStates
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
-    let all = list_devices(home, mine)?
+    states_of(home, list_devices(home, mine)?)
+}
+
+priv fn states_of(home: str, all: Devices) -> DeviceStates needs { std.sys.Fs, std.sys.Clock } {
     let states: Vec<(Option<RouteState>, Option<RouteState>)> = []
     for d in all.known {
         let enrolled: Option<RouteState> = if d.enrolled is .Some(p) {

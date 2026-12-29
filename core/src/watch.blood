@@ -6,7 +6,7 @@ pub enum PresenceEvent {
     /// The device is new to the subscriber, or was enrolled, paired or allowed something else, or what is known about
     /// reaching it changed. That it was seen again is not told.
     Changed { device: WatchedDevice }
-    /// It is neither enrolled nor paired any more under this name and ID. If another device has the name now, this comes
+    /// It is neither enrolled nor paired any more under this name and ID, as far as every record with that name tells. If another device has the name now, this comes
     /// before that one is told.
     Removed { name: str, id: str }
 }
@@ -15,6 +15,9 @@ pub enum PresenceEvent {
 pub struct WatchedDevice {
     pub device: KnownDevice
     /// `.None` if it is not enrolled. If this is there and `device` has no enrolment, that cannot be read now.
+    ///
+    /// If both this and `paired` are `.None`, the records that it had are gone, and one with its name cannot be read. That
+    /// may be for this device or for another one, so it is not `Removed` before that is known.
     pub enrolled: Option<RouteState> = .None
     /// The same for its pairing.
     pub paired: Option<RouteState> = .None
@@ -36,11 +39,9 @@ pub struct PresenceWatch {
     /// What could not be used when it last asked.
     priv unusable: Vec<UnusableRecord>
     priv unlisted: Vec<UnlistedFolder>
-    /// Whether the folder of pairings had any when that was last known. A Hako folder in which nobody ever paired has none,
-    /// and that is no trouble.
+    /// Whether there may be pairings, as far as was last known. A Hako folder in which nobody ever paired has no folder for
+    /// them, and that is no trouble.
     priv had_pairings: bool = false
-    /// Whether any `poll` has worked yet.
-    priv has_asked: bool = false
 }
 
 /// `mine` is as for `list_states`.
@@ -51,7 +52,7 @@ pub fn PresenceWatch.new(home: str, mine: Option<Identity>) -> PresenceWatch {
 /// What is different since the last call, and the first time every device. Ask about once a second: it never waits.
 ///
 /// A record or a whole folder that went missing is looked for once more, so a device is `Removed` only if its records are
-/// known to be gone. While nobody can tell what this device may do with it, `rights_unknown` says so.
+/// known to be gone, and no other one with its name may be its own. While nobody can tell what this device may do with it, `rights_unknown` says so.
 ///
 /// The records are read one after the other, so this is no snapshot of a single moment. One that is saved or replaced
 /// meanwhile can be missing or unknown until the next call.
@@ -62,33 +63,38 @@ pub fn PresenceWatch.new(home: str, mine: Option<Identity>) -> PresenceWatch {
 /// nothing is forgotten, so ask again.
 pub fn PresenceWatch.poll(mut w: PresenceWatch) -> Vec<PresenceEvent>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
-    let now = list_states(w.home, w.mine)?
-    let had = check_pairings(w.home, w.had_pairings, mut now)
-    let events: Vec<PresenceEvent> = []
-    let known: Vec<WatchedDevice> = []
-    for d in now.known.clone() {
-        let found = WatchedDevice { device: d.device.clone(), enrolled: d.enrolled, paired: d.paired }
-        known.push(with_unsure(w.home, found, w.told, mut now))
+    let missed: Vec<RecordName> = []
+    let now = states_of(w.home, scan_devices(w.home, w.mine, mut missed)?)
+    for old in w.told {
+        // What is not there any more, by all that the scan read. If nothing of the device is, it can also have moved to the
+        // other folder since that was read.
+        let is_there = now.known.any { d => d.device.name == old.device.name && d.device.id == old.device.id }
+        for (paired, had) in [(true, old.paired.is_some()), (false, old.enrolled.is_some())] {
+            if had || !is_there { missed.push(RecordName { name: old.device.name.clone(), paired }) }
+        }
     }
+    let back: Vec<FoundAgain> = []
+    let had = look_again(w.home, w.had_pairings, missed, mut now, mut back)
+
+    let events: Vec<PresenceEvent> = []
+    let known = [WatchedDevice { device: d.device.clone(), enrolled: d.enrolled, paired: d.paired } for d in now.known]
     for old in w.told {
         if known.any({ d => is_same_device(d, old) }) { continue }
-        let kept = with_unsure(w.home, without_records(old), w.told, mut now)
-        if kept.enrolled.is_some() || kept.paired.is_some() {
-            known.push(kept)
+        if may_be_its(old, true, now, back) || may_be_its(old, false, now, back) {
+            known.push(without_records(old))
         } else {
             events.push(.Removed { name: old.device.name.clone(), id: old.device.id.clone() })
         }
     }
-    // Enrolments that were there, and were not even found just now.
-    let before = if w.has_asked { [r.name.clone() for r in w.unusable if !r.paired] } else { enrolled_names(w.home, mut now) }
-    let doubtful: Vec<str> = []
-    for name in before {
-        if now.known.any({ d => d.device.name == name && d.device.enrolled.is_some() }) { continue }
-        if !is_gone(w.home, name, "", false, mut now) { doubtful.push(name.clone()) }
-    }
-    let unsure = [doubtful.contains(d.device.name) || has_unknown_rights(d, known, now) for d in known]
     for i in 0..known.len() {
-        if !unsure[i] { continue }
+        let d = known[i].clone()
+        for old in w.told {
+            if !is_same_device(d, old) { continue }
+            // Nothing else is known about a way that it had.
+            if old.paired.is_some() && d.paired.is_none() && may_be_its(d, true, now, back) { known[i].paired = .Some(RouteState {}) }
+            if old.enrolled.is_some() && d.enrolled.is_none() && may_be_its(d, false, now, back) { known[i].enrolled = .Some(RouteState {}) }
+        }
+        if !has_unknown_rights(d, now, back) { continue }
         known[i].rights_unknown = true
         known[i].device.may_send = false
         known[i].device.may_collect = false
@@ -96,7 +102,6 @@ pub fn PresenceWatch.poll(mut w: PresenceWatch) -> Vec<PresenceEvent>
     for d in known { if !w.told.any({ old => is_same_device(d, old) && is_no_news(d, old) }) { events.push(.Changed(d.clone())) } }
     w.told = known
     w.had_pairings = had
-    w.has_asked = true
     w.unusable = now.unusable.clone()
     w.unlisted = now.unlisted.clone()
     events
@@ -120,89 +125,95 @@ priv fn without_records(d: WatchedDevice) -> WatchedDevice {
     }
 }
 
-/// Without its folder `list_states` shows no pairings and no trouble, as if nobody had ever paired. If there were some, says
-/// that the folder cannot be listed. Answers whether there are any, as far as is known. Looks at the disk only while there
-/// were pairings and none is found.
-priv fn check_pairings(home: str, had: bool, mut now: DeviceStates) -> bool needs { std.sys.Fs } {
-    if now.known.any({ d => d.device.paired.is_some() }) || now.unusable.any({ r => r.paired }) { return true }
-    if !had || now.unlisted.any({ f => f.paired }) { return had }
-    try {
-        !record_names(records_of(home, true))?.is_empty()
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            now.unlisted.push(UnlistedFolder { paired: true, reason: storage_reason(kind) })
-            true
-        }
-    }
-}
-
 priv fn records_of(home: str, paired: bool) -> str { if paired { pairing_dir(home) } else { "$home/peers" } }
 
-/// Adds each way that the device had and that is not known to be gone. Nothing else is known about it.
-priv fn with_unsure(home: str, d: WatchedDevice, told: [WatchedDevice], mut now: DeviceStates) -> WatchedDevice needs { std.sys.Fs } {
-    let out = d.clone()
-    for old in told {
-        if !is_same_device(d, old) { continue }
-        if old.paired.is_some() && out.paired.is_none() && !is_gone(home, d.device.name, d.device.id, true, mut now) { out.paired = .Some(RouteState {}) }
-        if old.enrolled.is_some() && out.enrolled.is_none() && !is_gone(home, d.device.name, d.device.id, false, mut now) { out.enrolled = .Some(RouteState {}) }
-    }
-    out
+/// Whether the scan read a record with this name, whoever it is for.
+priv fn has_record_of(now: DeviceStates, name: str, paired: bool) -> bool {
+    now.known.any { d => d.device.name == name && (if paired { d.device.paired.is_some() } else { d.device.enrolled.is_some() }) }
 }
 
-/// The names in the folder of enrolments. The first `poll` has nothing to compare with, so only this tells it that one was
-/// listed and then not found.
-priv fn enrolled_names(home: str, mut now: DeviceStates) -> Vec<str> needs { std.sys.Fs } {
-    if now.unlisted.any({ f => !f.paired }) { return [] }
-    try { record_names(records_of(home, false))? } catch {
-        std.sys.IoError { kind, .. } => {
-            now.unlisted.push(UnlistedFolder { paired: false, reason: storage_reason(kind) })
-            []
+/// A record that the scan did not find, and that was there a moment later. Only the next `poll` reads all of it.
+priv struct FoundAgain {
+    name: str
+    paired: bool
+    /// The device that it is for.
+    id: str
+}
+
+/// Looks once more for each record in `missed`, unless the scan did read it or says why it could not. Between listing the
+/// records and reading one of them a whole folder can be moved away. Only a folder that can be listed without the record
+/// shows that it is gone. Adds anything else to the trouble in `now`, or to `back`. Lists each folder once at most, and none
+/// if nothing was missed.
+///
+/// A folder without `pairs/` looks as if nobody had ever paired, so that is trouble only if there may have been pairings:
+/// `had` before, or in this scan. Answers whether there are any, as far as is known.
+priv fn look_again(home: str, had: bool, missed: [RecordName], mut now: DeviceStates, mut back: Vec<FoundAgain>) -> bool needs { std.sys.Fs } {
+    let seen = now.known.any({ d => d.device.paired.is_some() }) || now.unusable.any({ r => r.paired })
+        || now.unlisted.any({ f => f.paired }) || missed.any({ m => m.paired && m.was_listed })
+    let has_pairings = seen
+    for paired in [false, true] {
+        let all_gone = paired && had && !seen
+        let wanted: Vec<str> = []
+        for m in missed {
+            if m.paired == paired && !wanted.contains(m.name) && !has_record_of(now, m.name, paired) && !has_trouble(now, m.name, paired) { wanted.push(m.name.clone()) }
         }
-    }
-}
-
-/// Whether what this device may do with `d` depends on a record that cannot be read. An enrolment forbids by its name, so
-/// one that cannot be read counts here whichever device it is for. That says nothing about who that device is.
-priv fn has_unknown_rights(d: WatchedDevice, known: [WatchedDevice], now: DeviceStates) -> bool {
-    let name = d.device.name
-    let is_lost = d.paired.is_some() && d.device.paired.is_none()
-    if d.device.enrolled.is_some() {
-        // It decides alone, unless nobody can be reached that way. Then a pairing may still allow something.
-        return d.device.reach is .Invalid { .. } && d.device.paired.is_none()
-            && (is_lost || now.unlisted.any({ f => f.paired }) || now.unusable.any({ r => r.paired && r.name == name }))
-    }
-    is_lost || now.unlisted.any({ f => !f.paired }) || now.unusable.any({ r => !r.paired && r.name == name })
-        || known.any({ k => k.device.name == name && k.enrolled.is_some() && k.device.enrolled.is_none() })
-}
-
-/// Whether a way that the device had, and that was not found just now, has ended. Between listing the records and reading
-/// one of them a whole folder can be moved away, so this looks once more. Only a folder that can be listed and does not
-/// have the record, or has one of another device under that name, shows that. Adds any other reason to the trouble in `now`.
-/// Without an `id` nobody knows whose record it was, and any that is there counts.
-priv fn is_gone(home: str, name: str, id: str, paired: bool, mut now: DeviceStates) -> bool needs { std.sys.Fs } {
-    if now.unlisted.any({ f => f.paired == paired }) || now.unusable.any({ r => r.paired == paired && r.name == name }) { return false }
-    let names = try { record_names(records_of(home, paired))? } catch {
-        std.sys.IoError { kind, .. } => {
-            now.unlisted.push(UnlistedFolder { paired, reason: storage_reason(kind) })
-            return false
+        if wanted.is_empty() && !all_gone { continue }
+        let names = try { record_names(records_of(home, paired))? } catch {
+            std.sys.IoError { kind, .. } => {
+                if paired && kind is .NotFound && !had && !seen { continue }
+                now.unlisted.push(UnlistedFolder { paired, reason: storage_reason(kind) })
+                if paired { has_pairings = true }
+                continue
+            }
         }
+        if all_gone {
+            has_pairings = !names.is_empty()
+            // The folder is only just back, so none of them was read.
+            for name in names { if !wanted.contains(name) { wanted.push(name.clone()) } }
+        }
+        for name in wanted { if names.contains(name) { read_again(home, name, paired, mut now, mut back) } }
     }
-    if !names.contains(name) { return true }
+    has_pairings
+}
+
+priv fn read_again(home: str, name: str, paired: bool, mut now: DeviceStates, mut back: Vec<FoundAgain>) needs { std.sys.Fs } {
     let reason = try {
-        let found: Option<str> = if paired {
+        let id: Option<str> = if paired {
             if read_pairing(home, name)? is .Some(p) { .Some(p.id.clone()) } else { .None }
         } else {
             if read_peer(home, name)? is .Some(p) { .Some(p.id.clone()) } else { .None }
         }
-        // If the same device is back, the next `poll` reads all of it.
-        if found is .Some(now_there) { return !id.is_empty() && now_there != id }
+        if id is .Some(found) {
+            back.push(FoundAgain { name: name.clone(), paired, id: found })
+            return
+        }
         storage_reason(.NotFound)
     } catch {
         Problem { text, .. } => text
         std.sys.IoError { kind, .. } => storage_reason(kind)
     }
     now.unusable.push(UnusableRecord { name: name.clone(), paired, reason })
-    false
+}
+
+/// Whether a record with this name may be there and cannot be read. One that was read leaves no question, although its folder
+/// may have been moved right after that.
+priv fn has_trouble(now: DeviceStates, name: str, paired: bool) -> bool {
+    !has_record_of(now, name, paired)
+        && (now.unlisted.any({ f => f.paired == paired }) || now.unusable.any({ r => r.paired == paired && r.name == name }))
+}
+
+/// Whether a record that was not read may be for this very device.
+priv fn may_be_its(d: WatchedDevice, paired: bool, now: DeviceStates, back: [FoundAgain]) -> bool {
+    has_trouble(now, d.device.name, paired) || back.any { f => f.paired == paired && f.name == d.device.name && f.id == d.device.id }
+}
+
+/// Whether what this device may do with `d` depends on a record that was not read. An enrolment forbids by its name, so one
+/// counts here whichever device it is for. That says nothing about who that device is.
+priv fn has_unknown_rights(d: WatchedDevice, now: DeviceStates, back: [FoundAgain]) -> bool {
+    let is_pairing_unsure = d.device.paired.is_none() && may_be_its(d, true, now, back)
+    // It decides alone, unless nobody can be reached that way. Then a pairing may still allow something.
+    if d.device.enrolled.is_some() { return d.device.reach is .Invalid { .. } && is_pairing_unsure }
+    is_pairing_unsure || has_trouble(now, d.device.name, false) || back.any { f => !f.paired && f.name == d.device.name }
 }
 
 priv fn is_no_news(a: WatchedDevice, b: WatchedDevice) -> bool {
@@ -211,7 +222,8 @@ priv fn is_no_news(a: WatchedDevice, b: WatchedDevice) -> bool {
         && a.rights_unknown == b.rights_unknown && x.may_send == y.may_send && x.may_collect == y.may_collect && x.clashes == y.clashes && has_same_records(x, y)
 }
 
-priv fn live_of(r: Option<RouteState>) -> Option<Liveness> { if r is .Some(s) { .Some(s.live) } else { .None } }
+/// What is news about one way: how it is now, and whether the device was ever seen that way. Not each time that it answers.
+priv fn live_of(r: Option<RouteState>) -> Option<(Liveness, bool)> { if r is .Some(s) { .Some((s.live, s.last_seen.is_some())) } else { .None } }
 
 /// Whether both were read from the same records.
 priv fn has_same_records(a: KnownDevice, b: KnownDevice) -> bool {
