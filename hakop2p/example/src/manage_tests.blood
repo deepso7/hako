@@ -223,7 +223,9 @@ test "kept replies are shown whole before a device may collect them, and only a 
                 Screen.types(mut s, "no\n$rest")
                 assert Screen.shows(mut s, "exit 1")
                 Screen.types(mut s, "mine\n")
-                assert Screen.end(move s).out.contains("got <mine>") && pairs_text(desk.home)? == before
+                let r = Screen.end(move s)
+                // The terminal shows that it had the marker.
+                assert r.code == 0 && r.out.contains("marker") && r.out.contains("got <mine>") && pairs_text(desk.home)? == before
             }
             // Without collecting there is no question.
             assert run_paired(desk.home, change_args("box", "nothing"))?.code == 0
@@ -920,24 +922,15 @@ priv fn open_gate(home: str) needs { std.sys.Fs } {
     let _opened: Result<(), std.sys.IoError> = try std.sys.Fs.write("$home.gate", b"")
 }
 
-/// Reads all that the terminal shows for `wait_ns`, so that what is missing in `Screen.text` after this was not shown.
-/// `Screen.runs_on` reads nothing. Answers false if the program ended.
-priv fn watched(mut s: Screen, wait_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let since = std.sys.Clock.now()
-    while std.sys.Clock.now() - since < wait_ns {
-        let ended = try { s.child.wait_within(20_000_000)?.is_some() } catch { std.sys.IoError { .. } => true }
-        while try { std.sys.Fs.read_some(s.ours, mut s.said)? > 0 } catch { std.sys.IoError { .. } => false } {}
-        if ended { return false }
+/// Closes the terminal in any case. If each step went as it should, the shell has to end by itself, and the terminal to have
+/// taken all that was typed. Answers `step`, or else what was wrong with that.
+priv fn end_steps(move s: Screen, step: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if step != "" {
+        let _ = Screen.close(move s)
+        return step.clone()
     }
-    true
-}
-
-/// Starts another program that writes "held" to the terminal at `path`. Linux makes it wait while the terminal is paused.
-/// macOS can take what it writes and show it later.
-priv fn start_writer(path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("/bin/sh")
-    for a in ["-c", "echo held >\"$$0\"", path.clone()] { std.sys.arg(mut cmd, a) }
-    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+    let code = Screen.end(move s).code
+    if code == 0 { "" } else { "exit code $code" }
 }
 
 /// Whether the other program ended by itself, once the terminal is not paused any more. Kills it if it did not.
@@ -973,7 +966,7 @@ priv fn paste_early(desk: Side, early: str, agrees: bool) -> str
     if step == "" && !(Screen.shows(mut s, "marker") && !Screen.text(s).contains(QUESTION)) { step = "pasted" }
     open_gate(desk.home)
     if step == "" && !Screen.shows(mut s, QUESTION) { step = "asked" }
-    if step == "" && !(watched(mut s, SECOND / 2) && !Screen.text(s).contains("exit ") && has_rights(desk.home, rights(true, false))) { step = "not answered" }
+    if step == "" && !(Screen.runs_on(mut s, SECOND / 2) && !Screen.text(s).contains("exit ") && has_rights(desk.home, rights(true, false))) { step = "not answered" }
     if step == "" {
         Screen.types(mut s, if agrees { "yes ${Screen.number(s)}\nmarker\n\x04marker" } else { "no\nmarker" })
         if !Screen.shows(mut s, if agrees { "exit 0" } else { "exit 1" }) || !Screen.is_plain(s) { step = "ended" }
@@ -982,7 +975,7 @@ priv fn paste_early(desk: Side, early: str, agrees: bool) -> str
         Screen.types(mut s, "mine\n")
         if !Screen.shows(mut s, "got <mine>") { step = "nothing left" }
     }
-    let _ = Screen.close(move s)
+    step = end_steps(move s, step)
     if step == "" && !has_rights(desk.home, rights(true, agrees)) { "rights" } else { step }
 }
 
@@ -1007,18 +1000,18 @@ priv fn answer_paused(desk: Side, any_key: bool, agrees: bool) -> str
     open_gate(desk.home)
     let step = if Screen.shows(mut s, QUESTION) { "" } else { "asked" }
     Screen.types(mut s, "\x13")
-    let _ = watched(mut s, SECOND / 10)
-    let writer = try start_writer(s.theirs)
+    let _ = Screen.runs_on(mut s, SECOND / 10)
+    let writer = try write_held(s.theirs)
     // Nothing else than the pause keeps this from being shown.
-    if step == "" && !(watched(mut s, SECOND) && !Screen.text(s).contains("held")) { step = "paused" }
+    if step == "" && !(Screen.runs_on(mut s, SECOND) && !Screen.text(s).contains("held")) { step = "paused" }
     let end = if agrees { "exit 0" } else { "exit 1" }
     if step == "" {
         Screen.types(mut s, "${if agrees { "yes ${Screen.number(s)}" } else { "no" }}\nmarker\n\x04marker\n\x04\x04mar")
         if !any_key {
             // The answer counts, and only the text about it waits for Ctrl-Q.
-            for _ in 0..50 { if watched(mut s, SECOND / 10) && has_rights(desk.home, rights(true, agrees)) { break } }
+            for _ in 0..50 { if Screen.runs_on(mut s, SECOND / 10) && has_rights(desk.home, rights(true, agrees)) { break } }
             if !has_rights(desk.home, rights(true, agrees)) { step = "counts" }
-            if step == "" && !(watched(mut s, SECOND) && !Screen.text(s).contains("held") && !Screen.text(s).contains(end)) { step = "still paused" }
+            if step == "" && !(Screen.runs_on(mut s, SECOND) && !Screen.text(s).contains("held") && !Screen.text(s).contains(end)) { step = "still paused" }
             Screen.types(mut s, "\x11")
         }
     }
@@ -1027,10 +1020,10 @@ priv fn answer_paused(desk: Side, any_key: bool, agrees: bool) -> str
         Screen.types(mut s, "mine\n")
         if !Screen.shows(mut s, "got <mine>") { step = "nothing left" }
     }
-    // Also if a step failed, so that nothing is left waiting.
-    Screen.types(mut s, "\x11")
+    // So that nothing is left waiting. Otherwise the pause has ended, and the shell may have too.
+    if step != "" { Screen.types(mut s, "\x11") }
     let wrote = if move writer is .Ok(w) { end_writer(move w) } else { false }
-    let _ = Screen.close(move s)
+    step = end_steps(move s, step)
     if step == "" && !wrote { step = "wrote" }
     if step == "" && !has_rights(desk.home, rights(true, agrees)) { "rights" } else { step }
 }
@@ -1057,12 +1050,12 @@ priv fn ask_paused(desk: Side) -> str
     Screen.types(mut s, "yes\nyes 1234\nmarker\nmarker")
     if step == "" && !Screen.shows(mut s, "marker\nmarker") { step = "pasted" }
     Screen.types(mut s, "\x13")
-    let _ = watched(mut s, SECOND / 10)
+    let _ = Screen.runs_on(mut s, SECOND / 10)
     open_gate(desk.home)
-    if step == "" && !(watched(mut s, 3 * SECOND) && !Screen.text(s).contains("is paired as") && !Screen.text(s).contains(QUESTION)) { step = "paused" }
+    if step == "" && !(Screen.runs_on(mut s, 3 * SECOND) && !Screen.text(s).contains("is paired as") && !Screen.text(s).contains(QUESTION)) { step = "paused" }
     Screen.types(mut s, "\x11")
     if step == "" && !Screen.shows(mut s, QUESTION) { step = "asked" }
-    if step == "" && !(watched(mut s, SECOND / 2) && !Screen.text(s).contains("exit ")) { step = "not answered" }
+    if step == "" && !(Screen.runs_on(mut s, SECOND / 2) && !Screen.text(s).contains("exit ")) { step = "not answered" }
     if step == "" {
         Screen.types(mut s, "no\n")
         if !Screen.shows(mut s, "exit 1") { step = "ended" }
@@ -1071,7 +1064,7 @@ priv fn ask_paused(desk: Side) -> str
         Screen.types(mut s, "mine\n")
         if !Screen.shows(mut s, "got <mine>") { step = "nothing left" }
     }
-    let _ = Screen.close(move s)
+    step = end_steps(move s, step)
     if step == "" && !has_rights(desk.home, rights(true, false)) { "rights" } else { step }
 }
 
@@ -1085,8 +1078,8 @@ test "a terminal that is paused before `change` asks shows the question after Ct
 }
 
 test "on Linux `change` throws input away while it and another program are held up at the terminal, and can be stopped" {
-    // macOS takes what they write while the terminal is paused, so neither has to be held up there.
-    if !std.os.linux() { return }
+    // Only there a program is held up like that.
+    if !pauses_writers() { return }
     provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let (desk, box) = one_reply(root)?
@@ -1095,11 +1088,11 @@ test "on Linux `change` throws input away while it and another program are held 
                 let s = on_screen(built("build/hako-paired"), change_args("box", "send,collect"), desk.home)?
                 let asked = Screen.shows(mut s, QUESTION)
                 Screen.types(mut s, "\x13")
-                let _ = watched(mut s, SECOND / 10)
-                let writer = try start_writer(s.theirs)
-                let paused = watched(mut s, SECOND / 2) && !Screen.text(s).contains("held")
+                let _ = Screen.runs_on(mut s, SECOND / 10)
+                let writer = try write_held(s.theirs)
+                let paused = Screen.runs_on(mut s, SECOND / 2) && !Screen.text(s).contains("held")
                 Screen.types(mut s, "${if agrees { "yes ${Screen.number(s)}" } else { "no" }}\nmarker\n\x04marker\n\x04\x04mar")
-                paused = paused && watched(mut s, SECOND) && !Screen.text(s).contains("held")
+                paused = paused && Screen.runs_on(mut s, SECOND) && !Screen.text(s).contains("held")
                 // What was answered counts already. This ends a line that had no end, so that it would show.
                 let counts = has_rights(desk.home, rights(true, agrees))
                 Screen.types(mut s, "\n")
@@ -1112,7 +1105,6 @@ test "on Linux `change` throws input away while it and another program are held 
                     Screen.types(mut s, "\x11")
                     end_writer(move w) && early is .Ok(.None)
                 } else { false }
-                Screen.types(mut s, "\x11")
                 held = held && Screen.shows(mut s, "held")
                 let code = Screen.close(move s)
                 assert "$agrees $asked $paused $counts <$left> $stopped $held $code" == "$agrees true true true <\n> true true 143"
