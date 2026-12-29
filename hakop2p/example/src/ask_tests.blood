@@ -1,0 +1,190 @@
+namespace hakop2p.example
+
+// What a question does with input that came before it, on a terminal that is made up.
+
+priv struct Fake {
+    /// What the terminal was told, in this order: "f" to forget the input before a number was shown, "F" after that,
+    /// "w" to wait, and "s" for a wait that a signal ended.
+    log: str = ""
+    forgets: bool = true
+    watched: bool = true
+    /// Whether more input comes all the time.
+    endless: bool = false
+    /// How many waits a signal ends, and whether input shows after them.
+    signals: u64 = 0
+    late: bool = false
+    waits: u64 = 0
+}
+
+priv layer FakeTerminal(fake: view Mutex<Fake>): Terminal needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    fn forget_input() -> bool {
+        let asked = try { std.sys.Stdio.Capture.stderr_text()?.contains("type yes") } catch { std.Malformed { .. } => true }
+        let old = std.bytes.Bytes.new()
+        if fake.with({ mut f => f.forgets }) { let _read: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut old) }
+        fake.with { mut f =>
+            f.log.push(if asked { "F" } else { "f" })
+            f.forgets
+        }
+    }
+    fn wait(timeout_ns: u64) -> Waited {
+        fake.with { mut f =>
+            f.waits += 1
+            f.log.push(if f.waits <= f.signals { "s" } else { "w" })
+            if !f.watched { return Waited.Unknown }
+            if f.waits <= f.signals { return .Interrupted }
+            if f.late { f.late = false; return .Input }
+            if f.endless { .Input } else { .Nothing }
+        }
+    }
+}
+
+/// Asks on the terminal `start`, where the right answer is waiting already, or only clears it. Answers how that went,
+/// what was shown, what the terminal was told, and how long it took.
+priv fn on_fake(start: Fake, asks: bool) -> (str, str, str, u64)
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Random, std.sys.Clock } fails { std.Malformed } {
+    let number = try { 1000 + std.rand.below(9000)? } catch { std.os.Errno { .. } => 0 }
+    std.sys.Stdio.Capture.feed_text("yes $number\n")
+    let fake = Mutex.new(start.clone())
+    let since = std.sys.Clock.now()
+    let went = provide { FakeTerminal(fake) } { if asks { ask_pair() } else { clear_only() } }
+    let took = std.sys.Clock.now() - since
+    let Fake { log, .. } = Mutex.into_inner(move fake)
+    let shown = std.sys.Stdio.Capture.stderr_text()?
+    // Otherwise the waiting answer is not the right one, and the test shows nothing.
+    if shown.contains("type yes") && !shown.contains("type yes $number ") { return ("the test has another number", shown, log, took) }
+    (went, shown, log, took)
+}
+
+priv fn ask_pair() -> str needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, Terminal } {
+    try {
+        if confirm("the review\n", "pair")? { "agreed" } else { "no" }
+    } catch {
+        hako.Problem { text, .. } => text
+        std.sys.IoError { .. } => "trouble"
+    }
+}
+
+priv fn clear_only() -> str needs { std.sys.Clock, Terminal } {
+    drop_input()
+    ""
+}
+
+test "an answer that waits before the question never counts, even if it is the right one" {
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        let (went, shown, log, _) = on_fake(Fake {}, true)?
+        assert went == "no" && log == "fwf" && shown.starts_with("the review\nTo pair, type yes ")
+    }
+}
+
+test "nothing is asked if earlier input cannot be thrown away, and to find that out never takes long" {
+    let broken = [
+        Fake { forgets: false }, Fake { watched: false }, Fake { endless: true },
+    ]
+    for f in broken {
+        provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+            let (went, shown, log, took) = on_fake(f, true)?
+            assert went.contains("could not be thrown away") && went.contains("Nothing was changed")
+            assert shown == "the review\n" && took < 5 * SECOND
+        }
+    }
+}
+
+test "after a signal the quiet has to begin anew, but not for ever" {
+    // The second one is input that came while the program stood still.
+    for (f, want) in [(Fake { signals: 2 }, "fsswf"), (Fake { signals: 2, late: true }, "fsswfwf")] {
+        provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+            let (went, _, log, _) = on_fake(f, true)?
+            assert went == "no" && log == want
+        }
+    }
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        let (went, shown, _, took) = on_fake(Fake { signals: 1_000_000 }, true)?
+        assert went.contains("could not be thrown away") && shown == "the review\n" && took < 5 * SECOND
+    }
+}
+
+test "input is thrown away at once, even if nobody can see whether more comes" {
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        let (_, _, log, _) = on_fake(Fake { watched: false }, false)?
+        assert log == "fwf"
+    }
+}
+
+/// Reads our end of a terminal until `done` says that this is enough. Answers what it showed.
+priv fn read_until(ours: std.os.Fd, done: str -> bool) -> str needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, ours.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let shown = std.bytes.Bytes.new()
+    while !done(std.text.from_utf8_lossy(shown)) {
+        let ready: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut poller, mut ready, .Some(2 * SECOND))? == 0 { break }
+        if std.sys.Fs.read_some(ours, mut shown)? == 0 { break }
+    }
+    std.text.from_utf8_lossy(shown)
+}
+
+test "only what was typed is thrown away, and not what a program wrote" {
+    provide { std.sys.Host, std.os.Libc, Flush } {
+        let (ours, path) = open_terminal()?
+        defer std.sys.Fs.close_quiet(move ours)
+        let theirs = std.os.open(path, std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0)?
+        defer std.sys.Fs.close_quiet(move theirs)
+        // A terminal shows what is typed once it has it.
+        std.sys.Fs.write_all(ours, b"typed\n\x04par")?
+        assert read_until(ours, { t => t.contains("par") })?.contains("par")
+        // More than Linux hands on by itself, so that some of it still waits. It takes less elsewhere, and then this stops.
+        let (block, written) = (std.bytes.of_str(std.text.repeat("w", 500)), 0u64)
+        while written < 6_000 {
+            let n = try { std.os.Libc.write(theirs.borrow().raw_fd(), block)? } catch { std.os.Errno { .. } => 0 }
+            if n <= 0 { break }
+            written += n.to_u64()
+        }
+        assert written > 0 && (std.os.target() is .MacOs || written == 6_000)
+        assert flush_input(theirs.borrow().raw_fd())
+        let shown = read_until(ours, { t => t.len() >= written })?
+        assert shown.len() == written && shown == std.text.repeat("w", written)
+        std.sys.Fs.write_all(ours, b"\n")?
+        assert read_until(ours, { t => t.contains("\n") })? == "\r\n" && waiting_at(path) == "\n"
+    }
+}
+
+test "what is no terminal is not taken for one whose input was thrown away" {
+    provide { std.sys.Host, Flush } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            std.sys.Fs.write("$root/file", b"file")?
+            let fd = std.sys.Fs.open("$root/file", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert !flush_input(fd.borrow().raw_fd()) && !flush_input(-1)
+        }?
+    }
+}
+
+/// The next wait ends at once with `what`: early, with input or with a hangup, or it fails.
+priv layer EndsAtOnce(what: str): std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if what == "failure" { fail std.sys.io(.Other(std.os.EPERM), "") }
+    }
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        if what == "nothing" { return std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+        if what == "early" { return 0 }
+        out.push(std.sys.PollEvent { token: std.sys.Token { raw: 0 }, readable: true, writable: false, hangup: what == "hangup", error: false })
+        1
+    }
+    ..
+}
+
+test "a wait that ends early is not taken for quiet" {
+    let wait_ns: u64 = 60_000_000
+    for (what, want) in [("nothing", Waited.Nothing), ("early", .Interrupted), ("input", .Input), ("hangup", .Unknown), ("failure", .Unknown)] {
+        provide { std.sys.Host, Flush } {
+            provide { EndsAtOnce(what.clone()) } {
+                provide { Terminal.System } {
+                    let since = std.sys.Clock.now()
+                    assert Terminal.wait(wait_ns) == want
+                    assert what != "nothing" || std.sys.Clock.now() - since >= wait_ns
+                }
+            }
+        }
+    }
+}

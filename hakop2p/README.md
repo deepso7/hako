@@ -45,16 +45,46 @@ On both devices, with `hako` from the same commit:
 ```sh
 hako init --name desk                   # "box" on the other one
 hako-paired setup --upgrade-folder      # older hako programs refuse the folder from then on
-hako-paired card > desk.card
+hako-paired code --type laptop          # one line, for the other device
 ```
 
-`setup` prints the device's ID and key. Exchange the cards any way you like, and the ID and key in a way that shows who is speaking, such as in person. Then each side pairs with what the other owner said:
+The code is one line, such as `hakop2p1:linux:laptop:files+replies:ID:KEY:desk`. On each device, start `accept` and paste the code of the other one when it asks:
 
 ```sh
+hako-paired accept --name box --allow send,collect
+```
+
+**Before you paste, look at what you copied:** exactly one line of plain text that starts with `hakop2p1:`, from the other device itself, with nothing after it. Never put a code into a command for the shell, which could run what is in it. `accept` throws away further lines that come with a paste, but only as far as it can. Lines of a paste that is long, slow or cut off, or that come after `accept` has ended or was killed, can still reach your shell, which may run them.
+
+`accept` then shows the whole ID and key. **Compare both with what the other device itself shows,** on its own screen or over SSH to it. Capital and small letters differ. If they are the same, type `yes` with the number that `accept` asks for. Anything else pairs nothing. The code holds no secret, but someone who can change it on the way could put in a key of their own, and only comparing shows that. What was typed or pasted before that question is thrown away first, and if that is not possible `accept` does not ask. The number is random, for the case that something still arrives late, and says nothing about the other device. If you paused the terminal with Ctrl-S, `accept` goes on after Ctrl-Q.
+
+- **Both sides accept.** Until then nothing travels. It can be done while `run` is running.
+- **Without `--allow` the other device may do nothing here.** You can still send files to it, if it allows that.
+- **The name, platform, type and abilities in a code are only claims.** You choose the name to use here, and the rest changes nothing.
+- **`accept` is only for a device that is not paired here yet,** and changes no pairing. If files or replies for its ID are already here, it lists them, and you agree to exactly those. Files may then be sent to it, and it can collect the replies only with `collect`. What was saved for one key still goes to nobody else. If one cannot be read, it names that one and stops, because nobody can tell whom it is for.
+- **If the device is enrolled here already, `accept` shows how it is reached.** The pairing then counts for the same device, and what the enrolment does not allow this device to do is not done over the pairing either.
+- **If something changes while it asks, nothing is paired,** also if the device is enrolled, removed or set up differently meanwhile. Start again to see what is there now. `hako devices` shows what is paired and enrolled. In two cases the device may be paired although `accept` failed: after a disk error, and if the key or ID of this device changed while it saved, as told below. It says so, and where to look.
+
+A code is plain text of at most 256 characters, so any program that draws QR codes can show it. Hako does not draw or scan them.
+
+**If the key of this device is replaced at the very moment that `accept` or `pair` saves,** the pairing can be saved for the old key. Both look again afterwards. If the key or ID has changed or cannot be read, they say so and exit `1`. They know what they saved and not what is there now, because another program may have replaced or ended it since, and so they take nothing back. If it still is there, a program that runs with the old key can go on using it. Before you change anything, look with `hako devices` at both keys of the pairing, this device's and the other one's, and with `hako` at everything that is kept. Stop programs that still run with the old key, and see to it that the right key is there. Only if the pairing is not the one you want, `pair` puts one for the key that is there in its place. That allows only what you give it with `--allow`, and nothing without it. Never let a script do this by itself.
+
+#### In a script
+
+`accept` always asks, and only on a terminal. A script that already has the ID and key from a source it trusts uses a card and `pair` instead, which also changes what a paired device may do:
+
+```sh
+hako-paired card > box.card             # on the box
 hako-paired pair box.card --name box --id ID --key KEY --allow send,collect
 ```
 
-If files or replies for that ID are already here, `pair` says how many and stops, because the device could get them once it is paired. Look at them with `hako`, and add `--held` with that number if it may have them.
+`setup` prints the ID and key too. Do not copy them from the card, because `pair` is there to compare the two.
+
+If files or replies for that ID are already here, `pair` says how many and stops, because the device could get them once it is paired. Look at them with `hako`, and add `--held` with that number if it may have them all. `hako` lists everything that is kept here, but by name and not by ID. What was saved for this device under an earlier name can show that name. With the right number, `pair` goes on only if exactly the items that it counted are still the ones here. If one came or went at that moment, it changes nothing and fails.
+
+**`--held` says how many, not which.** If one item was delivered and another saved since you looked, the number is the same and the new one is released too. So look right before you run it, or use `accept`, where you agree to exactly the items that it lists.
+
+**After a disk error, do not just repeat the command,** and never let a script do that. The device may already be paired as you asked, or be as it was before, and a power cut could still change that. Look at the pairing with `hako devices`, and at everything that is kept with `hako`, because other items may be here by now. Go on only if the device may have every one that is for it, with `--held` and their number as it is then.
 
 On the box, and then on the desk:
 

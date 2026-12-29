@@ -85,6 +85,10 @@ jobs:
         run: blood pkg fetch
       - name: Check that this left the lock as it is
         run: cmp hakop2p/package.lock "$RUNNER_TEMP/hakop2p/package.lock"
+      # Below it gets another library, which would hide that the one it names is too old.
+      - name: Check it against the library that its lock names
+        run: blood check
+        working-directory: ${{ runner.temp }}/hakop2p
       - name: Give it the library under test
         working-directory: ${{ runner.temp }}/hakop2p
         run: blood pkg add "file://$GITHUB_WORKSPACE" --tag outside-check --path core --name hako --caps Clock,Fs,Process,Random
@@ -186,6 +190,10 @@ jobs:
         run: blood pkg fetch
       - name: Check that this left the lock as it is
         run: cmp hakop2p/package.lock "$RUNNER_TEMP/hakop2p/package.lock"
+      # Below it gets another library, which would hide that the one it names is too old.
+      - name: Check it against the library that its lock names
+        run: blood check
+        working-directory: ${{ runner.temp }}/hakop2p
       - name: Give it the library under test
         working-directory: ${{ runner.temp }}/hakop2p
         run: blood pkg add "file://$GITHUB_WORKSPACE" --tag outside-check --path core --name hako --caps Clock,Fs,Process,Random
