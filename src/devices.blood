@@ -76,6 +76,9 @@ priv fn show(lines: [str]) -> bool needs { std.sys.Stdio } fails { std.sys.IoErr
 /// Whether what is written to `fd` can still be read, as far as the system knows. Never waits. A file has no other end, so
 /// there it always can. Asks about writing only: that the other end of a socket will send nothing is no sign that it does
 /// not read, and some programs that start this one say so right away.
+///
+/// A pipe or a socket on this machine shows at once that its other end was closed. Over TCP a program that closed its end
+/// looks the same as one that only sends no more, until something is written and the other side refuses it.
 priv fn has_reader(fd: i32) -> bool needs { std.sys.Poll } {
     let ready: Vec<std.sys.PollEvent> = []
     try {
@@ -127,7 +130,12 @@ priv fn describe_device(state: DeviceState) -> Vec<str> {
         out.push("  paired by its ${p.identity.transport} key ${p.identity.key}; ${state_text(state.paired)}")
         out.push("  paired with this device's key ${p.mine.key}; ${standing_text(d.standing)}")
         let given = if d.standing == .Unchecked { "if it is, " } else { "" }
-        if d.enrolled.is_none() || d.reach is .Invalid { .. } { out.push("  $given$mine") }
+        if d.enrolled.is_none() && state.enrolled.is_some() {
+            // Not the same as "may not": nobody can read what the enrolment says about that.
+            out.push("  what this device may do is not known without its enrolment")
+        } else if d.enrolled.is_none() || d.reach is .Invalid { .. } {
+            out.push("  $given$mine")
+        }
         let counts = d.standing == .Unchecked || d.standing == .Current
         out.push("  ${given}it may ${both(counts && p.accept, "send files", counts && p.collect, "collect replies")} here")
     }
