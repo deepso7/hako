@@ -143,8 +143,9 @@ priv fn pair_confirmed(home: str, mine: hako.Identity, card: hako.Card, terms: T
     check_own(home, seen.mine, mine, terms.name)?
 }
 
-/// Whether this device still has the key and ID that `name` was just paired with. The library does not compare them
-/// while it saves, so both may have changed until then, and still may after this.
+/// Whether this device still has the key and ID that `name` was just paired with. The library cannot tell
+/// what the key is, and compares the ID while it saves only for `accept`. So the key may have changed until then, for
+/// `pair` the ID too, and both still may after this.
 ///
 /// Only tells, and never undoes the pairing: another program may have ended it or saved it anew by now, so this knows
 /// what was saved and not what is there. If it still is there, it counts for a program that was started with the old
