@@ -1,0 +1,592 @@
+namespace hako
+
+// Notes about contact with a device, taken where a contact proves who is there. They let nobody in, no other device is
+// told of them, and trouble with them never fails a contact. `peers/` and `pairs/` alone say which devices there are.
+//
+// When a device was last seen is kept. All else counts only during one run of the program that keeps contact.
+
+priv const SEC: u64 = 1_000_000_000
+/// How far the two clocks may drift apart before an age is no longer trusted. One stands still while the machine
+/// sleeps, and the other jumps when it is set.
+priv const DRIFT_NS: u64 = 5 * SEC
+/// How soon it is noted again that something moves in a conversation.
+priv const MOVED_AGAIN_NS: u64 = 20 * SEC
+/// The same after a try that got no turn, for the next few.
+priv const MISSED_AGAIN_NS: u64 = 5 * SEC
+/// How often a note at the start or end of a contact tries to get its turn, 5 milliseconds apart.
+priv const TURNS: u64 = 20
+
+/// Tells one saved record from every other one, also from one that says the same and was saved later under that name.
+@derive(std.Json, Copy, Eq)
+priv struct Stamp {
+    inode: u64
+    inode_hi: u64
+    modified: i64
+}
+
+/// `.None` if there is no such record, or none that can be read.
+priv fn stamp_of(home: str, paired: bool, name: str) -> Option<Stamp> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat("${if paired { pairing_dir(home) } else { "$home/peers" }}/$name.json")?
+        .Some(Stamp { inode: st.inode, inode_hi: st.inode_hi, modified: st.modified.ns })
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Who is at the other end of one contact: the paired device with the two keys in `guest`, or else the enrolled `peer`.
+/// Made before the contact, which is evidence only for what was there then.
+priv struct Party {
+    home: str
+    /// Its Hako ID. The same keys can be paired with another one since.
+    id: str = ""
+    peer: Option<Peer> = .None
+    guest: Option<Guest> = .None
+    /// The record as of the start of the contact. Once there is another one, this contact is no evidence for it. Without
+    /// one nothing is noted.
+    record: Option<Stamp> = .None
+    /// The run that went on when the contact started, or 0. For any other run this contact is only a date.
+    run: u64 = 0
+    /// Whether Hako's own transport said that it went to the enrolled place. What is recorded there does not tell which
+    /// way a contact really went. For a paired device its key does.
+    dialed: bool = false
+}
+
+/// The enrolled `peer`, for a contact that starts now.
+priv fn meet_peer(home: str, peer: Peer) -> Party needs { std.sys.Fs } {
+    let party = Party { home: home.clone(), id: peer.id.clone(), peer: .Some(peer.clone()), record: stamp_of(home, false, peer.name) }
+    party.run = run_of(party)
+    as_current(move party)
+}
+
+/// As `admit`, for a contact that starts now, with the party for exactly the record that let the device in.
+priv fn admit_party(home: str, guest: Guest) -> (Pairing, Party) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let party = Party { home: home.clone(), guest: .Some(guest.clone()) }
+    party.run = run_of(party)
+    // Only the keys are known yet, so this looks at every record. It has to come first: one that is there before and
+    // after `admit` is the one that `admit` read.
+    let names = try { pairing_names(home)? } catch { std.sys.IoError { .. } => [] }
+    let before = [stamp_of(home, true, name) for name in names]
+    let paired = admit(home, guest)?
+    party.id = paired.id.clone()
+    for i in 0..names.len() { if names[i] == paired.name { party.record = before[i] } }
+    (paired, as_current(move party))
+}
+
+/// Drops the record if there is another one by now, or it cannot be looked at.
+priv fn as_current(move party: Party) -> Party needs { std.sys.Fs } {
+    let same = try { way_of(party)?.is_some() } catch {
+        Problem { .. } => false
+        std.sys.IoError { .. } => false
+    }
+    if !same { party.record = .None }
+    party
+}
+
+/// The number of the run that keeps contact with such a device now, or 0.
+priv fn run_of(party: Party) -> u64 needs { std.sys.Fs } {
+    let mine: Option<Identity> = if party.guest is .Some(keys) { .Some(keys.mine.clone()) } else { .None }
+    if read_run(party.home, keeper_for(mine)) is .Some(r) { r.number } else { 0 }
+}
+
+/// Whether the contact started in the run that goes on, and so can say something about now.
+priv fn is_in_run(party: Party) -> bool needs { std.sys.Fs } { party.run != 0 && run_of(party) == party.run }
+
+/// The record that this contact can be noted for.
+priv fn record_of(party: Party) -> Option<Stamp> { if party.guest.is_some() || party.dialed { party.record } else { .None } }
+
+/// One way to a device, as the records say now.
+priv struct Way {
+    paired: bool
+    name: str
+    id: str
+    /// Stands for the two keys, or the place. A note that was made for other ones is not about this device.
+    bond: str
+    /// Which program keeps contact with it.
+    keeper: str
+}
+
+@derive(std.Json)
+priv struct Keys {
+    mine: Identity
+    who: Identity
+}
+
+@derive(std.Json)
+priv struct Address {
+    transport: str
+    address: str
+    remote_dir: str
+}
+
+priv fn paired_way(p: Pairing) -> Way {
+    Way {
+        paired: true, name: p.name.clone(), id: p.id.clone(), keeper: keeper_for(.Some(p.mine.clone())),
+        bond: bond_of(std.json.encode(Keys { mine: p.mine.clone(), who: p.identity.clone() })),
+    }
+}
+
+priv fn enrolled_way(p: Peer) -> Way {
+    let place = Address { transport: p.transport.clone(), address: p.address.clone(), remote_dir: p.remote_dir.clone() }
+    Way { paired: false, name: p.name.clone(), id: p.id.clone(), keeper: FOR_ENROLLED, bond: bond_of(std.json.encode(place)) }
+}
+
+/// Short, whatever the keys or the place are, so that a note is never too long to be read.
+priv fn bond_of(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+/// The way of the record that a contact started with, if that is still there.
+priv fn way_of(party: Party) -> Option<Way> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let .Some(record) = party.record else { return .None }
+    let .Some(way) = read_way(party)? else { return .None }
+    // After it was read, so that what was read is that record.
+    if stamp_of(party.home, way.paired, way.name) == .Some(record) { .Some(way) } else { .None }
+}
+
+/// The way as the records have it now. Hako does not know what another program's transport
+/// proves about a device that is only enrolled, so there is none for that.
+priv fn read_way(party: Party) -> Option<Way> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if party.guest is .Some(keys) {
+        let p = admit(party.home, keys)?
+        return if p.id == party.id { .Some(paired_way(p)) } else { .None }
+    }
+    let .Some(p) = party.peer else { return .None }
+    if p.transport != "ssh" && p.transport != "local" { return .None }
+    let .Some(now) = read_peer(party.home, p.name)? else { return .None }
+    let (is, was) = (enrolled_way(now), enrolled_way(p))
+    if is.id == party.id && is.bond == was.bond { .Some(is) } else { .None }
+}
+
+/// One instant on both clocks.
+@derive(std.Json, Copy)
+priv struct Instant {
+    ticks: u64
+    wall: i64
+}
+
+priv fn instant() -> Instant needs { std.sys.Clock } {
+    Instant { ticks: std.sys.Clock.now(), wall: std.sys.Clock.wall().ns }
+}
+
+/// How long ago that was, or `.None` if the clocks do not agree about it or it is no time that a clock can show. Both run
+/// for the whole system, and only what was noted in the run that goes on is compared, so also in the same boot.
+priv fn age(at: Option<Instant>, now: Instant) -> Option<u64> {
+    let .Some(then) = at else { return .None }
+    if then.wall < 0 || now.ticks < then.ticks || now.wall < then.wall { return .None }
+    let (ticks, wall) = (now.ticks - then.ticks, (now.wall - then.wall).to_u64())
+    if std.num.max(ticks, wall) - std.num.min(ticks, wall) > DRIFT_NS { return .None }
+    .Some(std.num.max(ticks, wall))
+}
+
+priv fn latest(a: Option<Instant>, b: Instant) -> Option<Instant> { if a is .Some(t) && t.ticks > b.ticks { a } else { .Some(b) } }
+
+/// What was noted about one way to a device. Contacts overlap, and their notes can come late. So each kind of thing has
+/// the latest time that it was observed, whatever the order of writing. Only a reader compares them.
+@derive(std.Json)
+priv struct Sighting {
+    v: u64
+    id: str
+    bond: str
+    /// The record that it was made for. It counts for no other one, whoever wrote it and however late.
+    record: Stamp
+    /// When it last proved who it is, by the wall clock. Kept for the user to read, also after the machine was started anew.
+    last: Option<i64> = .None
+    /// The number of the run that the rest is about, or 0.
+    run: u64 = 0
+    reached: Option<Instant> = .None
+    /// By the clock that only runs forward: when the device was asked for its last greeting, and when that was heard.
+    asked: u64 = 0
+    greeted: u64 = 0
+    /// The start of the last try from here.
+    trying: Option<Instant> = .None
+    /// The end of the last try that failed.
+    failed: Option<Instant> = .None
+    /// When another device last answered in its place.
+    replaced: Option<Instant> = .None
+    /// The conversations that moved a moment ago.
+    talks: Vec<Movement> = []
+}
+
+/// When something last moved in one conversation, either way.
+@derive(std.Json, Copy)
+priv struct Movement {
+    /// Random and never 0. Also the place of the lock that is held for as long as the conversation goes on.
+    talk: u64
+    at: Instant
+}
+
+/// How many conversations one note tells apart, so that it is never too long to be read. The latest ones stay.
+priv const MAX_TALKS: u64 = 16
+
+/// Notes a movement in `talk` and forgets those that say nothing any more.
+priv fn add_movement(mut s: Sighting, talk: u64, at: Instant, now: Instant) {
+    if talk == 0 { return }
+    let kept: Vec<Movement> = []
+    for m in s.talks {
+        if m.talk != talk && age(.Some(m.at), now) is .Some(past) && past < STILL_NS { kept.push(m) }
+    }
+    if kept.len() < MAX_TALKS {
+        kept.push(Movement { talk, at })
+    } else {
+        let oldest: u64 = 0
+        for i in 1..kept.len() { if kept[i].at.ticks < kept[oldest].at.ticks { oldest = i } }
+        kept[oldest] = Movement { talk, at }
+    }
+    s.talks = kept
+}
+
+/// The later one of two dates. One that is still to come is none, as after the clock was set back. Dates are only ever
+/// compared by the wall clock, because the other one starts anew with the machine.
+priv fn later_date(old: Option<i64>, new: i64, now: Instant) -> Option<i64> {
+    if old is .Some(o) && o > new && o <= now.wall { old } else { .Some(new) }
+}
+
+@derive(Copy, Eq)
+priv enum Sight {
+    Trying
+    /// The try is over and nobody proved to be the device.
+    Failed
+    /// Another device answered.
+    Replaced
+    /// It proved who it is and greeted as that device.
+    Reached
+}
+
+priv fn seen_dir(home: str) -> str { "$home/seen" }
+
+priv fn turns_path(home: str) -> str { "${seen_dir(home)}/lock" }
+
+priv fn sighting_path(home: str, paired: bool, name: str) -> str {
+    "${seen_dir(home)}/${if paired { "paired" } else { "enrolled" }}.$name.json"
+}
+
+/// What was noted about exactly this device for the record with this stamp. A damaged note is none.
+priv fn read_sighting(home: str, way: Way, record: Stamp) -> Option<Sighting> needs { std.sys.Fs } {
+    try {
+        let .Some(text) = read_record(sighting_path(home, way.paired, way.name))? else { return .None }
+        let s = std.json.decode<Sighting>(text)?
+        let valid = s.v == LAYOUT && (s.last ?? 0) >= 0
+        if valid && s.id == way.id && s.bond == way.bond && s.record == record { .Some(s) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None
+        Problem { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Lets one contact at a time change notes, so that none is lost. This is not the folder's lock, which others may hold for
+/// long: a contact must not wait for that. Answers whether it got its turn. Without one less is known, and nothing wrong.
+@inline
+priv fn in_turn(home: str, tries: u64, then: () -> () fails E) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
+    let _ = make_dir(seen_dir(home))?
+    let fd = open_private(turns_path(home))?
+    defer std.sys.Fs.close_quiet(move fd)
+    for i in 0..tries {
+        let free = try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => false
+            e => fail e
+        }
+        if free {
+            then()?
+            return true
+        }
+        if i + 1 < tries { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    false
+}
+
+/// Saves the note, and takes it back if the record is another one by now. It counts for nothing then in any case, so this
+/// only leaves nothing behind.
+priv fn keep_note(home: str, way: Way, s: Sighting) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = sighting_path(home, way.paired, way.name)
+    replace_file(path, std.json.encode(s))?
+    if stamp_of(home, way.paired, way.name) != .Some(s.record) { std.sys.Fs.remove(path)? }
+}
+
+/// Makes what was noted for the record `before` count for the one that is there now, when what a device may do was
+/// changed and it is the same device in the same place. Conversations under way began with the old record, so they do not
+/// count as going on any more. The caller holds the folder's lock. Waits for nobody: without a turn the device is unknown
+/// until the next contact.
+priv fn carry_sighting(home: str, now: Way, before: Option<Stamp>) needs { std.sys.Fs } {
+    let .Some(old) = before else { return }
+    let .Some(record) = stamp_of(home, now.paired, now.name) else { return }
+    let _carried = try {
+        if !std.sys.Fs.exists(sighting_path(home, now.paired, now.name))? { return }
+        let fd = open_private(turns_path(home))?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        // Only now, because a contact may just have noted something else, or taken its note back.
+        let .Some(s) = read_sighting(home, now, old) else { return }
+        replace_file(sighting_path(home, now.paired, now.name), std.json.encode(Sighting { record, talks: [], ..s }))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Notes what a contact showed at the moment `at`, unless the records do not have the device like that any more.
+priv fn note_sight(party: Party, what: Sight, at: Instant) needs { std.sys.Fs, std.sys.Clock } {
+    put_sight(party, what, at, at.ticks, 0)
+}
+
+/// `heard` is when this was observed, by the clock that only runs forward. `at` is the same, and for `Reached` a moment
+/// before the device was asked, so that it never seems to have answered later than it did. A contact that did not start in
+/// the run that goes on gives no state: only a date, or that another device is there, which takes one away.
+priv fn put_sight(party: Party, what: Sight, at: Instant, heard: u64, talk: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(record) = record_of(party) else { return }
+    if party.run == 0 && (what == .Trying || what == .Failed) { return }
+    let _noted = try {
+        in_turn(party.home, TURNS) { =>
+            let .Some(way) = way_of(party)? else { return }
+            let run = run_of(party)
+            let counts = party.run != 0 && party.run == run
+            if !counts && (what == .Trying || what == .Failed || (what == .Replaced && run == 0)) { return }
+            let now = instant()
+            let s = note_for(party.home, way, record, if counts || what == .Replaced { run } else { 0 })
+            if what == .Reached { s.last = later_date(s.last, at.wall, now) }
+            if counts || what == .Replaced { add_sight(mut s, what, at, heard, counts) }
+            if counts && what == .Reached {
+                make_room(party.home, mut s)
+                add_movement(mut s, talk, at, now)
+            }
+            keep_note(party.home, way, s)?
+        }?
+    } catch {
+        // The contact goes on, and less is known about it.
+        Problem { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Keeps the latest of each kind, so the order in which this is called does not matter.
+priv fn add_sight(mut s: Sighting, what: Sight, at: Instant, heard: u64, counts: bool) {
+    match what {
+        .Trying => s.trying = latest(s.trying, at)
+        .Failed => s.failed = latest(s.failed, at)
+        .Replaced => {
+            s.replaced = latest(s.replaced, at)
+            if counts { s.failed = latest(s.failed, at) }
+        }
+        .Reached => {
+            s.reached = latest(s.reached, at)
+            s.asked = std.num.max(s.asked, at.ticks)
+            s.greeted = std.num.max(s.greeted, heard)
+        }
+    }
+}
+
+/// Forgets conversations that ended before those that go on would have to make room.
+priv fn make_room(home: str, mut s: Sighting) needs { std.sys.Fs } {
+    if s.talks.len() < MAX_TALKS { return }
+    s.talks = [m for m in s.talks if is_open(home, m.talk)]
+}
+
+/// What was noted for this record, ready to be added to by the run `run`, or with 0 only to have its date changed.
+priv fn note_for(home: str, way: Way, record: Stamp, run: u64) -> Sighting needs { std.sys.Fs } {
+    let fresh = Sighting { v: LAYOUT, id: way.id.clone(), bond: way.bond.clone(), record, run }
+    let .Some(s) = read_sighting(home, way, record) else { return fresh }
+    if run == 0 || s.run == run { s } else { Sighting { last: s.last, ..fresh } }
+}
+
+// Conversations
+
+/// The device answered the greeting of this side, which began at `asked`. Notes that, and holds a lock that shows for as long
+/// as the caller keeps it that this conversation goes on. It ends with the program at the latest.
+priv fn begin_talk(mut p: Progress, asked: Instant) -> Vec<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = instant()
+    p.asked = asked
+    p.latest = now
+    p.unsure = age(.Some(asked), now).is_none()
+    // The lock first, so that a conversation that is noted has one.
+    let held = hold_talk(mut p)
+    note_greeted(mut p, now)
+    move held
+}
+
+/// The first answer in this conversation to something that this side said. Nothing counts before that.
+priv fn note_greeted(mut p: Progress, now: Instant) needs { std.sys.Fs, std.sys.Clock } {
+    p.greeted = true
+    // It counts from when it was asked for, so the next note is due that much sooner.
+    p.moved = p.asked
+    p.tried = p.asked.ticks
+    p.heard = p.asked.ticks
+    put_sight(p.party, .Reached, p.asked, now.ticks, p.talk)
+}
+
+/// One lock, or none if it cannot be had or the contact says nothing about now.
+priv fn hold_talk(mut p: Progress) -> Vec<std.os.Fd> needs { std.sys.Fs, std.sys.Random } {
+    let held = Vec.new_linear<std.os.Fd>()
+    let _held = try {
+        if record_of(p.party).is_some() && is_in_run(p.party) && way_of(p.party)?.is_some() {
+            let talk = new_number()?
+            let _ = make_dir(seen_dir(p.party.home))?
+            let fd = open_private(talks_path(p.party.home))?
+            errdefer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .RangeExclusive { start: talk, len: 1 })?
+            held.push_linear(move fd)
+            p.talk = talk
+        }
+        true
+    } catch {
+        Problem { .. } => false
+        std.sys.IoError { .. } => false
+    }
+    move held
+}
+
+priv fn talks_path(home: str) -> str { "${seen_dir(home)}/talks" }
+
+/// Whether a conversation goes on in which something moved a moment ago. An open one alone says nothing: either end may
+/// hang, or be gone, while the other one waits for it. Nor does the movement of another one, which may be over.
+priv fn is_talking(home: str, s: Sighting, now: Instant) -> bool needs { std.sys.Fs } {
+    for m in s.talks {
+        if age(.Some(m.at), now) is .Some(past) && past < STILL_NS && is_open(home, m.talk) { return true }
+    }
+    false
+}
+
+priv fn is_open(home: str, talk: u64) -> bool needs { std.sys.Fs } {
+    try { is_held(talks_path(home), talk)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// What moves in one conversation, and when that was last to be noted.
+priv struct Progress {
+    party: Party
+    /// Which conversation this is, or 0 if it says nothing about now.
+    talk: u64 = 0
+    /// The last time that something moved, or that this side turned to the device again.
+    latest: Instant
+    /// Before the last thing that the device has to answer was said.
+    asked: Instant
+    /// Whether something that it had sent already was unread at that time.
+    early: bool = false
+    /// The machine slept, or this side was busy with something else for long. What comes now may have waited here since
+    /// before that, so only an answer to something that was said later counts.
+    unsure: bool = false
+    /// Whether the device has answered anything in this conversation.
+    greeted: bool = false
+    /// The last movement that counted, whether or not it was noted.
+    moved: Instant
+    /// By the clock that only runs forward: when it was last tried to note that something was sent or came, and that
+    /// something came. Whether or not it could be noted.
+    tried: u64
+    heard: u64
+    /// How many tries in a row got no turn.
+    missed: u64 = 0
+}
+
+/// For a conversation in which this side is about to say its first word.
+priv fn new_progress(party: Party) -> Progress needs { std.sys.Clock } {
+    let now = instant()
+    Progress { party: party.clone(), latest: now, asked: now, moved: now, tried: now.ticks, heard: now.ticks }
+}
+
+@derive(Copy, Eq)
+priv enum Moved {
+    /// The transport took content. That is no answer, and it may still wait on this side.
+    Sent
+    /// Content came, from the device that proved who it is in this conversation.
+    Came
+}
+
+/// This side is about to say something that the device answers only once it has it. `early` is whether something that came
+/// before is still unread.
+priv fn note_asking(mut p: Progress, early: bool) needs { std.sys.Clock } {
+    let now = instant()
+    if age(.Some(p.latest), now).is_none() { p.unsure = true }
+    p.latest = now
+    p.asked = now
+    p.early = early
+}
+
+/// This side is about to wait for the device. If it was away for long before that, content may have piled up meanwhile.
+priv fn note_waiting(mut p: Progress) needs { std.sys.Clock } {
+    let now = instant()
+    if !(age(.Some(p.latest), now) is .Some(past) && past < STILL_NS) { p.unsure = true }
+    p.latest = now
+}
+
+/// The device answered what was said last, with something that it cannot have sent before it had all of that. So this also
+/// counts after a sleep. Nothing else does: neither what comes next, which may have waited here, nor what is only sent.
+priv fn note_answered(mut p: Progress) needs { std.sys.Fs, std.sys.Clock } {
+    if p.early { return }
+    let now = instant()
+    p.latest = now
+    // It may have answered before the machine slept.
+    if age(.Some(p.asked), now).is_none() {
+        p.unsure = true
+        return
+    }
+    let again = p.unsure || !moved_lately(p, now)
+    p.unsure = false
+    if !p.greeted { return note_greeted(mut p, now) }
+    p.moved = now
+    note_movement(mut p, .Came, now, again)
+}
+
+/// Content moved. Called for every piece of it, so it looks at nothing but the clocks except once in a while. Then it
+/// tries once and never waits.
+priv fn note_moved(mut p: Progress, what: Moved) needs { std.sys.Fs, std.sys.Clock } {
+    let now = instant()
+    // If the machine slept since, nobody knows on which side of that this came.
+    if age(.Some(p.latest), now).is_none() { p.unsure = true }
+    p.latest = now
+    if !p.greeted || p.unsure { return }
+    let again = !moved_lately(p, now)
+    // Sending alone keeps a conversation up, and never brings it back.
+    if again && what == .Sent { return }
+    p.moved = now
+    note_movement(mut p, what, now, again)
+}
+
+priv fn moved_lately(p: Progress, now: Instant) -> bool { age(.Some(p.moved), now) is .Some(past) && past < STILL_NS }
+
+/// `at_once` is for the first sign after a time without any.
+priv fn note_movement(mut p: Progress, what: Moved, now: Instant, at_once: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(record) = record_of(p.party) else { return }
+    let due = if what == .Came { p.heard } else { p.tried }
+    // Without a turn a few tries follow sooner, so that one that is taken does not end what goes on.
+    let soon = p.missed > 0 && p.missed < 4
+    if soon { due = p.tried }
+    let wait = if soon { MISSED_AGAIN_NS } else { MOVED_AGAIN_NS }
+    if !at_once && now.ticks - due < wait { return }
+    p.tried = now.ticks
+    if what == .Came { p.heard = now.ticks }
+    let noted = try {
+        in_turn(p.party.home, 1) { =>
+            let .Some(way) = way_of(p.party)? else { return }
+            let counts = p.talk != 0 && is_in_run(p.party)
+            if !counts && what == .Sent { return }
+            let s = note_for(p.party.home, way, record, if counts { p.party.run } else { 0 })
+            if what == .Came { s.last = later_date(s.last, now.wall, now) }
+            if counts {
+                make_room(p.party.home, mut s)
+                add_movement(mut s, p.talk, now, now)
+                if what == .Came { s.reached = latest(s.reached, now) }
+            }
+            keep_note(p.party.home, way, s)?
+        }?
+    } catch {
+        Problem { .. } => false
+        std.sys.IoError { .. } => false
+    }
+    p.missed = if noted { 0 } else { p.missed + 1 }
+}
+
+/// Forgets what was noted under `name` in each way that has no record any more. The caller holds the folder's lock and
+/// has removed the record. Waits for nobody, so a program that hangs cannot keep a pairing from being ended. A note that is
+/// left behind, or made late by a contact under way, was made for the record that is gone and counts for no other.
+priv fn forget_sightings(home: str, name: str) needs { std.sys.Fs } {
+    for (paired, records) in [(true, pairing_dir(home)), (false, "$home/peers")] {
+        let _gone = try {
+            let path = sighting_path(home, paired, name)
+            if !has_record(records, name)? && std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}

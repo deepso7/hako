@@ -1,59 +1,68 @@
 namespace hako
 
-// `hako devices`. It contacts nobody, so it never says that a device is there or off. It
-// knows no key of this device either, so it never says that a pairing counts.
+// `hako devices`. It contacts nobody, and shows what the programs that do found out. It knows no key of this device, so it
+// never says that a pairing counts.
 
-priv fn devices(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem } {
-    let all = list_devices(home, .None)?
+priv fn devices(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let all = list_states(home, .None)?
+    let lines: Vec<str> = [self_text(all.mine)]
+    for d in all.known { lines.append_move(move describe_device(d)) }
     // The list is all that this command does, so unlike `say` it fails if it cannot be printed.
     try {
-        std.sys.Stdio.write_out("${std.text.join(describe_devices(all), "\n")}\n")?
+        std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n")?
     } catch {
         std.sys.IoError { kind, .. } => fail Problem { text: "could not print the list: ${kind.message()}" }
     }
-    for f in all.unlisted {
-        complain("cannot list the ${if f.paired { "pairings" } else { "enrolments" }}, so devices may be missing: ${f.reason}")
-    }
-    for r in all.unusable {
-        complain("cannot use the ${if r.paired { "pairing" } else { "enrolment" }} of ${r.name}: ${r.reason}")
-    }
-    let bad = all.known.any { d => !d.clashes.is_empty() || (d.enrolled.is_some() && d.reach is .Invalid { .. }) }
-    if all.unusable.is_empty() && all.unlisted.is_empty() && !bad { 0 } else { 1 }
+    let missing = missing_text(all.unlisted, all.unusable)
+    for line in missing { complain(line) }
+    if missing.is_empty() && !all.known.any({ d => is_bad(d.device) }) { 0 } else { 1 }
 }
 
-priv fn describe_devices(all: Devices) -> Vec<str> {
-    let out = ["${all.mine.name}  ID ${all.mine.id}  this device"]
-    for d in all.known {
-        out.push("${d.name}  ID ${d.id}")
-        let mine = "this device may ${both(d.may_send, "send files", d.may_collect, "collect replies")}"
-        if d.enrolled is .Some(p) {
-            let place = "  enrolled ${place_text(p)}"
-            match d.reach {
-                .BuiltIn => {
-                    out.push("$place; ${presence_text(d.enrolled_presence)}")
-                    out.push("  $mine")
-                }
-                .Custom => {
-                    out.push("$place; ${presence_text(d.enrolled_presence)}")
-                    out.push("  only a program with that transport can reach it there, not hako or hakod")
-                    out.push("  with such a program, $mine")
-                }
-                .Invalid(reason) => {
-                    out.push("$place; cannot be used: ${printable(reason)}")
-                    if d.paired.is_none() { out.push("  $mine") }
-                }
+priv fn is_bad(d: KnownDevice) -> bool { !d.clashes.is_empty() || (d.enrolled.is_some() && d.reach is .Invalid { .. }) }
+
+priv fn self_text(d: Device) -> str { "${d.name}  ID ${d.id}  this device" }
+
+/// Why devices may be missing from the list.
+priv fn missing_text(unlisted: [UnlistedFolder], unusable: [UnusableRecord]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in unlisted {
+        out.push("cannot list the ${if f.paired { "pairings" } else { "enrolments" }}, so devices may be missing: ${f.reason}")
+    }
+    for r in unusable { out.push("cannot use the ${if r.paired { "pairing" } else { "enrolment" }} of ${r.name}: ${r.reason}") }
+    out
+}
+
+priv fn describe_device(state: DeviceState) -> Vec<str> {
+    let d = state.device
+    let out: Vec<str> = ["${d.name}  ID ${d.id}"]
+    let mine = "this device may ${both(d.may_send, "send files", d.may_collect, "collect replies")}"
+    if d.enrolled is .Some(p) {
+        let place = "  enrolled ${place_text(p)}"
+        match d.reach {
+            .BuiltIn => {
+                out.push("$place; ${state_text(state.enrolled)}")
+                out.push("  $mine")
+            }
+            .Custom => {
+                out.push("$place; ${state_text(state.enrolled)}")
+                out.push("  only a program with that transport can reach it there, not hako or hakod")
+                out.push("  with such a program, $mine")
+            }
+            .Invalid(reason) => {
+                out.push("$place; cannot be used: ${printable(reason)}")
+                if d.paired.is_none() { out.push("  $mine") }
             }
         }
-        if d.paired is .Some(p) {
-            out.push("  paired by its ${p.identity.transport} key ${p.identity.key}; ${presence_text(d.paired_presence)}")
-            out.push("  paired with this device's key ${p.mine.key}; ${standing_text(d.standing)}")
-            let given = if d.standing == .Unchecked { "if it is, " } else { "" }
-            if d.enrolled.is_none() || d.reach is .Invalid { .. } { out.push("  $given$mine") }
-            let counts = d.standing == .Unchecked || d.standing == .Current
-            out.push("  ${given}it may ${both(counts && p.accept, "send files", counts && p.collect, "collect replies")} here")
-        }
-        for c in d.clashes { out.push("  conflict: ${clash_text(c)}") }
     }
+    if d.paired is .Some(p) {
+        out.push("  paired by its ${p.identity.transport} key ${p.identity.key}; ${state_text(state.paired)}")
+        out.push("  paired with this device's key ${p.mine.key}; ${standing_text(d.standing)}")
+        let given = if d.standing == .Unchecked { "if it is, " } else { "" }
+        if d.enrolled.is_none() || d.reach is .Invalid { .. } { out.push("  $given$mine") }
+        let counts = d.standing == .Unchecked || d.standing == .Current
+        out.push("  ${given}it may ${both(counts && p.accept, "send files", counts && p.collect, "collect replies")} here")
+    }
+    for c in d.clashes { out.push("  conflict: ${clash_text(c)}") }
     out
 }
 
@@ -64,6 +73,23 @@ priv fn place_text(p: Peer) -> str {
         "ssh" => if p.remote_dir.is_empty() { "over SSH at $address" } else { "over SSH at $address in ${printable(p.remote_dir)}" }
         _ => "over ${printable(p.transport)} at $address"
     }
+}
+
+/// What is known about one way to the device. Only `Connected` is about now. The date is left out where an age says more.
+priv fn state_text(r: Option<RouteState>) -> str {
+    let s = r ?? RouteState {}
+    let seen = if s.last_seen is .Some(at) { "; last seen ${second_text(at)}" } else { "" }
+    match s.live {
+        .Connected => "connected now"
+        .Recent => presence_text(.Reached { ago_ns: s.ago_ns ?? 0 })
+        .Connecting => "connecting$seen"
+        .Offline => "${presence_text(.Offline)}$seen"
+        .Unknown => "${presence_text(.Unknown)}$seen"
+    }
+}
+
+priv fn second_text(at: std.time.Timestamp) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: at.ns - at.ns % 1_000_000_000 })
 }
 
 priv fn presence_text(p: Presence) -> str {

@@ -123,3 +123,32 @@ test "a folder that cannot be listed or a list that cannot be printed is an erro
         }?
     }
 }
+
+test "only a conversation that goes on is said to be now, and a date is never more than a date" {
+    let seen = Option<std.time.Timestamp>.Some(std.time.Timestamp { ns: 1_790_000_000_999_999_999 })
+    let date = "; last seen 2026-09-21T14:13:20Z"
+    for (live, text) in [
+        (Liveness.Connected, "connected now"), (.Recent, "last reached 7 s ago"), (.Connecting, "connecting$date"),
+        (.Offline, "offline at the last try$date"), (.Unknown, "presence unknown$date"),
+    ] {
+        assert state_text(.Some(RouteState { live, ago_ns: .Some(7_900_000_000), last_seen: seen })) == text
+    }
+    assert state_text(.None) == "presence unknown" && state_text(.Some(RouteState { live: .Offline })) == "offline at the last try"
+}
+
+test "a device is known to answer while a program keeps contact, and only its date stays after that" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            {
+                let k = open_keeper(home, .None, 30, 600)
+                defer close_keeper(move k)
+                assert keeper_trouble(k).is_none() && run_hako(home, ["devices"], "")?.out.contains("; presence unknown\n")
+                assert run_hako(home, ["sync"], "")?.code == 0
+                assert run_hako(home, ["devices"], "")?.out.contains("; last reached ")
+            }
+            assert run_hako(home, ["devices"], "")?.out.contains("; presence unknown; last seen 20")
+        }?
+    }
+}

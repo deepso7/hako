@@ -1,0 +1,148 @@
+namespace hako
+
+// Shows whether a program keeps contact with this folder's devices, and which run of it. What was noted about a
+// device counts as news only during the run that it was noted in.
+
+/// The highest number of a run, which is also a place in a lock file.
+priv const MAX_RUN: u64 = 1_099_511_627_776
+
+/// Held by a program for as long as it keeps contact. The system lets go of it however the program ends.
+pub linear struct Keeper {
+    // One, or none after trouble.
+    priv held: Vec<std.os.Fd>
+    priv trouble: Option<str>
+}
+
+/// One run of a program that keeps contact. Its file stays when it ends, and then counts for nothing.
+@derive(std.Json)
+priv struct Run {
+    v: u64
+    /// Random and never 0, which stands for no run.
+    number: u64
+    /// Whom it contacts: those paired with this identity of its own, or without one those that are enrolled.
+    mine: Option<Identity> = .None
+    every: u64
+    longest: u64
+}
+
+/// The longest wait between contacts that a run may have, in seconds.
+priv const MAX_WAIT: u64 = 86_400
+
+priv const FOR_ENROLLED: str = "enrolled"
+
+priv fn keeper_for(mine: Option<Identity>) -> str {
+    if mine is .Some(m) { "paired.${m.transport}" } else { FOR_ENROLLED }
+}
+
+/// Says that this program contacts the devices that are paired with its identity `mine`, or without one the enrolled
+/// ones, about every `every` seconds, and at least every `longest` while a device does not answer. One program at a
+/// time for each transport, and one for the enrolled devices.
+///
+/// Never fails, because a program that moves files must not stop over this. `keeper_trouble` says why others will not
+/// learn what it finds out. End it with `close_keeper`.
+pub fn open_keeper(home: str, mine: Option<Identity>, every: u64, longest: u64) -> Keeper
+    needs { std.sys.Fs, std.sys.Random } {
+    let held = Vec.new_linear<std.os.Fd>()
+    let trouble: Option<str> = try {
+        held.push_linear(begin_run(home, mine, every, longest)?)
+        .None
+    } catch {
+        Problem { text, .. } => .Some(text)
+        std.sys.IoError { kind, path } => .Some("${printable(path)}: ${storage_reason(kind)}")
+    }
+    Keeper { held, trouble }
+}
+
+pub fn keeper_trouble(k: Keeper) -> Option<str> { k.trouble.clone() }
+
+pub fn close_keeper(move k: Keeper) needs { std.sys.Fs } {
+    let Keeper { held, .. } = move k
+    let_go(move held)
+}
+
+priv fn let_go(move held: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    Vec.drain_with(move held) { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn begin_run(home: str, mine: Option<Identity>, every: u64, longest: u64) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem } {
+    let _ = open_home(home)?
+    if mine is .Some(m) { check_identity(m)? }
+    if !is_pace(every, longest) { fail Problem { text: "the time between contacts is not valid" } }
+    let number = new_number()?
+    let _ = make_dir("$home/live")?
+    let at = "$home/live/${keeper_for(mine)}"
+    let fd = open_private("$at.lock")?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.lock(fd, .RangeExclusive { start: 0, len: 1 })?
+        // Where this lock is says which run holds it. So the file that an earlier run left never counts for this one.
+        std.sys.Fs.lock(fd, .RangeExclusive { start: number, len: 1 })?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => {
+            fail Problem { code: .Conflict, text: "another program keeps contact with these devices already" }
+        }
+        e => fail e
+    }
+    replace_file("$at.json", std.json.encode(Run { v: LAYOUT, number, mine: mine.clone(), every, longest }))?
+    fd
+}
+
+priv fn is_pace(every: u64, longest: u64) -> bool { every > 0 && every <= longest && longest <= MAX_WAIT }
+
+/// Random and never 0, for a run or a conversation.
+priv fn new_number() -> u64 needs { std.sys.Random } fails { Problem } {
+    let bytes = try { std.sys.Random.bytes(5)? } catch { std.os.Errno { .. } => fail Problem { text: "could not get random bytes" } }
+    let n: u64 = 0
+    for b in bytes { n = n * 256 + b.to_u64() }
+    n % MAX_RUN + 1
+}
+
+/// The run that goes on now. Only asks who holds the lock and never takes it, so that looking does not stand in the way
+/// of a program that starts. Whatever cannot be read shows no run.
+priv fn read_run(home: str, keeper: str) -> Option<Run> needs { std.sys.Fs } {
+    let at = "$home/live/$keeper"
+    try {
+        let .Some(text) = read_record("$at.json")? else { return .None }
+        let run = std.json.decode<Run>(text)?
+        let valid = run.v == LAYOUT && run.number > 0 && run.number <= MAX_RUN && is_pace(run.every, run.longest)
+        if valid && is_held("$at.lock", run.number)? { .Some(run) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None
+        Problem { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Whether some program holds the lock at `place`.
+priv fn is_held(path: str, place: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.lock(fd, .RangeTestExclusive { start: place, len: 1 })?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => true
+        e => fail e
+    }
+}
+
+priv fn open_private(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, FILE_MODE)?
+}
+
+/// As `write_record`, without waiting for the disk. A power cut may lose the change, and a reader never sees half of it.
+priv fn replace_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, FILE_MODE)?
+    let failed: Option<std.sys.IoError> = try {
+        f.write_all(text)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if failed is .Some(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    }
+    std.sys.AtomicFile.commit(move f)?
+}

@@ -399,3 +399,57 @@ test "a folder that is not set up is refused and left alone" {
         }?
     }
 }
+
+/// What is known about the box, for as long as it takes to be `want`.
+priv fn is_soon(root: str, want: hako.Liveness) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    soon() { hako.list_states("$root/desk", .None)?.known[0].enrolled is .Some(r) && r.live == want }?
+}
+
+test "other programs see which devices answer while hakod runs, and nothing after it was killed" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            {
+                let daemon = start(root, "$root/desk", hako_program())?
+                defer finish(move daemon)
+                assert is_soon(root, .Recent)?
+                std.sys.Fs.rename("$root/box", "$root/away")?
+                assert is_soon(root, .Offline)?
+                std.sys.Fs.rename("$root/away", "$root/box")?
+                assert is_soon(root, .Recent)?
+                // It can tell nobody.
+                assert stop(mut daemon, KILL, 5)?.is_some()
+                let r = hako.list_states("$root/desk", .None)?.known[0].enrolled
+                assert r is .Some(s) && s.live == .Unknown && s.last_seen.is_some()
+            }
+            // The box is gone when the next one starts, which takes over nothing.
+            std.sys.Fs.rename("$root/box", "$root/away")?
+            let daemon = start(root, "$root/desk", hako_program())?
+            defer finish(move daemon)
+            let claimed = false
+            assert soon() {
+                let .Some(s) = hako.list_states("$root/desk", .None)?.known[0].enrolled else { return false }
+                if s.live == .Recent || s.live == .Connected { claimed = true }
+                s.live == .Offline
+            }?
+            assert !claimed
+        }?
+    }
+}
+
+test "hakod syncs as always when another program shows the presence already" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakod") { root =>
+            pair(root)?
+            let other = hako.open_keeper("$root/desk", .None, 30, 600)
+            defer hako.close_keeper(move other)
+            let daemon = start(root, "$root/desk", hako_program())?
+            defer finish(move daemon)
+            let item = save(root, "first")?
+            assert soon() { is_delivered("$root/desk", item)? }?
+            assert log(root)?.contains("other programs cannot see which devices answer: another program keeps contact")
+            assert stop(mut daemon, TERM, 5)? is .Some(.Code(0))
+        }?
+    }
+}

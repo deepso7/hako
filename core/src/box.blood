@@ -19,7 +19,7 @@ pub fn serve(home: str)
     }
     answer(Answer { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
     try {
-        serve_asks(home, device, hello.id, .None, mut buf)?
+        serve_asks(home, device, hello.id, .None, mut buf, mut new_progress(Party { home: home.clone() }))?
     } catch {
         // The desk may show why this side stopped, so from here on no reason names a path.
         std.sys.IoError { kind, .. } => fail Problem { text: storage_reason(kind) }
@@ -28,18 +28,25 @@ pub fn serve(home: str)
 }
 
 /// `guest` has who a transport proved the desk to be, or `.None` for a desk that `serve` trusts.
-priv fn serve_asks(home: str, device: Device, desk: str, guest: Option<Guest>, mut buf: std.bytes.Bytes)
+priv fn serve_asks(
+    home: str, device: Device, desk: str, guest: Option<Guest>, mut buf: std.bytes.Bytes, mut progress: Progress,
+)
     needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem } {
-    while read_ask(mut buf)? is .Some(ask) {
+    while true {
+        progress.early = !buf.is_empty()
+        let .Some(ask) = read_ask(mut buf)? else { break }
+        // The desk asks only once it has the whole answer to what it asked before.
+        note_answered(mut progress)
+        note_asking(mut progress, false)
         if !may_ask(home, desk, guest, ask.op)? {
             answer(denial(ask))?
             continue
         }
         match ask.op {
-            "put" => serve_put(home, device, desk, guest, ask.item, mut buf)?,
-            "list" => serve_list(home, desk, guest)?,
-            "get" => serve_get(home, desk, guest, ask.id)?,
+            "put" => serve_put(home, device, desk, guest, ask.item, mut buf, mut progress)?,
+            "list" => serve_list(home, desk, guest, mut progress)?,
+            "get" => serve_get(home, desk, guest, ask.id, mut progress)?,
             "ack" => serve_ack(home, desk, guest, ask.id)?,
             _ => fail Problem { text: "unexpected message" },
         }
@@ -116,6 +123,7 @@ priv fn answer(a: Answer) needs { Connection } fails { std.sys.IoError } {
 
 priv fn serve_put(
     home: str, device: Device, desk: str, guest: Option<Guest>, text: str, mut buf: std.bytes.Bytes,
+    mut progress: Progress,
 ) needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
     let item = try {
         parse_item(text)?
@@ -155,7 +163,7 @@ priv fn serve_put(
 
     let left = item.size
     let result = try {
-        receive_put(home, desk, guest, item, text, mut buf, mut left)?
+        receive_put(home, desk, guest, item, text, mut buf, mut left, mut progress)?
         Answer { op: "stored", id: item.id.clone() }
     } catch {
         CutOff { .. } => fail Problem { text: "the connection ended in the middle of a file" }
@@ -171,7 +179,7 @@ priv fn serve_put(
     while left > 0 {
         skipped.clear()
         left -= try {
-            read_content(mut buf, left, mut skipped)?
+            read_content(mut buf, left, mut skipped, mut progress)?
         } catch {
             CutOff { .. } => fail Problem { text: "the connection ended in the middle of a file" }
         }
@@ -190,16 +198,18 @@ pub struct Mismatch {
 }
 
 /// Reads up to `left` more bytes of content; a stream that ends early is cut off, not finished.
-priv fn read_content(mut buf: std.bytes.Bytes, left: u64, mut out: std.bytes.Bytes) -> u64
-    needs { Connection } fails { CutOff } {
+priv fn read_content(mut buf: std.bytes.Bytes, left: u64, mut out: std.bytes.Bytes, mut progress: Progress) -> u64
+    needs { std.sys.Fs, Connection, std.sys.Clock } fails { CutOff } {
     if left == 0 { return 0 }
     if !buf.is_empty() { return take_some(mut buf, left, mut out) }
+    note_waiting(mut progress)
     let n = try {
         Connection.read_max(mut out, if left < CHUNK { left } else { CHUNK })?
     } catch {
         std.sys.IoError { .. } => fail CutOff { at: left }
     }
     if n == 0 { fail CutOff { at: left } }
+    note_moved(mut progress, .Came)
     n
 }
 
@@ -207,12 +217,13 @@ priv const EXPIRED: str = "the item expired"
 
 priv fn receive_put(
     home: str, desk: str, guest: Option<Guest>, item: Item, text: str, mut buf: std.bytes.Bytes, mut left: u64,
+    mut progress: Progress,
 ) needs { std.sys.Fs, Connection, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem, CutOff, Mismatch, Revoked } {
     let dir = new_stage(home)?
     errdefer { let _ = drop_stage(dir) }
     let content = stage_content(dir, item.name) { mut chunk =>
-        let n = read_content(mut buf, left, mut chunk)?
+        let n = read_content(mut buf, left, mut chunk, mut progress)?
         left -= n
         n
     }?
@@ -232,7 +243,7 @@ priv fn receive_put(
     if result == .Already { let _ = drop_stage(dir) }
 }
 
-priv fn serve_list(home: str, desk: str, guest: Option<Guest>)
+priv fn serve_list(home: str, desk: str, guest: Option<Guest>, mut progress: Progress)
     needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError } {
     let now = std.sys.Clock.wall()
     for e in takeable(home, guest)? {
@@ -248,6 +259,7 @@ priv fn serve_list(home: str, desk: str, guest: Option<Guest>)
             path: if path.len() <= 2048 { path } else { "" },
             expired,
         })?
+        note_moved(mut progress, .Sent)
     }
     answer(Answer { op: "end" })?
 }
@@ -278,7 +290,11 @@ priv fn find_reply(home: str, desk: str, guest: Option<Guest>, id: str) -> Entry
     e
 }
 
-priv fn serve_get(home: str, desk: str, guest: Option<Guest>, id: str)
+/// How much of a chunk is written at once. `Connection` does not say how far it is, so on a slow link a whole chunk would
+/// look as if nothing moved.
+priv const PIECE: u64 = 65_536
+
+priv fn serve_get(home: str, desk: str, guest: Option<Guest>, id: str, mut progress: Progress)
     needs { std.sys.Fs, Connection, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let e = try {
         find_reply(home, desk, guest, id)?
@@ -340,7 +356,13 @@ priv fn serve_get(home: str, desk: str, guest: Option<Guest>, id: str)
                 _ => ?
             }
         }
-        Connection.write(chunk)?
+        let at: u64 = 0
+        while at < n {
+            let end = std.num.min(at + PIECE, n)
+            Connection.write(chunk.view_range(at, end))?
+            note_moved(mut progress, .Sent)
+            at = end
+        }
         left -= n
     }
 }

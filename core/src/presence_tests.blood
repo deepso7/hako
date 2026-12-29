@@ -1,0 +1,1004 @@
+namespace hako
+
+// `/desk` keeps contact with `box` here, on a clock that only the tests move. Nothing waits for the box, so each
+// contact only greets it and asks for replies.
+
+priv const START: i64 = 1000
+
+priv fn wait_s(n: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.TestControl.advance(std.time.Duration { ns: n * SEC.to_i64() })
+}
+
+priv fn way_text(what: str, r: Option<RouteState>) -> str {
+    let .Some(s) = r else { return "" }
+    let at = if s.last_seen is .Some(t) { "@${t.ns / SEC.to_i64()}" } else { "" }
+    let live = match s.live {
+        .Unknown => "unknown"
+        .Connecting => "connecting"
+        .Offline => "offline"
+        .Recent => "recent"
+        .Connected => "connected"
+    }
+    " $what $live$at"
+}
+
+/// Every device with its ways, as `box paired recent@1000`. The time is when it was last seen.
+priv fn look() -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let out: Vec<str> = []
+    for d in list_states("/desk", .None)?.known {
+        out.push("${d.device.name}${way_text("enrolled", d.enrolled)}${way_text("paired", d.paired)}")
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn idle_desk() needs { std.sys.Fs, std.sys.Clock.TestControl } fails { std.sys.IoError, Problem } {
+    std.sys.Clock.TestControl.reset()
+    wait_s(START)
+    old_desk()?
+    std.sys.Fs.remove_tree(item_dir("/desk", .Out, ITEM))?
+    upgrade_home("/desk")?
+    save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+}
+
+priv fn idle_answers() -> Vec<Vec<u8>> { [hello_from(BOX), reply_line(Answer { op: "end" })] }
+
+priv fn outcome_text(r: SyncReport) -> str {
+    match r.peers[0].outcome {
+        .Finished => "finished"
+        .NotContacted => "not contacted"
+        .NoContact(.WrongDevice) => "wrong"
+        .NoContact(.Unreachable { .. }) => "unreachable"
+        .NoContact(.Lost { .. }) => "lost"
+        .BadRecord { .. } => "bad"
+    }
+}
+
+/// One contact with the box by its key, where the transport proved `key`.
+priv fn try_box(key: str, answers: Vec<Vec<u8>>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
+    let talk = new_talk(answers, 0)
+    defer std.sync.Shared.release_mutex(move talk)
+    let proved: Option<Identity> = if key.is_empty() { .None } else { .Some(identity_of(key)) }
+    provide { Report.Silent } { outcome_text(contact_box(proved, talk, .None)?) }
+}
+
+priv fn reach_box() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, Problem } {
+    assert try_box(KEY, idle_answers())? == "finished"
+}
+
+/// Runs `then` in a conversation in which the other end has just greeted. `asked` is when it was asked to.
+@inline
+priv fn while_talking<R>(party: Party, asked: Instant, then: (mut Progress) -> R fails E) -> R
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails E {
+    let p = new_progress(party)
+    let held = begin_talk(mut p, asked)
+    defer let_go(move held)
+    then(mut p)?
+}
+
+/// The box as it is enrolled now, on a way that went there.
+priv fn ssh_party(peer: Peer) -> Party needs { std.sys.Fs } { Party { dialed: true, ..meet_peer("/desk", peer) } }
+
+/// The device with these keys, or nobody.
+priv fn guest_party(guest: Guest) -> Party needs { std.sys.Fs } {
+    try { admit_party("/desk", guest)?.1 } catch {
+        Problem { .. } => Party { home: "/desk" }
+        std.sys.IoError { .. } => Party { home: "/desk" }
+    }
+}
+
+/// The box as it is paired now.
+priv fn box_party() -> Party needs { std.sys.Fs } { guest_party(box_guest()) }
+
+priv fn keep(key: str) -> Keeper needs { std.sys.Fs, std.sys.Random } { open_keeper("/desk", .Some(identity_of(key)), 30, 600) }
+
+/// One good contact in a run that is over then.
+priv fn reach_once() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, Problem } {
+    let k = keep(OWN_KEY)
+    defer close_keeper(move k)
+    reach_box()?
+    assert look()? == "box paired recent@${std.sys.Clock.wall().ns / SEC.to_i64()}"
+}
+
+test "an idle device stays recent, is offline after tries that failed, and comes back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        assert look()? == "box paired unknown"
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        assert look()? == "box paired unknown"
+        for i in 0i64..5 {
+            reach_box()?
+            assert look()? == "box paired recent@${START + i * 30}"
+            wait_s(30)
+        }
+        // One failure says little about a device that just answered.
+        assert try_box("", [])? == "unreachable" && look()? == "box paired recent@1120"
+        wait_s(59)
+        assert look()? == "box paired recent@1120"
+        wait_s(1)
+        assert look()? == "box paired offline@1120"
+        wait_s(500)
+        assert look()? == "box paired offline@1120"
+        reach_box()?
+        assert look()? == "box paired recent@1710"
+    }
+}
+
+test "nothing is offline without a try that failed, and a try is over after a while" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        let box = box_party()
+        note_sight(box, .Trying, instant())
+        assert look()? == "box paired connecting"
+        wait_s(60)
+        assert look()? == "box paired unknown"
+        reach_box()?
+        // The program hangs, though it holds its lock.
+        wait_s(90)
+        assert look()? == "box paired unknown@1060"
+        assert try_box("", [])? == "unreachable" && look()? == "box paired offline@1060"
+        // Another try changes nothing before it works.
+        note_sight(box, .Trying, instant())
+        assert look()? == "box paired offline@1060"
+        wait_s(600 + 119)
+        assert look()? == "box paired offline@1060"
+        wait_s(1)
+        assert look()? == "box paired unknown@1060"
+    }
+}
+
+test "a new run starts without evidence, however quick it follows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        reach_once()?
+        assert look()? == "box paired unknown@1000"
+        {
+            let k = keep(OWN_KEY)
+            defer close_keeper(move k)
+            assert look()? == "box paired unknown@1000"
+            assert try_box("", [])? == "unreachable" && look()? == "box paired offline@1000"
+            note_sight(box_party(), .Trying, instant())
+        }
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        assert look()? == "box paired unknown@1000"
+        assert list_states("/desk", .None)?.known[0].paired is .Some(r) && r.ago_ns.is_none()
+        note_sight(box_party(), .Trying, instant())
+        assert look()? == "box paired connecting@1000"
+        reach_box()?
+        assert look()? == "box paired recent@1000"
+    }
+}
+
+test "without a program that keeps contact only the date is kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        assert try_box("", [])? == "unreachable" && !std.sys.Fs.exists(sighting_path("/desk", true, "box"))?
+        reach_box()?
+        assert look()? == "box paired unknown@1000"
+        // What it did before does not count for a program that starts later.
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        assert look()? == "box paired unknown@1000"
+    }
+}
+
+/// The wall clock is ahead of the other one, as after the machine slept or the clock was set.
+layer Ahead(by: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + by * SEC.to_i64() } }
+    ..
+}
+
+test "after a sleep or a jump of the clock only a new contact counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        reach_box()?
+        wait_s(10)
+        for by in [6i64, 20, -20, 100_000, -900] { provide { Ahead(by) } { assert look()? == "box paired unknown@1000" } }
+        // A clock that is corrected a little is no reason to doubt.
+        for by in [4i64, -4] { provide { Ahead(by) } { assert look()? == "box paired recent@1000" } }
+        provide { Ahead(20) } {
+            assert try_box("", [])? == "unreachable" && look()? == "box paired offline@1000"
+            reach_box()?
+            assert look()? == "box paired recent@1030"
+        }
+        assert look()? == "box paired unknown@1030"
+    }
+}
+
+/// Looks at the state in the middle of a contact: when it is dialed, and at each thing that is said.
+layer Looking(seen: view Mutex<Vec<str>>): Transport needs { Transport, std.sys.Fs, std.sys.Clock } {
+    fn open(peer: Peer) fails { Lost } {
+        look_into(seen)
+        Transport.open(peer)?
+    }
+    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        look_into(seen)
+        Transport.write_within(bytes, timeout_ns)?
+    }
+    ..
+}
+
+priv fn look_into(seen: view Mutex<Vec<str>>) needs { std.sys.Fs, std.sys.Clock } {
+    let now = try { look()? } catch {
+        Problem { .. } => "failed"
+        std.sys.IoError { .. } => "failed"
+    }
+    seen.with { mut s => s.push(now) }
+}
+
+test "a device is connected from its greeting to the end of the conversation" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, Report.Silent } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        let seen: Mutex<Vec<str>> = Mutex.new([])
+        defer { let _ = Mutex.into_inner(move seen) }
+        for _ in 0..2 {
+            let talk = new_talk(idle_answers(), 0)
+            defer std.sync.Shared.release_mutex(move talk)
+            provide { ScriptedTransport(talk, .None, .Some(identity_of(KEY))), Looking(seen) } {
+                let _ = contact_paired("/desk", box_guest(), "test")?
+            }
+        }
+        // Dialed, greeted and asked for replies, twice.
+        assert seen.with({ mut s => s.clone() }) == [
+            "box paired connecting", "box paired connecting", "box paired connected@1000",
+            "box paired recent@1000", "box paired recent@1000", "box paired connected@1000",
+        ]
+        assert look()? == "box paired recent@1000"
+    }
+}
+
+test "several conversations do not end each other, and one that is quiet does not count for long" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        {
+            let k = keep(OWN_KEY)
+            defer close_keeper(move k)
+            let box = box_party()
+            while_talking(box, instant()) { mut content =>
+                while_talking(box, instant()) { mut _other => assert look()? == "box paired connected@1000" }
+                assert look()? == "box paired connected@1000"
+                // Content that leaves shows that the conversation goes on, and is no answer.
+                for _ in 0..20 {
+                    wait_s(30)
+                    note_moved(mut content, .Sent)
+                    assert look()? == "box paired connected@1000"
+                }
+                wait_s(44)
+                assert look()? == "box paired connected@1000"
+                wait_s(1)
+                assert look()? == "box paired unknown@1000"
+                // Content that comes after that is a sign again, and what leaves is not.
+                note_moved(mut content, .Sent)
+                assert look()? == "box paired unknown@1000"
+                note_waiting(mut content)
+                note_moved(mut content, .Came)
+                assert look()? == "box paired connected@1645"
+                wait_s(45)
+                assert look()? == "box paired recent@1645"
+            }
+            assert look()? == "box paired recent@1645"
+        }
+        // One that began before the program that keeps contact now is no evidence for it.
+        while_talking(box_party(), instant()) { mut content =>
+            let k = keep(OWN_KEY)
+            defer close_keeper(move k)
+            wait_s(20)
+            note_moved(mut content, .Came)
+            assert look()? == "box paired unknown@1710"
+        }
+        // The end of one is not noted. Without its lock it does not count, however fresh the note is.
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        while_talking(box_party(), instant()) { mut _content => assert look()? == "box paired connected@1710" }
+        assert look()? == "box paired recent@1710"
+    }
+}
+
+/// Everything was sent, and the box does not say whether it has it. Looks again and again while the desk waits, as when
+/// the box is gone, or when either of them hangs.
+layer NoReceipt(seen: view Mutex<Vec<str>>): Transport needs { Transport, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        // Only the receipt may take this long.
+        if timeout_ns < FAR_RECEIPT_NS { return Transport.read_within(mut into, timeout_ns)? }
+        for _ in 0..timeout_ns / SEC {
+            look_into(seen)
+            wait_s(1)
+        }
+        fail std.sys.io(.TimedOut, "")
+    }
+    ..
+}
+
+test "a device that owes a receipt is not said to be connected for as long as that may take" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, Report.Silent } {
+        paired_desk()?
+        std.sys.Clock.TestControl.reset()
+        wait_s(START)
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        let seen: Mutex<Vec<str>> = Mutex.new([])
+        defer { let _ = Mutex.into_inner(move seen) }
+        let talk = new_talk([hello_from(BOX), reply_line(Answer { op: "ready", id: ITEM })], 0)
+        defer std.sync.Shared.release_mutex(move talk)
+        provide { ScriptedTransport(talk, .None, .Some(identity_of(KEY))), NoReceipt(seen) } {
+            assert outcome_text(contact_paired("/desk", box_guest(), "test")?) == "lost"
+        }
+        let all = seen.with { mut s => s.clone() }
+        assert all.len() == 300
+        for i in 0..300 {
+            let want = if i < 45 { "connected@1000" } else if i < 90 { "recent@1000" } else { "unknown@1000" }
+            assert all[i].contains("box paired $want")
+        }
+    }
+}
+
+test "only the paired key with the paired ID is seen, and nothing in a note lets a device in" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        assert try_box("", idle_answers())? == "unreachable" && try_box(OTHER_KEY, idle_answers())? == "wrong"
+        assert try_box(KEY, [hello_from(REPLY)])? == "wrong" && look()? == "box paired offline"
+        reach_box()?
+        assert look()? == "box paired recent@1000"
+        // Another device in its place ends it at once.
+        wait_s(1)
+        assert try_box(KEY, [hello_from(REPLY)])? == "wrong" && look()? == "box paired offline@1000"
+        reach_box()?
+        let good = std.sys.Fs.read_text(sighting_path("/desk", true, "box"))?
+        put_text(sighting_path("/desk", true, "ghost"), good)?
+        put_text(sighting_path("/desk", false, "box"), good)?
+        assert look()? == "box paired recent@1001" && pairing_names("/desk")? == ["box"] && peer_names("/desk")?.is_empty()
+        for text in ["", "{", good.replace("\"bond\":\"", "\"bond\":\"0"), good.replace(BOX, REPLY), good.replace(r#""v":1"#, r#""v":2"#)] {
+            put_text(sighting_path("/desk", true, "box"), text)?
+            assert look()? == "box paired unknown"
+        }
+        reach_box()?
+        assert look()? == "box paired recent@1001"
+    }
+}
+
+test "a state fills in the presence of its own way, and never says that a pairing counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        reach_box()?
+        wait_s(5)
+        for (mine, standing) in [(Option<Identity>.None, Standing.Unchecked), (.Some(identity_of(OWN_KEY)), .Current)] {
+            let d = list_states("/desk", mine)?.known[0].clone()
+            assert d.device.standing == standing && d.device.enrolled_presence is .Unknown
+            assert d.device.paired_presence is .Reached(ago) && ago == 5 * SEC
+            assert d.enrolled is .Some(e) && e.live == .Unknown && e.last_seen.is_none()
+        }
+        let old = list_states("/desk", .Some(identity_of("NewKey")))?.known[0].clone()
+        assert old.device.standing == .OldKey && old.device.paired_presence is .Unknown
+        assert old.paired is .Some(p) && p.live == .Unknown && p.last_seen.is_none()
+        assert try_box("", [])? == "unreachable"
+        wait_s(90)
+        assert list_states("/desk", .None)?.known[0].device.paired_presence is .Offline
+        // `list_devices` stays as it was.
+        assert list_devices("/desk", .None)?.known[0].paired_presence is .Unknown
+    }
+}
+
+test "a program with a new key has no evidence for a pairing with the old one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        reach_once()?
+        let k = keep("NewKeyOfThisDevice")
+        defer close_keeper(move k)
+        assert look()? == "box paired unknown@1000"
+        assert list_states("/desk", .None)?.known[0].device.standing == .Unchecked
+    }
+}
+
+/// Says that it went where it was told to, as Hako's own transport does.
+layer GoesThere: Transport needs { Transport } {
+    let went: Shared<Mutex<Option<Peer>>> = std.sync.Shared.new_mutex(Option<Peer>.None)
+
+    fn open(peer: Peer) fails { Lost } {
+        went.with_mutex { mut w => w = .Some(peer.clone()) }
+        Transport.open(peer)?
+    }
+    fn take_dialed() -> Option<Peer> { went.with_mutex { mut w => std.mem.replace(mut w, Option<Peer>.None) } }
+    ..
+}
+
+/// One contact with the box over SSH, answered as written here.
+priv fn try_ssh(answers: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
+    let talk = new_talk(answers, 0)
+    defer std.sync.Shared.release_mutex(move talk)
+    provide { ScriptedTransport(talk, .None, .None), GoesThere, Report.Silent } { let _ = sync_all_over("/desk")? }
+}
+
+test "being enrolled and being paired are two ways with states of their own" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        let (paired, enrolled) = (keep(OWN_KEY), open_keeper("/desk", .None, 30, 600))
+        defer close_keeper(move paired)
+        defer close_keeper(move enrolled)
+        try_ssh(idle_answers())?
+        assert look()? == "box enrolled recent@1000 paired unknown"
+        wait_s(1)
+        try_ssh([hello_from(REPLY)])?
+        assert look()? == "box enrolled offline@1000 paired unknown"
+        // Another place, where nobody has looked.
+        save_peer("/desk", Peer { address: "me@near.example", ..ssh_route(true, true) })?
+        assert look()? == "box enrolled unknown paired unknown"
+        // Nothing waits, and collecting is not allowed. So nobody is contacted.
+        save_peer("/desk", Peer { address: "me@near.example", ..ssh_route(true, false) })?
+        try_ssh(idle_answers())?
+        assert look()? == "box enrolled unknown paired unknown"
+        // Hako does not know what the transport of another program proves.
+        save_peer("/desk", Peer { transport: "example.relay", ..ssh_route(true, true) })?
+        try_ssh(idle_answers())?
+        assert look()? == "box enrolled unknown paired unknown"
+        // A place that no sync takes any more.
+        save_peer("/desk", ssh_route(true, true))?
+        try_ssh(idle_answers())?
+        assert look()? == "box enrolled recent@1001 paired unknown"
+        let bad = Peer { address: "-x", ..ssh_route(true, true) }
+        save_peer("/desk", bad)?
+        note_sight(ssh_party(bad), .Reached, instant())
+        assert look()? == "box enrolled unknown paired unknown"
+    }
+}
+
+test "a device that is removed in the middle of a contact is gone, and so is its past" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Report.Silent } {
+        for turn in [Turn.Removed, .PairedAgain, .Rekeyed, .NothingAllowed] {
+            let turns: u64 = 0
+            for at in 0..8 {
+                provide { std.sys.MemFs } {
+                    idle_desk()?
+                    save_pairing("/desk", identity_of(OWN_KEY), far_card(), agree("far", far_card()))?
+                    let k = keep(OWN_KEY)
+                    defer close_keeper(move k)
+                    reach_box()?
+                    wait_s(7)
+                    let talk = new_talk(idle_answers(), at)
+                    defer std.sync.Shared.release_mutex(move talk)
+                    let _ = contact_box(.Some(identity_of(KEY)), talk, .Some(turn))?
+                    if !std.sys.Fs.exists(THEN)? { continue }
+                    turns += 1
+                    assert look()? == match turn {
+                        .Removed => "far paired unknown"
+                        // It began before, so it is no evidence for the new pairing, not even with the same key.
+                        .PairedAgain => "box paired unknown, far paired unknown"
+                        .Rekeyed => "box paired unknown, far paired unknown"
+                        // What it may do was changed. What was known then stays, and this contact adds nothing.
+                        _ => "box paired recent@${if at < 3 { START } else { START + 7 }}, far paired unknown"
+                    }
+                    if turn == .Removed {
+                        assert !std.sys.Fs.exists(sighting_path("/desk", true, "box"))?
+                        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+                        assert look()? == "box paired unknown, far paired unknown"
+                    }
+                }
+            }
+            // While it is dialed, at the greeting, at its answer, at the question for replies and at the answer to that.
+            assert turns == 5
+        }
+    }
+}
+
+/// Takes the turn just before the first note reaches its place, or just after. If `killed`, the program does no more then.
+layer TurnAtNote(turn: Turn, after: bool, killed: bool): std.sys.Fs needs { std.sys.Fs } {
+    let notes: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let now = to.display_safe() == "/desk/seen/paired.box.json" && notes.fetch_add(1, .Relaxed) == 0
+        if now && !after { take_turn(turn)? }
+        std.sys.Fs.rename_os(from, to)?
+        if now && after { take_turn(turn)? }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if killed && path == "/desk/seen/paired.box.json" && notes.load(.Relaxed) > 0 { fail std.sys.io(.Denied, "") }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "a note that is being made when the pairing ends or is made anew counts for nothing, also if its program is killed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for (turn, want) in [(Turn.Removed, ""), (.PairedAgain, "box paired unknown"), (.Rekeyed, "box paired unknown"), (.NewId, "box paired unknown")] {
+            for (after, killed) in [(false, false), (true, false), (false, true), (true, true)] {
+                provide { std.sys.MemFs } {
+                    idle_desk()?
+                    let k = keep(OWN_KEY)
+                    defer close_keeper(move k)
+                    provide { TurnAtNote(turn, after, killed) } { note_sight(box_party(), .Reached, instant()) }
+                    assert std.sys.Fs.exists(THEN)? && std.sys.Fs.exists(sighting_path("/desk", true, "box"))? == (killed && !after)
+                    assert look()? == want
+                    // Nor later, when nobody was there to clean up.
+                    if turn == .Removed { save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))? }
+                    assert look()? == "box paired unknown"
+                }
+            }
+        }
+    }
+}
+
+test "a note counts only for the very record that it was made for, however that was replaced" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        let (paired, enrolled) = (keep(OWN_KEY), open_keeper("/desk", .None, 30, 600))
+        defer close_keeper(move paired)
+        defer close_keeper(move enrolled)
+        reach_box()?
+        try_ssh(idle_answers())?
+        assert look()? == "box enrolled recent@1000 paired recent@1000"
+        let (records, notes) = (["/desk/peers/box.json", "/desk/pairs/box.json"], [sighting_path("/desk", false, "box"), sighting_path("/desk", true, "box")])
+        let (record, note) = ([std.sys.Fs.read_text(p)? for p in records], [std.sys.Fs.read_text(p)? for p in notes])
+        // By a program that knows no notes, with the same text.
+        for i in 0..2 {
+            std.sys.Fs.remove(records[i])?
+            write_record(records[i], record[i])?
+        }
+        assert look()? == "box enrolled unknown paired unknown"
+        // By this one, and then the old notes come after all.
+        remove_peer("/desk", "box")?
+        save_peer("/desk", ssh_route(true, true))?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        for i in 0..2 { put_text(notes[i], note[i])? }
+        assert look()? == "box enrolled unknown paired unknown"
+        reach_box()?
+        try_ssh(idle_answers())?
+        assert look()? == "box enrolled recent@1000 paired recent@1000"
+    }
+}
+
+test "a conversation from before a device was paired or enrolled anew does not hold up a later one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        let (paired, enrolled) = (keep(OWN_KEY), open_keeper("/desk", .None, 30, 600))
+        defer close_keeper(move paired)
+        defer close_keeper(move enrolled)
+        while_talking(box_party(), instant()) { mut _paired =>
+            while_talking(ssh_party(ssh_route(true, true)), instant()) { mut _enrolled =>
+                assert look()? == "box enrolled connected@1000 paired connected@1000"
+                remove_peer("/desk", "box")?
+                save_peer("/desk", ssh_route(true, true))?
+                save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+                assert look()? == "box enrolled unknown paired unknown"
+                // These greet and end, while the ones from before go on.
+                reach_box()?
+                try_ssh(idle_answers())?
+                assert look()? == "box enrolled recent@1000 paired recent@1000"
+            }
+        }
+    }
+}
+
+test "changing what a device may do keeps what is known, or honestly forgets it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        let (paired, enrolled) = (keep(OWN_KEY), open_keeper("/desk", .None, 30, 600))
+        defer close_keeper(move paired)
+        defer close_keeper(move enrolled)
+        reach_box()?
+        try_ssh(idle_answers())?
+        let more = Consent { accept: true, ..agree("box", box_card()) }
+        save_peer("/desk", ssh_route(false, true))?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), more)?
+        assert look()? == "box enrolled recent@1000 paired recent@1000"
+        let turns = std.sys.Fs.open(turns_path("/desk"), .Read)?
+        defer std.sys.Fs.close_quiet(move turns)
+        std.sys.Fs.lock(turns, .Exclusive)?
+        // It does not wait for the turn.
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        assert look()? == "box enrolled recent@1000 paired unknown"
+    }
+}
+
+/// The machine sleeps for a minute while the box is asked who it is. Only one of the clocks notices.
+layer SleepsAtHello: Transport needs { Transport, std.sys.Fs } {
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        put_text("/slept", "")?
+        Transport.read_within(mut into, timeout_ns)?
+    }
+    ..
+}
+
+layer AheadOnceSlept: std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn wall() -> std.time.Timestamp {
+        let slept: bool = std.sys.Fs.exists("/slept") ?? false
+        std.time.Timestamp { ns: std.sys.Clock.wall().ns + if slept { 60 * SEC.to_i64() } else { 0 } }
+    }
+    ..
+}
+
+test "an answer counts from before it was asked for, also if the machine slept in between" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, Report.Silent } {
+        idle_desk()?
+        provide { AheadOnceSlept } {
+            let k = keep(OWN_KEY)
+            defer close_keeper(move k)
+            let talk = new_talk([hello_from(BOX)], 0)
+            defer std.sync.Shared.release_mutex(move talk)
+            provide { ScriptedTransport(talk, .None, .Some(identity_of(KEY))), SleepsAtHello } {
+                assert outcome_text(contact_paired("/desk", box_guest(), "test")?) == "lost"
+            }
+            assert look()? == "box paired unknown@1000"
+            reach_box()?
+            assert look()? == "box paired recent@1060"
+        }
+    }
+}
+
+/// Counts whatever is done with the disk, by the length of a file.
+layer CountingAll: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        add_one("/all")?
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        add_one("/all")?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        add_one("/all")?
+        std.sys.Fs.stat(path)?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        add_one("/all")?
+        std.sys.Fs.list(dir)?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        add_one("/all")?
+        std.sys.Fs.exists(path)?
+    }
+    ..
+}
+
+test "a piece of content costs no look at the disk until it is time for another note" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        std.sys.Fs.write("/all", b"")?
+        while_talking(box_party(), instant()) { mut content => provide { CountingAll } {
+            let start = std.sys.Fs.read("/all")?.len()
+            for round in 0u64..4 {
+                let before = std.sys.Fs.read("/all")?.len()
+                // A greeting was just noted, so the first round makes no note at all.
+                note_moved(mut content, .Sent)
+                note_moved(mut content, .Came)
+                let after = std.sys.Fs.read("/all")?.len()
+                assert if round == 0 { after == start } else { after > before && after - before < 100 }
+                for _ in 0..5000 {
+                    note_moved(mut content, .Sent)
+                    note_moved(mut content, .Came)
+                }
+                assert std.sys.Fs.read("/all")?.len() == after
+                wait_s(20)
+            }
+        } }
+    }
+}
+
+test "what comes after the machine slept counts only once the device has answered something said since" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        while_talking(box_party(), instant()) { mut content =>
+            wait_s(10)
+            note_asking(mut content, false)
+            wait_s(20)
+            provide { Ahead(60) } {
+                // However much of it waited here, in whatever buffers, and whatever is sent meanwhile.
+                for _ in 0..100 {
+                    for what in [Moved.Came, .Sent] { note_moved(mut content, what) }
+                    wait_s(1)
+                }
+                // It may have answered this before.
+                note_answered(mut content)
+                assert look()? == "box paired unknown@1000"
+                // An answer that was there already when it was asked is none.
+                note_asking(mut content, true)
+                note_answered(mut content)
+                assert look()? == "box paired unknown@1000"
+                note_asking(mut content, false)
+                wait_s(1)
+                note_answered(mut content)
+                assert look()? == "box paired connected@1191"
+                wait_s(20)
+                note_moved(mut content, .Sent)
+                wait_s(30)
+                assert look()? == "box paired connected@1191"
+            }
+        }
+    }
+}
+
+test "content that piled up while this side was busy is no sign that the device is there" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        while_talking(box_party(), instant()) { mut content =>
+            // A long wait for the device is another matter.
+            note_waiting(mut content)
+            wait_s(50)
+            note_moved(mut content, .Came)
+            assert look()? == "box paired connected@1050"
+            wait_s(50)
+            for _ in 0..3 {
+                note_waiting(mut content)
+                note_moved(mut content, .Came)
+                wait_s(20)
+            }
+            assert look()? == "box paired unknown@1050"
+            note_asking(mut content, false)
+            note_answered(mut content)
+            assert look()? == "box paired connected@1160"
+        }
+    }
+}
+
+/// Counts the tries to note something, and the looks at the desk's record, by the lengths of two files.
+layer Counting: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if path.display_safe() == turns_path("/box") { add_one("/tries")? }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == "/box/pairs/desk.json" { add_one("/looks")? }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+priv fn add_one(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, Vec.filled(length_of(path) + 1, 'x'))? }
+
+priv fn length_of(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 } }
+
+/// Each read takes a while. Notes in a file how often the desk was not said to be connected meanwhile, if `watched`.
+layer Slowly(ns: i64, watched: bool): Connection needs { Connection, std.sys.Clock.TestControl, std.sys.Clock, std.sys.Fs } {
+    fn read_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns })
+        if watched && !(live_desk() is .Some(.Connected)) { add_one("/gaps")? }
+        Connection.read_max(mut into, max_bytes)?
+    }
+    ..
+}
+
+priv fn live_desk() -> Option<Liveness> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        if list_states("/box", .None)?.known[0].paired is .Some(r) { .Some(r.live) } else { .None }
+    } catch {
+        Problem { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+test "a long transfer shows for as long as its content comes, and then as an answer a moment ago" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        wait_s(START)
+        paired_box(true, true)?
+        let k = open_keeper("/box", .Some(identity_of(OWN_KEY)), 30, 600)
+        defer close_keeper(move k)
+        let whole: Vec<u8> = Vec.filled(100 * 1000, 'x')
+        let pieces: Vec<Vec<u8>> = [hello_as(DESK), put_line(sample_item(ITEM, "a.log", whole))]
+        for _ in 0..1000 { pieces.push(Vec.filled(100, 'x')) }
+        let script = new_script(pieces, 9999, .Nothing)
+        defer std.sync.Shared.release_mutex(move script)
+        provide { ScriptedConnection(script), Slowly(SEC.to_i64(), true) } { serve_guest("/box", identity_of(OWN_KEY), identity_of(KEY))? }
+        // Only before it had asked something.
+        assert ops_in(said(script)) == "ready stored" && length_of("/gaps") == 2
+        let desk = list_states("/box", .None)?.known[0].clone()
+        assert desk.paired is .Some(r) && r.live == .Recent && r.ago_ns is .Some(ago) && ago <= 22 * SEC
+    }
+}
+
+test "content in many small pieces is not held up by notes, also when they cannot be made" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        // 4 MiB in pieces of 4 KiB, at once and over 1024 seconds.
+        for (ns, most) in [(0i64, 1u64), (SEC.to_i64(), 1024 / 20 + 3)] {
+            for held in [false, true] {
+                provide { std.sys.MemFs } {
+                    std.sys.Clock.TestControl.reset()
+                    wait_s(START)
+                    paired_box(true, true)?
+                    let k = open_keeper("/box", .Some(identity_of(OWN_KEY)), 30, 600)
+                    defer close_keeper(move k)
+                    let piece: Vec<u8> = Vec.filled(4096, 'x')
+                    let whole: Vec<u8> = Vec.filled(4096 * 1024, 'x')
+                    let pieces: Vec<Vec<u8>> = [hello_as(DESK), put_line(sample_item(ITEM, "a.log", whole))]
+                    for _ in 0..1024 { pieces.push(piece.clone()) }
+                    let script = new_script(pieces, 9999, .Nothing)
+                    defer std.sync.Shared.release_mutex(move script)
+                    let _ = make_dir("/box/seen")?
+                    let turns = open_private(turns_path("/box"))?
+                    defer std.sys.Fs.close_quiet(move turns)
+                    if held { std.sys.Fs.lock(turns, .Exclusive)? }
+                    let began = std.sys.Clock.now()
+                    provide { Counting, ScriptedConnection(script), Slowly(ns, false) } {
+                        serve_guest("/box", identity_of(OWN_KEY), identity_of(KEY))?
+                    }
+                    assert ops_in(said(script)) == "ready stored" && length_of("/tries") <= most && length_of("/looks") <= 4 * most + 4
+                    // The one note that waits for its turn is the one for the greeting.
+                    assert std.sys.Clock.now() - began - 1027 * ns.to_u64() <= TURNS * 5_000_000
+                }
+            }
+        }
+    }
+}
+
+test "a program that hangs while it makes a note keeps no device from being removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        reach_box()?
+        let turns = std.sys.Fs.open(turns_path("/desk"), .Read)?
+        defer std.sys.Fs.close_quiet(move turns)
+        std.sys.Fs.lock(turns, .Exclusive)?
+        remove_peer("/desk", "box")?
+        assert look()? == "" && !std.sys.Fs.exists(sighting_path("/desk", true, "box"))?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        assert look()? == "box paired unknown"
+    }
+}
+
+test "what a program from before this left behind is forgotten when the device comes back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        reach_box()?
+        try_ssh(idle_answers())?
+        assert look()? == "box enrolled unknown@1000 paired unknown@1000"
+        // Such a program removes the records and knows no notes.
+        for dir in ["pairs", "peers"] { std.sys.Fs.remove("/desk/$dir/box.json")? }
+        assert look()? == ""
+        save_peer("/desk", ssh_route(true, true))?
+        assert look()? == "box enrolled unknown"
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        assert look()? == "box enrolled unknown paired unknown"
+        // Other permissions do not make it another device.
+        reach_box()?
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), Consent { accept: true, ..agree("box", box_card()) })?
+        assert look()? == "box enrolled unknown paired unknown@1000"
+    }
+}
+
+/// Fails every change of a note.
+layer NoNotes: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if path.display_safe().contains("/seen/") { fail std.sys.io(.Denied, "") }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+test "a contact goes on without notes, and waits neither for the folder nor for long" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        provide { NoNotes } { reach_box()? }
+        assert look()? == "box paired unknown"
+        {
+            let folder = std.sys.Fs.open("/desk/lock", .Read)?
+            defer std.sys.Fs.close_quiet(move folder)
+            std.sys.Fs.lock(folder, .Exclusive)?
+            reach_box()?
+            assert look()? == "box paired recent@1000"
+        }
+        let turns = std.sys.Fs.open(turns_path("/desk"), .Read)?
+        defer std.sys.Fs.close_quiet(move turns)
+        std.sys.Fs.lock(turns, .Exclusive)?
+        wait_s(500)
+        let before = std.sys.Clock.now()
+        reach_box()?
+        assert std.sys.Clock.now() - before < SEC && look()? == "box paired unknown@1000"
+    }
+}
+
+test "a paired caller is seen once it asks something, whatever it may do, and hears nothing of it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        wait_s(START)
+        paired_box(false, false)?
+        let k = open_keeper("/box", .Some(identity_of(OWN_KEY)), 30, 600)
+        defer close_keeper(move k)
+        for (who, first) in [(OTHER_KEY, hello_as(DESK)), (KEY, hello_as(BOX)), (KEY, line(Ask { op: "list" })), (KEY, b"")] {
+            let script = new_script([first.clone()], 99, .Nothing)
+            defer std.sync.Shared.release_mutex(move script)
+            let _ = converse_as(identity_of(who), script)?
+            assert !std.sys.Fs.exists("/box/seen")?
+        }
+        let script = new_script([hello_as(DESK), line(Ask { op: "list" })], 99, .Nothing)
+        defer std.sync.Shared.release_mutex(move script)
+        assert converse_as(identity_of(KEY), script)?.is_none()
+        let desk = list_states("/box", .None)?.known[0].clone()
+        assert desk.paired is .Some(r) && r.live == .Recent && r.last_seen is .Some(t) && t.ns == START * SEC.to_i64()
+        // The greeting is answered, and the question refused.
+        assert said(script).lines().len() == 2 && ops_in(said(script)) == "refused"
+        let removed = new_script([hello_as(DESK)], 1, .Removed)
+        defer std.sync.Shared.release_mutex(move removed)
+        let _ = converse_as(identity_of(KEY), removed)?
+        assert list_states("/box", .None)?.known.is_empty() && !std.sys.Fs.exists(sighting_path("/box", true, "desk"))?
+    }
+}
+
+test "a device paired with the key of another gets nothing from a contact that began before" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Report.Silent } {
+        let (calls, answers): (u64, u64) = (0, 0)
+        // Before each step, of which not every one is reached.
+        for at in 0..8 {
+            provide { std.sys.MemFs } {
+                idle_desk()?
+                let k = keep(OWN_KEY)
+                defer close_keeper(move k)
+                let talk = new_talk(idle_answers(), at)
+                defer std.sync.Shared.release_mutex(move talk)
+                let _ = contact_box(.Some(identity_of(KEY)), talk, .Some(.NewId))?
+                if admit("/desk", box_guest())?.id != BOX {
+                    calls += 1
+                    assert look()? == "box paired unknown"
+                }
+            }
+            provide { std.sys.MemFs } {
+                paired_box(true, true)?
+                let k = open_keeper("/box", .Some(identity_of(OWN_KEY)), 30, 600)
+                defer close_keeper(move k)
+                let script = new_script([hello_as(DESK), line(Ask { op: "list" })], at, .NewId)
+                defer std.sync.Shared.release_mutex(move script)
+                let _ = converse_as(identity_of(KEY), script)?
+                let d = list_states("/box", .None)?.known[0].clone()
+                if d.device.id != DESK {
+                    answers += 1
+                    assert d.paired is .Some(r) && r.live == .Unknown && r.last_seen.is_none()
+                }
+            }
+        }
+        assert calls == 5 && answers >= 4
+    }
+}
+
+test "no record that someone wrote by hand stops a reader or counts for more than it can" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        reach_box()?
+        let (note, live) = (sighting_path("/desk", true, "box"), "/desk/live/paired.example.link.json")
+        let (good, run) = (std.sys.Fs.read_text(note)?, std.json.decode<Run>(std.sys.Fs.read_text(live)?)?)
+        let limits = [std.i64.MIN, -1, std.i64.MAX]
+        let box = box_party()
+        for wall in limits {
+            for ticks in [0u64, std.u64.MAX] {
+                let at = Option<Instant>.Some(Instant { ticks, wall })
+                let s = Sighting { last: .Some(wall), reached: at, trying: at, failed: at, talks: [Movement { talk: ticks, at: Instant { ticks, wall } }], ..std.json.decode<Sighting>(good)? }
+                put_text(note, std.json.encode(s))?
+                assert look()?.starts_with("box paired unknown")
+                while_talking(box, instant()) { mut content =>
+                    content.heard = 0
+                    note_moved(mut content, .Came)
+                }
+                put_text(note, good)?
+            }
+        }
+        for (every, longest) in [(0u64, 600u64), (std.u64.MAX, std.u64.MAX), (30, std.u64.MAX), (86_401, 86_401), (30, 29)] {
+            put_text(live, std.json.encode(Run { every, longest, ..run.clone() }))?
+            assert look()? == "box paired unknown@1000"
+        }
+        put_text(live, std.json.encode(run))?
+        assert look()? == "box paired recent@1000"
+    }
+}

@@ -123,7 +123,7 @@ presence: box last reached 91 s ago
 - **A device that has not answered since the start has no line,** and neither does one that you remove. Nothing is saved, so a restart begins again.
 - **The age counts from just before connecting,** so it can be a little too long. After the machine slept or its clock was changed, a device is not recent until it answers again.
 - **It covers enrolled devices only.** With `--lan`, the `lan: ` lines say when contact with a paired device works or fails, without an age.
-- **It covers contact from this side only,** and nothing else can ask `hakod` for it. If a sync fails as a whole, the devices it reached are not counted, but a different device in the place of one still is.
+- **It covers contact from this side only.** These lines are only for the log. For the state of your devices now, use `hako devices`. If a sync fails as a whole, the devices it reached are not counted, but a different device in the place of one still is.
 
 ## Trust
 
@@ -140,7 +140,7 @@ presence: box last reached 91 s ago
 | `hako init --name NAME` | Sets up the Hako folder: `$HAKO_HOME`, or `~/.local/share/hako` |
 | `hako peer add NAME --ssh HOST --allow send,return` | Shows the other side's ID, asks you to confirm, then remembers it. Use `--local PATH` for a folder on this machine |
 | `hako peer remove NAME` | Stops all contact. Spell the name as you enrolled it |
-| `hako devices` | Lists this device and every one you enrolled or paired, with its ID and what is allowed. Contacts nobody |
+| `hako devices` | Lists this device and every one you enrolled or paired, with its ID, what is allowed and whether it answers. Contacts nobody. |
 | `hako send FILE --to NAME` | Saves a copy, then tries to deliver it |
 | `hako sync` | Retries what is unsettled and collects replies |
 | `hako` | Lists items and their last known state |
@@ -170,7 +170,15 @@ phone  ID c2a9…
 
 IDs and keys are shown whole; they are cut short here.
 
-- **"Presence unknown" does not mean off.** The command contacts nobody and cannot ask a running `hakod` or `hako-paired`, so it always says this.
+- **It shows what `hakod` found out.** The command contacts nobody itself. `hakod` notes in the Hako folder whether your enrolled devices answer, for as long as it runs. Only a contact that began while it ran counts as more than a date.
+- **It does not know yet whether paired devices answer.** `hako-paired` notes nothing about that, also when `hakod` runs it, so a pairing shows "presence unknown".
+- **"Connected now" means that something moved** in an open conversation within the last 45 seconds. A long transfer stays so while its content moves. While nothing moves, as when a slow device saves a large file or has gone without a word, it soon ends. While a file is sent, "moved" only means that the connection took more of it, so this can be a little late to end. Hako notes movement only every 20 seconds, so after a pause of about half a minute in a transfer this can be missing for some seconds, until something moves again.
+- **"Last reached 12 s ago" is no connection.** The device answered then, and may be gone since. It is shown for three times `--every`.
+- **"Offline" means that the last try failed** and that the device has not answered for that long. It may be on all the same.
+- **"Presence unknown" does not mean off.** Nobody looks, as when `hakod` does not run, or there is no fresh evidence yet. That is also so right after `hakod` was started, and after this machine slept or its clock jumped, until the device answers something that was asked after that. In the middle of a long transfer that can take until the file is through, because what still comes in may have waited on this machine. A sleep or jump of less than 5 seconds goes unnoticed. A device that you only send to is contacted only when something waits for it.
+- **"Last seen" is a date** that also stays when `hakod` ends, until you remove the device.
+- **Only proof counts.** Over SSH that is the accepted host key and the enrolled ID. For a folder on this machine it is only the ID.
+- **It gives nobody any rights,** and stays on this machine. Other devices are not told whom you know or who answers.
 - **Names are the ones you gave.** What a device calls itself is not shown. One that is both enrolled and paired is listed once if name and ID are the same.
 - **A pairing counts only for a program that uses the key of this device that it was made with.** `hako` does not read that key, so it says that this was not checked. Compare it with the key that `hako-paired setup` printed. After a new key, a program that is still running with the old one goes on letting the device in, so stop or restart it.
 - **A device that only another program can reach is not an error.** If a program enrolled it over a connection of its own, `hako devices` says that `hako` and `hakod` cannot reach it there. `hako sync` still passes over it and exits `1`.
@@ -228,6 +236,9 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `outcome.blood` | What a call returns about each peer, item and reply |
 | `pairing.blood` | Which devices may ask this one for something, by proved key |
 | `devices.blood` | The list of all devices, enrolled and paired, with what is allowed and what is known about their presence |
+| `keeper.blood` | Whether a program keeps contact now, and which run of it |
+| `seen.blood` | Notes about who answered, taken during each contact |
+| `presence.blood` | What those notes say about now |
 | `host.blood` | What a program with its own transport calls to pair and to let paired devices in |
 
 | File in `src/` | Holds |
@@ -283,6 +294,8 @@ Add the library by commit, because its names can change from one commit to the n
 | `serve` | Answers a desk over a connection of your own |
 | `list_entries`, `item_state` | Reads the items and their last known state |
 | `list_devices` | Lists this device and the enrolled and paired ones, with permissions and conflicts. Contacts nobody |
+| `list_states` | As `list_devices`, with whether each device answers, as the programs that keep contact found out |
+| `open_keeper`, `close_keeper` | Says that your program keeps contact, so that what it finds out counts for others |
 | `note_enrolled`, `note_paired` | Adds to that list what your program knows about reaching a device. Saves nothing |
 
 `probe`, `deliver` and `sync_all` need the path of a `hako` program, and tell events to a `Report`; `Report.Silent` ignores them.
@@ -300,6 +313,11 @@ To reach a device without starting a program, provide a `Transport` and use the 
 Every report lists the expired items it met, again each time, so your program keeps its own record of what its user has seen. The command keeps its record in `notices/` in the Hako folder. The library never reads or writes that, so your program cannot use up the command's notices.
 
 `list_devices` gives every device the presence `Unknown`. A program that contacts devices can note `Reached` or `Offline`, separately for an enrolment, by its ID and place, and for a pairing, by both proved keys. Both are about contacts that your program made since it started: `Reached` says how long ago the device answered, not that a connection is open, and `Offline` that the last try this way failed, maybe minutes ago. A device that was not tried is `Unknown`. A pairing that does not count takes no presence, and noting one never makes a pairing `Current`.
+
+`list_states` fills that in by itself, and says more: a `Liveness` for each way to a device, and when it was last seen. The library notes who answered in every contact that proves it, in `seen/` in the Hako folder. Two things decide whether that says something about now:
+
+- **A program has to keep contact.** Call `open_keeper` with your transport's identity and your usual and longest wait, and hold it for as long as your program contacts its devices. Without one there is only the date. It never fails, and `keeper_trouble` says why others see nothing. Open it before you contact anyone: a contact that began earlier gives only a date, also if it goes on. Of a device that calls this one, only what it asks after this side has answered its greeting counts, because the greeting may have waited in a queue. This relies on a caller that waits for that answer, as Hako does.
+- **It is no permission.** Use `standing` and the calls themselves for that, never a `Liveness`. What a transport of your own proves about a device that is only enrolled is not known here, so such a contact is not noted, also if the record says `ssh` or `local`. For those only `Transport.Processes` with `Start.Program` counts, because it says with `take_dialed` that it went where the record says. Hako trusts that answer, so a layer of yours that goes elsewhere must not pass it on as if it went there.
 
 A list can be incomplete, so look at its `unusable` and `unlisted` too.
 

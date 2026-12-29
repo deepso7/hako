@@ -1,0 +1,305 @@
+namespace hako
+
+// What ending or changing a pairing alone does to what was noted about the device. `presence_tests.blood` has the rest.
+
+priv fn paired_now() -> Pairing needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let .Some(p) = read_pairing("/desk", "box")? else { fail Problem { code: .NotEnrolled, text: "box is not paired" } }
+    p
+}
+
+priv fn has_note(paired: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(sighting_path("/desk", paired, "box"))?
+}
+
+/// The box is paired and enrolled, and answers both ways.
+priv fn reach_both() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, Problem } {
+    reach_box()?
+    try_ssh(idle_answers())?
+    assert look()? == "box enrolled recent@1000 paired recent@1000"
+}
+
+test "changing what a paired device may do keeps what is known, in each way to change it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        let (paired, enrolled) = (keep(OWN_KEY), open_keeper("/desk", .None, 30, 600))
+        defer close_keeper(move paired)
+        defer close_keeper(move enrolled)
+        reach_both()?
+        let known = "box enrolled recent@1000 paired recent@1000"
+        // More, the same once more, something else and nothing.
+        for (accept, collect) in [(true, false), (true, false), (false, true), (true, true), (false, false)] {
+            assert change_code(paired_now()?, accept, collect)?.is_none() && look()? == known
+        }
+        assert reviewed_code("box", [])?.is_none() && look()? == known
+        // One that is refused changes neither.
+        let was = Pairing { id: REPLY, ..paired_now()? }
+        assert change_code(was, true, true)? is .Some(.Conflict) && new_code("box", [])? is .Some(.Conflict)
+        assert reviewed_code("box", [ITEM])? is .Some(.Conflict) && look()? == known
+        // Without a turn it does not wait, and the next contact tells.
+        let turns = std.sys.Fs.open(turns_path("/desk"), .Read)?
+        defer std.sys.Fs.close_quiet(move turns)
+        std.sys.Fs.lock(turns, .Exclusive)?
+        assert change_code(paired_now()?, true, true)?.is_none() && look()? == "box enrolled recent@1000 paired unknown"
+    }
+}
+
+/// A contact that had looked at the record before it was replaced makes its note just before the changed one is taken
+/// along, and takes it back as it finds another record.
+layer NoteTakenBack(what: Sight): std.sys.Fs needs { std.sys.Fs } {
+    let turns: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if path.display_safe() == turns_path("/desk") && turns.fetch_add(1, .Relaxed) == 0 { take_back(what)? }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+priv fn take_back(what: Sight) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let s = std.json.decode<Sighting>(std.sys.Fs.read_text(sighting_path("/desk", true, "box"))?)?
+        s.failed = s.reached
+        if what == .Replaced { s.replaced = s.reached }
+        keep_note("/desk", paired_way(paired_now()?), s)?
+        put_text(THEN, "")?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        _ => fail std.sys.io(.Invalid, "the note")
+    }
+}
+
+test "a change of what a device may do brings back nothing that a contact has just overturned" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for what in [Sight.Failed, .Replaced] {
+            provide { std.sys.MemFs } {
+                idle_desk()?
+                let k = keep(OWN_KEY)
+                defer close_keeper(move k)
+                reach_box()?
+                let was = paired_now()?
+                provide { NoteTakenBack(what) } { assert change_code(was, true, false)?.is_none() }
+                assert std.sys.Fs.exists(THEN)? && look()? == "box paired unknown" && !has_note(true)?
+                // Without that it is taken along as before.
+                reach_box()?
+                assert change_code(paired_now()?, false, false)?.is_none() && look()? == "box paired recent@1000"
+            }
+        }
+    }
+}
+
+test "a reviewed pairing that replaces one with an earlier key of this device starts without evidence" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        remove_peer("/desk", "box")?
+        pair_box("OldKey", BOX, KEY, "box", true)?
+        {
+            let k = keep("OldKey")
+            defer close_keeper(move k)
+            let old = Guest { mine: identity_of("OldKey"), who: identity_of(KEY) }
+            note_sight(guest_party(old), .Reached, instant())
+            assert look()? == "box paired recent@1000"
+        }
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        assert reviewed_code("box", [])?.is_none() && look()? == "box paired unknown"
+        reach_box()?
+        assert look()? == "box paired recent@1000"
+    }
+}
+
+test "ending a pairing forgets what was noted for it, and nothing about the enrolment" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        let (paired, enrolled) = (keep(OWN_KEY), open_keeper("/desk", .None, 30, 600))
+        defer close_keeper(move paired)
+        defer close_keeper(move enrolled)
+        reach_both()?
+        let (was, note) = (paired_now()?, std.sys.Fs.read_text(sighting_path("/desk", true, "box"))?)
+        assert end_code("box", .Some(Pairing { id: REPLY, ..was.clone() }))? is .Some(.Conflict)
+        assert look()? == "box enrolled recent@1000 paired recent@1000"
+        assert end_code("box", .Some(was))?.is_none()
+        assert look()? == "box enrolled recent@1000" && !has_note(true)? && has_note(false)?
+        // The same device again, and then a note from before comes after all.
+        assert new_code("box", [])?.is_none() && look()? == "box enrolled recent@1000 paired unknown"
+        put_text(sighting_path("/desk", true, "box"), note)?
+        assert look()? == "box enrolled recent@1000 paired unknown"
+    }
+}
+
+test "ending a pairing again after a disk error also forgets what the first try left" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        reach_box()?
+        let was = paired_now()?
+        let first: Option<Option<Code>> = provide { Unflushable("/desk/pairs") } { try end_code("box", .Some(was.clone())) }
+        assert first.is_none() && look()? == "" && has_note(true)?
+        assert end_code("box", .Some(was))? is .Some(.NotEnrolled) && !has_note(true)?
+    }
+}
+
+test "a program that hangs while it makes a note keeps no pairing from being ended" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        reach_box()?
+        let turns = std.sys.Fs.open(turns_path("/desk"), .Read)?
+        defer std.sys.Fs.close_quiet(move turns)
+        std.sys.Fs.lock(turns, .Exclusive)?
+        assert end_code("box", .Some(paired_now()?))?.is_none() && look()? == "" && !has_note(true)?
+    }
+}
+
+/// Every way to save a pairing that is not there yet, and the two that also replace one.
+priv const MAKERS: [str; 4] = ["pair", "new", "reviewed", "seen"]
+priv const REPLACERS: [str; 2] = ["pair", "reviewed"]
+
+/// Pairs the box, which may collect then. Answers the code that this was refused with.
+priv fn make_code(how: str) -> Option<Code> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    match how {
+        "pair" => pair_code(box_card(), Consent { collect: true, ..agree("box", box_card()) })?,
+        "new" => new_code("box", [])?,
+        "reviewed" => reviewed_code("box", [])?,
+        _ => {
+            try {
+                as_seen_code(look_at_box()?)?
+            } catch {
+                Problem { code, .. } => .Some(code)
+                _ => ?
+            }
+        }
+    }
+}
+
+/// As `idle_desk`, and nothing was ever paired there.
+priv fn unpaired_desk() needs { std.sys.Fs, std.sys.Clock.TestControl } fails { std.sys.IoError, Problem } {
+    idle_desk()?
+    std.sys.Fs.remove_tree("/desk/pairs")?
+}
+
+test "the first pairing in a folder makes the place for it and flushes that, whichever call saves it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for how in MAKERS {
+            provide { std.sys.MemFs } {
+                unpaired_desk()?
+                let failed: Option<Option<Code>> = provide { Unflushable("/desk") } { try make_code(how) }
+                // Its place might be gone after a power cut, so it is not saved there.
+                assert failed.is_none() && pairing_names("/desk")?.is_empty()
+                std.sys.Fs.remove_tree("/desk/pairs")?
+                assert make_code(how)?.is_none() && paired_now()?.collect && look()? == "box paired unknown"
+            }
+        }
+    }
+}
+
+test "taking a permission back needs nothing above the pairings, and never makes a place for them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        reach_box()?
+        assert change_code(paired_now()?, true, true)?.is_none()
+        let was = paired_now()?
+        provide { Unflushable("/desk") } { assert change_code(was, false, false)?.is_none() }
+        let now = paired_now()?
+        assert !now.accept && !now.collect && look()? == "box paired recent@1000"
+        std.sys.Fs.remove_tree("/desk/pairs")?
+        assert change_code(now, false, false)? is .Some(.NotEnrolled) && !std.sys.Fs.exists("/desk/pairs")?
+    }
+}
+
+test "a pairing that replaces the same one keeps what is known, and one that is made anew never does" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for how in REPLACERS {
+            provide { std.sys.MemFs } {
+                idle_desk()?
+                let k = keep(OWN_KEY)
+                defer close_keeper(move k)
+                reach_box()?
+                assert make_code(how)?.is_none() && paired_now()?.collect && look()? == "box paired recent@1000"
+            }
+        }
+        for how in MAKERS {
+            provide { std.sys.MemFs } {
+                idle_desk()?
+                let k = keep(OWN_KEY)
+                defer close_keeper(move k)
+                reach_box()?
+                let note = std.sys.Fs.read_text(sighting_path("/desk", true, "box"))?
+                // As a program does that knows no notes.
+                std.sys.Fs.remove("/desk/pairs/box.json")?
+                assert has_note(true)? && make_code(how)?.is_none() && !has_note(true)? && look()? == "box paired unknown"
+                put_text(sighting_path("/desk", true, "box"), note)?
+                assert look()? == "box paired unknown"
+            }
+        }
+    }
+}
+
+test "a pairing that is refused leaves the notes alone, because every check comes first" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        reach_box()?
+        std.sys.Fs.remove("/desk/pairs/box.json")?
+        let seen = look_at_box()?
+        // The device's key belongs to another one by now, or other items are held than were agreed to.
+        assert new_code("box", [ITEM])? is .Some(.Conflict) && reviewed_code("box", [ITEM])? is .Some(.Conflict)
+        assert as_seen_code(BeforePairing { enrolled: .Some(ssh_route(true, true)), ..seen })? is .Some(.Conflict)
+        pair_box(OWN_KEY, REPLY, KEY, "far", true)?
+        for how in MAKERS { assert make_code(how)? is .Some(.Conflict) && has_note(true)? }
+    }
+}
+
+/// Ends the pairing just before the step numbered `at` of a contact, and pairs the same device again if `again`.
+layer EndsPairing(at: u64, again: bool): Transport needs { Transport, std.sys.Fs, std.sys.Clock } {
+    let steps: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn open(peer: Peer) fails { Lost } {
+        end_at(steps.fetch_add(1, .Relaxed) == at, again)
+        Transport.open(peer)?
+    }
+    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        end_at(steps.fetch_add(1, .Relaxed) == at, again)
+        Transport.write_within(bytes, timeout_ns)?
+    }
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        end_at(steps.fetch_add(1, .Relaxed) == at, again)
+        Transport.read_within(mut into, timeout_ns)?
+    }
+    ..
+}
+
+priv fn end_at(now: bool, again: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if !now { return }
+    let _done = try {
+        let ended = end_code("box", .Some(paired_now()?))?.is_none()
+        if ended && (!again || new_code("box", [])?.is_none()) { put_text(THEN, "")? }
+        true
+    } catch {
+        Problem { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "a contact under way brings nothing back about a pairing that was ended" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Report.Silent } {
+        for again in [false, true] {
+            for at in 0..5 {
+                provide { std.sys.MemFs } {
+                    idle_desk()?
+                    let k = keep(OWN_KEY)
+                    defer close_keeper(move k)
+                    reach_box()?
+                    wait_s(7)
+                    let talk = new_talk(idle_answers(), 0)
+                    defer std.sync.Shared.release_mutex(move talk)
+                    provide { ScriptedTransport(talk, .None, .Some(identity_of(KEY))), EndsPairing(at, again) } {
+                        let _ = contact_paired("/desk", box_guest(), "test")?
+                    }
+                    assert std.sys.Fs.exists(THEN)? && look()? == if again { "box paired unknown" } else { "" }
+                    assert !has_note(true)?
+                }
+            }
+        }
+    }
+}

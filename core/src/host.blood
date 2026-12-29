@@ -253,7 +253,7 @@ priv fn serve_guest(home: str, mine: Identity, who: Identity)
     fails { std.sys.IoError, Problem } {
     let device = open_home(home)?
     let guest = Guest { mine: mine.clone(), who: who.clone() }
-    let paired = admit(home, guest)?
+    let (paired, party) = admit_party(home, guest)?
     check_other(device, paired.id)?
 
     let buf = std.bytes.Bytes.new()
@@ -266,6 +266,11 @@ priv fn serve_guest(home: str, mine: Identity, who: Identity)
         answer(Answer { v: PROTOCOL, op: "error", reason: "unsupported protocol version" })?
         return
     }
+    // That greeting is no sign of now: it may have waited here for long, behind another call or while the machine slept. Only
+    // what the caller asks once it has the answer is one, and `serve_asks` notes that.
+    let progress = new_progress(party)
     answer(Answer { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
-    serve_asks(home, device, hello.id, .Some(guest), mut buf)?
+    let held = hold_talk(mut progress)
+    defer let_go(move held)
+    serve_asks(home, device, hello.id, .Some(guest), mut buf, mut progress)?
 }

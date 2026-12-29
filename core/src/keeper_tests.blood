@@ -1,0 +1,75 @@
+namespace hako
+
+priv fn run_now(home: str) -> u64 needs { std.sys.Fs } {
+    if read_run(home, "paired.example.link") is .Some(r) { r.number } else { 0 }
+}
+
+test "a run shows for as long as its program holds it, and one at a time" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        old_desk()?
+        assert run_now("/desk") == 0
+        let mine = Option<Identity>.Some(identity_of(OWN_KEY))
+        let first = open_keeper("/desk", mine, 30, 600)
+        let number = run_now("/desk")
+        assert keeper_trouble(first).is_none() && number > 0
+        // Looking is not holding, and does not end anything.
+        assert run_now("/desk") == number
+        // The other one does its work without it.
+        let second = open_keeper("/desk", mine, 30, 600)
+        assert keeper_trouble(second) is .Some(why) && why.contains("already")
+        close_keeper(move second)
+        assert run_now("/desk") == number && read_run("/desk", FOR_ENROLLED).is_none()
+        // The enrolled devices are looked after by another program.
+        let other = open_keeper("/desk", .None, 30, 600)
+        assert keeper_trouble(other).is_none() && read_run("/desk", FOR_ENROLLED).is_some()
+        close_keeper(move other)
+        close_keeper(move first)
+        // The file is still there.
+        assert run_now("/desk") == 0 && std.sys.Fs.exists("/desk/live/paired.example.link.json")?
+    }
+}
+
+test "the file of an earlier run counts for nothing, also when another program has the lock" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        old_desk()?
+        let mine = Option<Identity>.Some(identity_of(OWN_KEY))
+        let at = "/desk/live/paired.example.link.json"
+        close_keeper(move open_keeper("/desk", mine, 30, 600))
+        let old = std.sys.Fs.read_text(at)?
+        let k = open_keeper("/desk", mine, 30, 600)
+        defer close_keeper(move k)
+        // As in the moment before the new one has written its own.
+        put_text(at, old)?
+        assert run_now("/desk") == 0
+        for text in ["", "{", old.replace(r#""v":1"#, r#""v":2"#), r#"{"v":1,"number":0,"mine":null,"every":30,"longest":600}"#] {
+            put_text(at, text)?
+            assert run_now("/desk") == 0
+        }
+    }
+}
+
+/// Lets nothing be made or changed in `live`.
+layer NoLive: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if path.display_safe().contains("/live/") { fail std.sys.io(.Denied, path.display_safe()) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+test "a program that cannot show its run is told why and goes on" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        old_desk()?
+        provide { NoLive } {
+            let k = open_keeper("/desk", .None, 30, 600)
+            assert keeper_trouble(k).is_some()
+            close_keeper(move k)
+        }
+        for (home, every, longest) in [("/nowhere", 30u64, 600u64), ("/desk", 0, 600), ("/desk", 30, 29), ("/desk", 1, 86_401)] {
+            let k = open_keeper(home, .None, every, longest)
+            assert keeper_trouble(k).is_some()
+            close_keeper(move k)
+        }
+        assert read_run("/desk", FOR_ENROLLED).is_none()
+    }
+}

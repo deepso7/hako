@@ -15,7 +15,7 @@ pub enum Hako {
         /// What other machines call this one
         name: str
     }
-    /// Lists this device and those it knows, with what is allowed. Contacts nobody
+    /// Lists this device and those it knows, with what is allowed and whether they answer. Contacts nobody
     Devices
     /// Enrols or removes another machine
     Peer { action: PeerCommand }

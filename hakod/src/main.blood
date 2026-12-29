@@ -101,6 +101,10 @@ priv fn run(home: str, program: str, paired: Option<str>, pace: Pace, presence: 
     let (log, bell) = (Mutex.new(Backlog.new()), std.sync.Semaphore.new(0))
     defer { let _ = Mutex.into_inner(move log) }
     say(log, bell, "syncing ${device.name} at $home every ${pace.every} s")
+    // For `hako devices` and other programs. Without it this one works as always.
+    let keeper = hako.open_keeper(home, .None, pace.every, pace.longest)
+    defer hako.close_keeper(move keeper)
+    if hako.keeper_trouble(keeper) is .Some(why) { say(log, bell, "other programs cannot see which devices answer: $why") }
     if presence { say(log, bell, "presence: a device counts as recently reached for ${recent_ns(pace) / 1_000_000_000} s") }
     sync_until_stopped(home, program, paired, pace, presence, signals, log, bell)?
 }
