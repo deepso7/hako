@@ -228,7 +228,7 @@ test "many conversations at once fit into a note, and the latest ones stay" {
         add_movement(mut s, MAX_RUN - i, moved, now)
     }
     assert s.talks.len() == MAX_TALKS && std.json.encode(s).len() < MAX_RECORD
-    for i in 40 - MAX_TALKS..40 { assert moved_lately(s, MAX_RUN - i, now) }
+    for i in 40 - MAX_TALKS..40 { assert s.talks.any { m => m.talk == MAX_RUN - i } }
 }
 
 /// One thing that was observed: what, when it was heard, and when the device was asked.
@@ -357,6 +357,7 @@ test "content that was read along with something else is not counted once more" 
             wait_s(30)
             let (link, out) = (Link { buf: std.bytes.Bytes.new(), patience_ns: 1, receipt_ns: 1, progress: new_progress(p.party) }, std.bytes.Bytes.new())
             link.progress.talk = p.talk
+            link.progress.greeted = true
             link.progress.heard = 0
             link.buf.push_bytes(b"content")
             provide { ScriptedTransport(talk, .None, .None) } {
@@ -507,7 +508,209 @@ test "after a sleep the rest of an upload is no sign of the desk, and its next q
             provide { ScriptedConnection(script), SleepsAtThird(seen) } { serve_guest("/box", identity_of(OWN_KEY), identity_of(KEY))? }
             assert ops_in(said(script)).starts_with("ready stored reply end")
             // The first question came while something from before the sleep was still being dealt with.
-            assert seen.with({ mut s => s.clone() }) == [false, true, true, false, false, false, false, true]
+            assert seen.with({ mut s => s.clone() }) == [false, false, true, false, false, false, false, true]
+        }
+    }
+}
+
+/// The machine sleeps for a minute as this side says its first word.
+layer SleepsAtOwnHello: Connection needs { Connection, std.sys.Fs } {
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        Connection.write(bytes)?
+        put_text("/slept", "")?
+    }
+    ..
+}
+
+/// Looks at the state whenever this side waits for the caller.
+layer LooksAtReads(seen: view Mutex<Vec<bool>>): Connection needs { Connection, std.sys.Fs, std.sys.Clock } {
+    fn read_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        seen.with { mut s => s.push(live_desk() is .Some(.Connected)) }
+        Connection.read_max(mut into, max_bytes)?
+    }
+    ..
+}
+
+priv fn at_once(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out = a.clone()
+    for byte in b { out.push(byte) }
+    out
+}
+
+/// What is known about the desk after it called with these pieces, and whether it was said to be connected at any time.
+priv fn after_call(pieces: Vec<Vec<u8>>, sleeps: bool) -> (Option<RouteState>, bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Problem } {
+    let script = new_script(pieces, 99, .Nothing)
+    defer std.sync.Shared.release_mutex(move script)
+    let seen: Mutex<Vec<bool>> = Mutex.new([])
+    defer { let _ = Mutex.into_inner(move seen) }
+    let (mine, who) = (identity_of(OWN_KEY), identity_of(KEY))
+    if sleeps {
+        provide { ScriptedConnection(script), LooksAtReads(seen), SleepsAtOwnHello } { serve_guest("/box", mine, who)? }
+    } else {
+        provide { ScriptedConnection(script), LooksAtReads(seen) } { serve_guest("/box", mine, who)? }
+    }
+    (list_states("/box", .None)?.known[0].paired, seen.with { mut s => s.contains(true) })
+}
+
+test "the greeting of a caller is no sign of now, only what it asks after the answer" {
+    // A program keeps contact or not. The greeting may have waited since any time before.
+    for kept in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            wait_s(START)
+            paired_box(true, true)?
+            // Another transport shows no state for this one.
+            let k = open_keeper("/box", if kept { .Some(identity_of(OWN_KEY)) } else { .None }, 30, 600)
+            defer close_keeper(move k)
+            let list = line(Ask { op: "list" })
+            let nothing: Vec<Vec<Vec<u8>>> = [
+                [hello_as(DESK)],
+                // Said along with it, before the answer.
+                [at_once(hello_as(DESK), list)], [at_once(hello_as(DESK), put_line(sample_item(ITEM, "a.log", b"abc"))), b"abc"],
+            ]
+            for pieces in nothing {
+                let (r, connected) = after_call(pieces, false)?
+                assert r is .Some(s) && s.live == .Unknown && s.last_seen.is_none() && !connected
+            }
+            let (r, connected) = after_call([at_once(hello_as(DESK), list), list.clone()], false)?
+            let live = if kept { Liveness.Recent } else { Liveness.Unknown }
+            assert r is .Some(s) && s.last_seen is .Some(t) && t.ns == START * SEC.to_i64() && connected == kept && s.live == live
+        }
+        // The first question may have waited while the machine slept, and the next one has not.
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            wait_s(START)
+            paired_box(true, true)?
+            provide { AheadOnceSlept } {
+                let k = open_keeper("/box", if kept { .Some(identity_of(OWN_KEY)) } else { .None }, 30, 600)
+                defer close_keeper(move k)
+                let list = line(Ask { op: "list" })
+                let (first, connected) = after_call([hello_as(DESK), list.clone()], true)?
+                assert first is .Some(s) && s.live == .Unknown && s.last_seen.is_none() && !connected
+                std.sys.Fs.remove("/slept")?
+                let (second, _) = after_call([hello_as(DESK), list.clone(), list], true)?
+                let live = if kept { Liveness.Recent } else { Liveness.Unknown }
+                assert second is .Some(s) && s.last_seen is .Some(t) && t.ns == (START + 60) * SEC.to_i64() && s.live == live
+            }
+        }
+    }
+}
+
+/// The greeting takes `greet` seconds, and each piece of content one, but the one numbered `at` takes `pause`.
+layer Uneven(seen: view Mutex<Vec<str>>, greet: i64, at: u64, pause: i64): Transport
+    needs { Transport, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn read_within(mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        if !std.sys.Fs.exists("/greeted")? {
+            put_text("/greeted", "")?
+            wait_s(greet)
+        }
+        Transport.read_within(mut into, timeout_ns)?
+    }
+    fn write_within(bytes: [u8], timeout_ns: u64) -> u64 fails { std.sys.IoError } {
+        if bytes.len() < 1000 { return Transport.write_within(bytes, timeout_ns)? }
+        look_into(seen)
+        wait_s(if seen.with({ mut s => s.len() }) == at { pause } else { 1 })
+        Transport.write_within(bytes[0..std.num.min(bytes.len(), 2000)], timeout_ns)?
+    }
+    ..
+}
+
+test "content says nothing before the caller has answered anything" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        let p = new_progress(box_party())
+        let held = hold_talk(mut p)
+        defer let_go(move held)
+        for what in [Moved.Came, .Sent] {
+            wait_s(30)
+            note_moved(mut p, what)
+        }
+        assert look()? == "box paired unknown"
+        note_asking(mut p, false)
+        note_answered(mut p)
+        assert look()? == "box paired connected@1060"
+    }
+}
+
+test "a slow greeting or a pause does not end a transfer that goes on" {
+    for (greet, at, pause) in [(1i64, 0u64, 1i64), (26, 0, 1), (29, 0, 1), (1, 39, 29), (1, 40, 44)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, Report.Silent } {
+            paired_desk()?
+            std.sys.Clock.TestControl.reset()
+            wait_s(START)
+            let k = keep(OWN_KEY)
+            defer close_keeper(move k)
+            let seen: Mutex<Vec<str>> = Mutex.new([])
+            defer { let _ = Mutex.into_inner(move seen) }
+            let talk = new_talk(box_answers("stored"), 0)
+            defer std.sync.Shared.release_mutex(move talk)
+            provide { ScriptedTransport(talk, .None, .Some(identity_of(KEY))), Uneven(seen, greet, at, pause), WholeChunks } {
+                let _ = contact_paired("/desk", box_guest(), "test")?
+            }
+            let all = seen.with { mut s => s.clone() }
+            assert all.len() > 100 && all.all { now => now.contains("box paired connected") }
+        }
+    }
+}
+
+/// Why a movement cannot be noted.
+@derive(Copy, Eq)
+priv enum Hindrance {
+    Nothing
+    /// Another program has the turn all the time.
+    TurnTaken
+    /// The program that kept contact is gone.
+    KeeperGone
+    KeeperReplaced
+    PairedAgain
+    Unpaired
+}
+
+test "however a note fails, content costs a look at the disk only once in a while" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        for why in [Hindrance.Nothing, .TurnTaken, .KeeperGone, .KeeperReplaced, .PairedAgain, .Unpaired] {
+            for what in [Moved.Came, .Sent] {
+                provide { std.sys.MemFs } {
+                    idle_desk()?
+                    let keepers = Vec.new_linear<Keeper>()
+                    defer Vec.drain_with(move keepers) { move k => close_keeper(move k) }
+                    keepers.push_linear(keep(OWN_KEY))
+                    while_talking(box_party(), instant()) { mut content =>
+                        let turns = open_private(turns_path("/desk"))?
+                        defer std.sys.Fs.close_quiet(move turns)
+                        match why {
+                            .Nothing => {}
+                            .TurnTaken => std.sys.Fs.lock(turns, .Exclusive)?
+                            .KeeperGone | .KeeperReplaced => {
+                                let old = std.mem.replace(mut keepers, Vec.new_linear<Keeper>())
+                                Vec.drain_with(move old) { move k => close_keeper(move k) }
+                                if why == .KeeperReplaced { keepers.push_linear(keep(OWN_KEY)) }
+                            }
+                            .PairedAgain => take_turn(.PairedAgain)?
+                            .Unpaired => take_turn(.Removed)?
+                        }
+                        // Nothing for a while, and then a lot at once.
+                        wait_s(50)
+                        // As after a wait for the device, which is no reason to doubt what comes then.
+                        content.latest = instant()
+                        std.sys.Fs.write("/all", b"")?
+                        provide { CountingAll } { for _ in 0..1000 { note_moved(mut content, what) } }
+                        let first = length_of("/all")
+                        assert first <= 30 && (what == .Came || first == 0)
+                        // Then a little at a time, for 200 seconds.
+                        provide { CountingAll } {
+                            for _ in 0..1000 {
+                                std.sys.Clock.TestControl.advance(std.time.Duration { ns: 200_000_000 })
+                                note_moved(mut content, what)
+                            }
+                        }
+                        assert length_of("/all") <= 30 * 15 && (what == .Came || length_of("/all") == 0)
+                        let now = look()?
+                        if why == .Nothing && what == .Came { assert now.contains("connected") } else { assert !now.contains("connected") && !now.contains("recent") }
+                    }
+                }
+            }
         }
     }
 }

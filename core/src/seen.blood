@@ -393,19 +393,27 @@ priv fn note_for(home: str, way: Way, record: Stamp, run: u64) -> Sighting needs
 
 // Conversations
 
-/// The other end has proved who it is. Notes that, and holds a lock that shows for as long as the caller keeps it that this
-/// conversation goes on. It ends with the program at the latest. `asked` is when the greeting that was answered began.
+/// The device answered the greeting of this side, which began at `asked`. Notes that, and holds a lock that shows for as long
+/// as the caller keeps it that this conversation goes on. It ends with the program at the latest.
 priv fn begin_talk(mut p: Progress, asked: Instant) -> Vec<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let now = instant()
     p.asked = asked
     p.latest = now
     p.unsure = age(.Some(asked), now).is_none()
-    p.tried = now.ticks
-    p.heard = now.ticks
-    let held = hold_talk(mut p)
     // The lock first, so that a conversation that is noted has one.
-    put_sight(p.party, .Reached, asked, now.ticks, p.talk)
+    let held = hold_talk(mut p)
+    note_greeted(mut p, now)
     move held
+}
+
+/// The first answer in this conversation to something that this side said. Nothing counts before that.
+priv fn note_greeted(mut p: Progress, now: Instant) needs { std.sys.Fs, std.sys.Clock } {
+    p.greeted = true
+    // It counts from when it was asked for, so the next note is due that much sooner.
+    p.moved = p.asked
+    p.tried = p.asked.ticks
+    p.heard = p.asked.ticks
+    put_sight(p.party, .Reached, p.asked, now.ticks, p.talk)
 }
 
 /// One lock, or none if it cannot be had or the contact says nothing about now.
@@ -458,8 +466,10 @@ priv struct Progress {
     /// The machine slept, or this side was busy with something else for long. What comes now may have waited here since
     /// before that, so only an answer to something that was said later counts.
     unsure: bool = false
-    /// Nothing moved for so long that what is sent alone does not count any more.
-    quiet: bool = false
+    /// Whether the device has answered anything in this conversation.
+    greeted: bool = false
+    /// The last movement that counted, whether or not it was noted.
+    moved: Instant
     /// By the clock that only runs forward: when it was last tried to note that something was sent or came, and that
     /// something came. Whether or not it could be noted.
     tried: u64
@@ -468,10 +478,10 @@ priv struct Progress {
     missed: u64 = 0
 }
 
-/// `begin_talk` starts it. Before that nothing counts.
+/// For a conversation in which this side is about to say its first word.
 priv fn new_progress(party: Party) -> Progress needs { std.sys.Clock } {
     let now = instant()
-    Progress { party: party.clone(), latest: now, asked: now, tried: now.ticks, heard: now.ticks }
+    Progress { party: party.clone(), latest: now, asked: now, moved: now, tried: now.ticks, heard: now.ticks }
 }
 
 @derive(Copy, Eq)
@@ -510,8 +520,10 @@ priv fn note_answered(mut p: Progress) needs { std.sys.Fs, std.sys.Clock } {
         p.unsure = true
         return
     }
-    let again = p.unsure
+    let again = p.unsure || !moved_lately(p, now)
     p.unsure = false
+    if !p.greeted { return note_greeted(mut p, now) }
+    p.moved = now
     note_movement(mut p, .Came, now, again)
 }
 
@@ -522,9 +534,15 @@ priv fn note_moved(mut p: Progress, what: Moved) needs { std.sys.Fs, std.sys.Clo
     // If the machine slept since, nobody knows on which side of that this came.
     if age(.Some(p.latest), now).is_none() { p.unsure = true }
     p.latest = now
-    if p.unsure || (p.quiet && what == .Sent) { return }
-    note_movement(mut p, what, now, false)
+    if !p.greeted || p.unsure { return }
+    let again = !moved_lately(p, now)
+    // Sending alone keeps a conversation up, and never brings it back.
+    if again && what == .Sent { return }
+    p.moved = now
+    note_movement(mut p, what, now, again)
 }
+
+priv fn moved_lately(p: Progress, now: Instant) -> bool { age(.Some(p.moved), now) is .Some(past) && past < STILL_NS }
 
 /// `at_once` is for the first sign after a time without any.
 priv fn note_movement(mut p: Progress, what: Moved, now: Instant, at_once: bool) needs { std.sys.Fs, std.sys.Clock } {
@@ -534,11 +552,9 @@ priv fn note_movement(mut p: Progress, what: Moved, now: Instant, at_once: bool)
     let soon = p.missed > 0 && p.missed < 4
     if soon { due = p.tried }
     let wait = if soon { MISSED_AGAIN_NS } else { MOVED_AGAIN_NS }
-    let first = at_once || (p.quiet && what == .Came && p.missed == 0)
-    if !first && now.ticks - due < wait { return }
+    if !at_once && now.ticks - due < wait { return }
     p.tried = now.ticks
     if what == .Came { p.heard = now.ticks }
-    let quiet = p.quiet
     let noted = try {
         in_turn(p.party.home, 1) { =>
             let .Some(way) = way_of(p.party)? else { return }
@@ -547,11 +563,6 @@ priv fn note_movement(mut p: Progress, what: Moved, now: Instant, at_once: bool)
             let s = note_for(p.party.home, way, record, if counts { p.party.run } else { 0 })
             if what == .Came { s.last = later_date(s.last, now.wall, now) }
             if counts {
-                if what == .Sent && !moved_lately(s, p.talk, now) {
-                    quiet = true
-                    return
-                }
-                quiet = false
                 make_room(p.party.home, mut s)
                 add_movement(mut s, p.talk, now, now)
                 if what == .Came { s.reached = latest(s.reached, now) }
@@ -562,13 +573,7 @@ priv fn note_movement(mut p: Progress, what: Moved, now: Instant, at_once: bool)
         Problem { .. } => false
         std.sys.IoError { .. } => false
     }
-    p.quiet = quiet
     p.missed = if noted { 0 } else { p.missed + 1 }
-}
-
-/// Whether others can still see that this conversation goes on. Sending alone keeps that up, and never brings it back.
-priv fn moved_lately(s: Sighting, talk: u64, now: Instant) -> bool {
-    s.talks.any { m => m.talk == talk && age(.Some(m.at), now) is .Some(past) && past < STILL_NS }
 }
 
 /// Forgets what was noted under `name` in each way that has no record any more. The caller holds the folder's lock and

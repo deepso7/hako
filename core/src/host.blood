@@ -257,7 +257,6 @@ priv fn serve_guest(home: str, mine: Identity, who: Identity)
     check_other(device, paired.id)?
 
     let buf = std.bytes.Bytes.new()
-    let asked = instant()
     let .Some(hello) = read_ask(mut buf)? else { return }
     // Looked up again, because it may have been removed while it kept this side waiting.
     if hello.op != "hello" || admit(home, guest)?.id != hello.id {
@@ -267,9 +266,11 @@ priv fn serve_guest(home: str, mine: Identity, who: Identity)
         answer(Answer { v: PROTOCOL, op: "error", reason: "unsupported protocol version" })?
         return
     }
-    answer(Answer { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
+    // That greeting is no sign of now: it may have waited here for long, behind another call or while the machine slept. Only
+    // what the caller asks once it has the answer is one, and `serve_asks` notes that.
     let progress = new_progress(party)
-    let held = begin_talk(mut progress, asked)
+    answer(Answer { v: PROTOCOL, op: "hello", id: device.id.clone(), name: device.name.clone() })?
+    let held = hold_talk(mut progress)
     defer let_go(move held)
     serve_asks(home, device, hello.id, .Some(guest), mut buf, mut progress)?
 }

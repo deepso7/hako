@@ -799,8 +799,8 @@ test "a long transfer shows for as long as its content comes, and then as an ans
         let script = new_script(pieces, 9999, .Nothing)
         defer std.sync.Shared.release_mutex(move script)
         provide { ScriptedConnection(script), Slowly(SEC.to_i64(), true) } { serve_guest("/box", identity_of(OWN_KEY), identity_of(KEY))? }
-        // Only before it had greeted.
-        assert ops_in(said(script)) == "ready stored" && length_of("/gaps") == 1
+        // Only before it had asked something.
+        assert ops_in(said(script)) == "ready stored" && length_of("/gaps") == 2
         let desk = list_states("/box", .None)?.known[0].clone()
         assert desk.paired is .Some(r) && r.live == .Recent && r.ago_ns is .Some(ago) && ago <= 22 * SEC
     }
@@ -910,7 +910,7 @@ test "a contact goes on without notes, and waits neither for the folder nor for 
     }
 }
 
-test "a paired caller is seen once it has greeted, whatever it may do, and hears nothing of it" {
+test "a paired caller is seen once it asks something, whatever it may do, and hears nothing of it" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         wait_s(START)
         paired_box(false, false)?
@@ -922,13 +922,13 @@ test "a paired caller is seen once it has greeted, whatever it may do, and hears
             let _ = converse_as(identity_of(who), script)?
             assert !std.sys.Fs.exists("/box/seen")?
         }
-        let script = new_script([hello_as(DESK)], 99, .Nothing)
+        let script = new_script([hello_as(DESK), line(Ask { op: "list" })], 99, .Nothing)
         defer std.sync.Shared.release_mutex(move script)
         assert converse_as(identity_of(KEY), script)?.is_none()
         let desk = list_states("/box", .None)?.known[0].clone()
         assert desk.paired is .Some(r) && r.live == .Recent && r.last_seen is .Some(t) && t.ns == START * SEC.to_i64()
-        // Only the greeting is answered.
-        assert said(script).lines().len() == 1
+        // The greeting is answered, and the question refused.
+        assert said(script).lines().len() == 2 && ops_in(said(script)) == "refused"
         let removed = new_script([hello_as(DESK)], 1, .Removed)
         defer std.sync.Shared.release_mutex(move removed)
         let _ = converse_as(identity_of(KEY), removed)?

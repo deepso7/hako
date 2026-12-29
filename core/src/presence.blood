@@ -26,9 +26,9 @@ pub enum Liveness {
     /// contacts. It may be gone since.
     Recent
     /// A conversation is open in which it proved who it is, and something moved in it within the last 45 seconds: the
-    /// greeting, an answer, or content either way. Content that was sent only shows that the connection took it, so it
-    /// keeps this up and never brings it back. If nothing moves for longer, as while a slow device saves a large file,
-    /// this ends although the conversation goes on.
+    /// answer to a greeting, another answer, or content either way. Content that was sent only shows that the connection
+    /// took it, so it keeps this up and never brings it back. If nothing moves for longer, as while a slow device saves a
+    /// large file, this ends although the conversation goes on.
     Connected
 }
 
