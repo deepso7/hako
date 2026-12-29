@@ -159,7 +159,9 @@ test "only a terminal can answer, and only after the question" {
             Screen.types(mut s, "no\n")
             assert Screen.shows(mut s, "exit 1")
             Screen.types(mut s, "mine\n")
-            assert Screen.end(move s).out.contains("got <mine>") && pairs_text(desk.home)? == ""
+            let r = Screen.end(move s)
+            // The terminal shows that it had those lines.
+            assert r.code == 0 && r.out.contains("touch $root/ran") && r.out.contains("got <mine>") && pairs_text(desk.home)? == ""
 
             // A number holds for one question only.
             let numbers: Vec<str> = []
@@ -208,12 +210,18 @@ test "nothing that was pasted behind a code is left for the shell, also after a 
                     }
                     assert Screen.shows(mut s, "exit 1")
                     Screen.types(mut s, "mine\n")
-                    assert Screen.end(move s).out.contains("got <mine>") && pairs_text(desk.home)? == ""
+                    let r = Screen.end(move s)
+                    // The terminal shows that it had the marker.
+                    assert r.code == 0 && r.out.contains("marker") && r.out.contains("got <mine>") && pairs_text(desk.home)? == ""
                 }
             }
         }?
     }
 }
+
+/// Whether Ctrl-S holds up a program that writes, until Ctrl-Q. On macOS any other key ends the pause too, and a short
+/// text is taken meanwhile.
+priv fn pauses_writers() -> bool { std.os.target() is .Linux }
 
 test "a terminal that was paused with Ctrl-S holds up only the text, and nothing typed meanwhile is left for the shell" {
     provide { std.sys.Host, std.os.Libc } {
@@ -221,25 +229,34 @@ test "a terminal that was paused with Ctrl-S holds up only the text, and nothing
             let (desk, box) = (set_up(root, "desk")?, set_up(root, "box")?)
             let code = code_of(box)?
             let shell = "\"$$0\" accept --name box; echo \"exit $$?\"; read -r x; echo \"got <$$x>\""
-            for agrees in [false, true] {
+            // Without Ctrl-S nothing is held up, so what is told of a pause below is its doing.
+            for (pauses, agrees) in [(true, false), (true, true), (false, false), (false, true)] {
                 let s = on_screen("/bin/sh", ["-c", shell.clone(), built("build/hako-paired")], desk.home)?
                 assert Screen.shows(mut s, PASTE)
                 Screen.types(mut s, "$code\n")
                 assert Screen.shows(mut s, QUESTION)
                 let answer = if agrees { "yes ${Screen.number(s)}" } else { "no" }
-                Screen.types(mut s, "\x13$answer\nmarker\nmarker")
-                // Pairing does not wait for the text, and the program does.
-                for _ in 0..100 {
-                    assert Screen.runs_on(mut s, 20_000_000)
-                    if is_there("${desk.home}/pairs/box.json") { break }
+                Screen.types(mut s, "${if pauses { "\x13" } else { "" }}$answer\nmarker\nmarker")
+                let exit = if agrees { "exit 0" } else { "exit 1" }
+                if pauses && pauses_writers() {
+                    // Pairing does not wait for the text, and the program does.
+                    for _ in 0..100 {
+                        assert Screen.runs_on(mut s, 20_000_000)
+                        if is_there("${desk.home}/pairs/box.json") { break }
+                    }
+                    assert Screen.runs_on(mut s, SECOND / 2) && !Screen.text(s).contains("exit ")
+                } else {
+                    assert Screen.shows(mut s, exit)
                 }
-                assert (is_there("${desk.home}/pairs/box.json")) == agrees && !Screen.text(s).contains("exit ")
+                assert (is_there("${desk.home}/pairs/box.json")) == agrees
                 // Ctrl-Q goes on.
                 Screen.types(mut s, "\x11")
-                assert Screen.shows(mut s, if agrees { "exit 0" } else { "exit 1" }) && Screen.is_plain(s)
+                assert Screen.shows(mut s, exit) && Screen.is_plain(s)
                 assert Screen.text(s).contains(if agrees { "Paired box, on this side only" } else { "nothing was paired" })
                 Screen.types(mut s, "mine\n")
-                assert Screen.end(move s).out.contains("got <mine>")
+                let r = Screen.end(move s)
+                assert r.code == 0 && r.out.contains("marker") && r.out.contains("got <mine>")
+                if agrees { hako.remove_peer(desk.home, "box")? }
             }
         }?
     }
@@ -257,41 +274,77 @@ priv fn waiting_at(path: str) -> str needs { std.sys.Fs } {
     std.text.from_utf8_lossy(found)
 }
 
+/// Starts another program that writes "held" to the terminal at `path`.
+priv fn write_held(path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "echo held >\"$$0\"", path.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+}
+
 test "input is thrown away while the terminal is paused and another program is held up at it" {
+    // Only there a program is held up like that.
+    if !pauses_writers() { return }
     provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
             let desk = set_up(root, "desk")?
-            let s = start_accept(desk.home, ["box"])?
-            let asked = Screen.shows(mut s, PASTE)
-            Screen.types(mut s, "\x13")
-            let cmd = std.sys.command("/bin/sh")
-            for a in ["-c", "echo held >\"$$0\"", s.theirs.clone()] { std.sys.arg(mut cmd, a) }
-            let writer = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })
-            // Time for it to be held up, and then for `accept` to throw the rest away.
-            let waits = Screen.runs_on(mut s, SECOND / 2)
-            Screen.types(mut s, "not a code\nmarker\n\x04marker\n\x04\x04mar")
-            waits = waits && Screen.runs_on(mut s, SECOND)
-            // Still paused. This ends a line that had no end, so that it would show.
-            Screen.types(mut s, "\n")
-            let left = waiting_at(s.theirs)
-            // It waits only to say why, as any program would, and so it can be stopped.
-            Screen.signals(s, 15)
-            let stopped = !Screen.runs_on(mut s, 2 * SECOND)
-            // Goes on in any case, because on Linux nothing else ends a program that waits in the wrong call. The other
-            // program was held up until then, and has to be done before the terminal closes.
-            let held = if move writer is .Ok(w) {
-                let early = try w.wait_within(0)
+            // Without Ctrl-S neither program is held up, so what is told of a pause below is its doing.
+            for (key, want) in [("\x13", "true true true <\n> true true true 143"), ("", "true true false <> false true true 1")] {
+                let s = start_accept(desk.home, ["box"])?
+                let asked = Screen.shows(mut s, PASTE)
+                Screen.types(mut s, key)
+                let writer = try write_held(s.theirs)
+                // Time for it to be held up, and then for `accept` to throw the rest away.
+                let waits = Screen.runs_on(mut s, SECOND / 2)
+                Screen.types(mut s, "not a code\nmarker\n\x04marker\n\x04\x04mar")
+                let stays = Screen.runs_on(mut s, SECOND)
+                // Still paused. This ends a line that had no end, so that it would show.
+                if stays { Screen.types(mut s, "\n") }
+                let left = waiting_at(s.theirs)
+                // It waits only to say why, as any program would, and so it can be stopped.
+                if stays { Screen.signals(s, 15) }
+                let stopped = !Screen.runs_on(mut s, 2 * SECOND)
+                // Goes on in any case, because nothing else ends a program that waits in the wrong call. The other
+                // program has to be done before the terminal closes.
+                let held = if move writer is .Ok(w) {
+                    let early = try w.wait_within(0)
+                    Screen.types(mut s, "\x11")
+                    let ended = try w.wait_within(5 * SECOND)
+                    std.sys.IoChild.abort(move w)
+                    early is .Ok(.None) && ended is .Ok(.Some(.Code(0)))
+                } else { false }
                 Screen.types(mut s, "\x11")
-                let ended = try w.wait_within(5 * SECOND)
-                std.sys.IoChild.abort(move w)
-                early is .Ok(.None) && ended is .Ok(.Some(.Code(0)))
-            } else { false }
-            Screen.types(mut s, "\x11")
-            // Only input was thrown away, and not what the other program says.
-            held = held && Screen.shows(mut s, "held")
-            let plain = Screen.is_plain(s)
-            let code = Screen.end(move s).code
-            assert "$asked $waits <$left> $held $stopped $plain $code" == "true true <\n> true true true 143"
+                // Only input was thrown away, and not what the other program says. And the terminal had the marker.
+                let shown = Screen.shows(mut s, "held") && Screen.shows(mut s, "marker")
+                let code = Screen.end(move s).code
+                assert "$asked $waits $stays <$left> $held $stopped $shown $code" == want
+            }
+        }?
+    }
+}
+
+test "input is thrown away beside another program that writes, and what that says is kept" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let desk = set_up(root, "desk")?
+            let shell = "\"$$0\" accept --name box; echo \"exit $$?\"; read -r x; echo \"got <$$x>\""
+            for key in ["\x13", ""] {
+                let s = on_screen("/bin/sh", ["-c", shell.clone(), built("build/hako-paired")], desk.home)?
+                let asked = Screen.shows(mut s, PASTE)
+                Screen.types(mut s, key)
+                let writer = try write_held(s.theirs)
+                Screen.types(mut s, "not a code\nmarker\n\x04marker\n\x04\x04mar")
+                let _ = Screen.runs_on(mut s, SECOND)
+                Screen.types(mut s, "\x11")
+                let wrote = if move writer is .Ok(w) {
+                    let ended = try w.wait_within(5 * SECOND)
+                    std.sys.IoChild.abort(move w)
+                    ended is .Ok(.Some(.Code(0)))
+                } else { false }
+                let done = Screen.shows(mut s, "exit 1") && Screen.shows(mut s, "held") && Screen.is_plain(s)
+                Screen.types(mut s, "mine\n")
+                let r = Screen.end(move s)
+                assert asked && wrote && done && r.code == 0 && r.out.contains("marker") && r.out.contains("got <mine>")
+            }
         }?
     }
 }

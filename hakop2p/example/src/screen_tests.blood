@@ -11,6 +11,8 @@ priv linear struct Screen {
     theirs: str
     child: std.sys.IoChild
     said: std.bytes.Bytes
+    /// Whether the terminal did not take all that was typed. Then the test tells nothing, and no exit code is right.
+    lost: bool = false
 }
 
 /// Opens a terminal, and answers our end and the path of the other one. Linux and macOS name the steps differently.
@@ -58,18 +60,26 @@ fn Screen.shows(mut s: Screen, what: str) -> bool needs { std.sys.Fs, std.sys.Cl
     while std.sys.Clock.now() - since < 60 * SECOND {
         // Asked first, so that what it said last is still read.
         let ended = try { s.child.wait_within(20_000_000)?.is_some() } catch { std.sys.IoError { .. } => true }
-        while try { std.sys.Fs.read_some(s.ours, mut s.said)? > 0 } catch { std.sys.IoError { .. } => false } {}
+        s.reads()
         if s.text().contains(what) { return true }
         if ended { return false }
     }
     false
 }
 
+/// Takes in all that the terminal shows by now.
+fn Screen.reads(mut s: Screen) needs { std.sys.Fs } {
+    while try { std.sys.Fs.read_some(s.ours, mut s.said)? > 0 } catch { std.sys.IoError { .. } => false } {}
+}
+
+/// What the terminal showed until something last read it: `reads`, `shows` or `runs_on`.
 fn Screen.text(s: Screen) -> str { std.text.from_utf8_lossy(s.said).replace("\r\n", "\n") }
 
-/// Types `text`. Trouble shows in what the program does next.
+/// Types `text`. Wait for something that the program shows first, because until it has the terminal nothing is kept.
+/// If the terminal does not take all of it, the exit code is 998.
 fn Screen.types(mut s: Screen, text: str) needs { std.sys.Fs } {
-    let _sent: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(s.ours, text)
+    let sent: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(s.ours, text)
+    if sent.is_err() { s.lost = true }
 }
 
 /// Whether the terminal shows what is typed, passes on whole lines and knows Ctrl-C, as terminals do before a program
@@ -83,9 +93,10 @@ fn Screen.is_plain(s: Screen) -> bool needs { std.os.Libc } {
     asked.is_ok() && v.load_u32_le(at) & all == all
 }
 
-/// Whether the program goes on running for `wait_ns`.
-fn Screen.runs_on(mut s: Screen, wait_ns: u64) -> bool {
+/// Whether the program goes on running for `wait_ns`. Then `text` has all that was shown by the end of that.
+fn Screen.runs_on(mut s: Screen, wait_ns: u64) -> bool needs { std.sys.Fs } {
     let ended = try s.child.wait_within(wait_ns)
+    s.reads()
     ended is .Ok(e) && e.is_none()
 }
 
@@ -96,11 +107,12 @@ fn Screen.signals(s: Screen, signal: i32) needs { std.sys.Process } {
 
 /// Closes the terminal. Answers the exit code, or as a shell does 128 and the number of the signal that ended it.
 fn Screen.close(move s: Screen) -> u64 needs { std.os.Libc, std.sys.Process } {
-    let Screen { ours, child, .. } = move s
+    let Screen { ours, child, lost, .. } = move s
     std.os.close_quiet(move ours)
     let ended = try child.wait_within(10 * SECOND)
     // Kills it if it still runs.
     std.sys.IoChild.abort(move child)
+    if lost { return 998 }
     match ended {
         .Ok(.Some(.Code(n))) => n.to_u64()
         .Ok(.Some(.Signal(n))) => 128 + n.to_u64()
@@ -130,6 +142,9 @@ test "the terminal of these tests passes on Ctrl-C, Ctrl-D and a hangup, and end
         real = real && !s.text().contains("line <par")
         s.types("t\n")
         real = real && s.shows("line <part>")
+        // Lines that come together wait for whoever reads next.
+        s.types("early\nlater\n")
+        real = real && s.shows("line <early>") && s.shows("line <later>")
         let code = Screen.close(move s)
         assert real && code == 9
         // Signal 0 only asks whether it is there.

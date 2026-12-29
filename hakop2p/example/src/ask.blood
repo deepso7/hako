@@ -63,12 +63,14 @@ priv fn clear_input() -> bool needs { std.sys.Clock, Terminal } {
     Terminal.forget_input() && quiet
 }
 
-/// Whether nothing came for a while. Throws away what does come until then.
+/// Whether nothing came for a while in one piece. Throws away what does come until then.
 priv fn wait_for_quiet(since: u64) -> bool needs { std.sys.Clock, Terminal } {
     while std.sys.Clock.now() - since < MAX_CLEAR_NS {
         match Terminal.wait(QUIET_NS) {
             .Nothing => return true
             .Unknown => return false
+            // What came while the program stood still, as after Ctrl-Z, may show only now.
+            .Interrupted => {}
             .Input => if !Terminal.forget_input() { return false }
         }
         std.sys.Clock.sleep(std.time.nanos(PAUSE_NS))
@@ -80,6 +82,8 @@ priv fn wait_for_quiet(since: u64) -> bool needs { std.sys.Clock, Terminal } {
 priv enum Waited {
     Nothing
     Input
+    /// A signal ended the wait, so it tells nothing. It has to begin anew.
+    Interrupted
     /// The terminal is gone, or cannot be watched.
     Unknown
 }
@@ -117,13 +121,10 @@ priv fn wait_for_input(timeout_ns: u64) -> Waited needs { std.sys.Poll, std.sys.
     defer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let since = std.sys.Clock.now()
-    let passed: u64 = 0
-    // A signal ends a wait early, such as when the program goes on after Ctrl-Z. That is no quiet yet.
-    while passed < timeout_ns {
-        let ready: Vec<std.sys.PollEvent> = []
-        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(timeout_ns - passed))?
-        if !ready.is_empty() { return if ready.any({ e => e.hangup || e.error }) { .Unknown } else { .Input } }
-        passed = std.sys.Clock.now() - since
-    }
-    .Nothing
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(timeout_ns))?
+    if ready.any({ e => e.hangup || e.error }) { return .Unknown }
+    if !ready.is_empty() { return .Input }
+    // The time alone does not tell: it also passes while the program is stopped.
+    if poller.was_interrupted() || std.sys.Clock.now() - since < timeout_ns { .Interrupted } else { .Nothing }
 }
