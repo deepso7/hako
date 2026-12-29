@@ -610,3 +610,162 @@ test "what a device said stays while the enrolments are away, and what it may do
         assert again.claims is .Some(e) && is_same_claims(e, before) && w.unlisted().is_empty() && w.poll()?.is_empty()
     }
 }
+
+/// The one of `events` about the device with this ID, which has to be a change.
+priv fn told_as(events: [PresenceEvent], id: str) -> WatchedDevice fails { Problem } {
+    for e in events { if e is .Changed(d) && d.device.id == id { return d.clone() } }
+    fail Problem { text: "no change of $id" }
+}
+
+priv const FAR: str = "55555555-5555-4555-8555-555555555555"
+
+/// Another paired device, with words of its own. Nothing that happens to the box may change it.
+priv fn pair_far() needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Problem } {
+    put_pairing("far", FAR, OTHER_KEY)?
+    let .Some(p) = read_pairing("/desk", "far")? else { fail Problem { text: "far is not paired" } }
+    assert keep_claims("/desk", p, words_of("macos", "phone", "files"))
+}
+
+test "a pairing that is not found for a moment has no words then, and only the same one has them again" {
+    for enrolled in [false, true] {
+        for what in [Midway.Blink, .NeverFound] {
+            for anew in [false, true] {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    let _ = claimed_box()?
+                    pair_far()?
+                    if enrolled { save_peer("/desk", Peer { back: false, ..known_as("box", BOX) })? }
+                    let .Some(before) = box_claims()? else { fail Problem { text: "nothing was kept" } }
+                    let text = std.sys.Fs.read_text("/desk/pairs/box.json")?
+                    let w = PresenceWatch.new("/desk", .Some(identity_of(OWN_KEY)))
+                    let first = w.poll()?
+                    assert first.len() == 2 && told_as(first, BOX)?.device.claims.is_some() && told_as(first, FAR)?.device.claims.is_some()
+
+                    provide { ChangesMidway("/desk/pairs", what) } {
+                        let news = w.poll()?
+                        let d = told_as(news, BOX)?
+                        // Nothing is told of the other device, so its rights and words are as they were.
+                        assert news.len() == 1 && d.paired.is_some() && d.device.paired.is_none() && d.device.claims.is_none()
+                        // An enrolment decides alone. Without one the pairing would, and that was not read.
+                        assert d.device.enrolled.is_some() == enrolled && d.rights_unknown == !enrolled
+                        assert d.device.may_send == enrolled && !d.device.may_collect
+                        assert trouble_of(w) == if what is .NeverFound { "box pairing unusable" } else { "" }
+                    }
+                    provide { ChangesMidway("/desk/pairs", what) } {
+                        // The same at a first look, which can tell of the box only what its enrolment says.
+                        let fresh = PresenceWatch.new("/desk", .Some(identity_of(OWN_KEY)))
+                        let news = fresh.poll()?
+                        assert news.len() == if enrolled { 2 } else { 1 }
+                        assert told_as(news, FAR)?.device.claims.is_some()
+                        if enrolled { assert told_as(news, BOX)?.device.claims.is_none() }
+                    }
+
+                    // The same words in another file are another pairing.
+                    if anew { write_record("/desk/pairs/box.json", text)? }
+                    let back = w.poll()?
+                    let again = told_as(back, BOX)?
+                    assert back.len() == 1 && !again.rights_unknown && again.device.paired.is_some() && again.device.standing == .Current
+                    assert again.device.may_send && again.device.may_collect == !enrolled
+                    if anew {
+                        assert again.device.claims.is_none()
+                    } else {
+                        assert again.device.claims is .Some(c) && is_same_claims(c, before)
+                    }
+                    assert w.poll()?.is_empty() && trouble_of(w) == ""
+                }
+            }
+        }
+    }
+}
+
+test "a device that is told by its name and ID alone has no words, and only the same pairing brings them back" {
+    for anew in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let _ = claimed_box()?
+            let .Some(before) = box_claims()? else { fail Problem { text: "nothing was kept" } }
+            let text = std.sys.Fs.read_text("/desk/pairs/box.json")?
+            // It may be for the box or for another device. While nobody can tell, the box is not removed.
+            put_text("/desk/peers/box.json", "{")?
+            let w = PresenceWatch.new("/desk", .Some(identity_of(OWN_KEY)))
+            let first = told_as(w.poll()?, BOX)?
+            assert first.rights_unknown && first.device.paired.is_some() && first.device.claims is .Some(c) && is_same_claims(c, before)
+
+            // The pairing goes and the folder stays, so it is known to be gone.
+            std.sys.Fs.rename("/desk/pairs", "/desk/away")?
+            std.sys.Fs.make_dir_all("/desk/pairs")?
+            let news = w.poll()?
+            let bare = told_as(news, BOX)?
+            assert news.len() == 1 && is_bare(bare) && bare.device.claims.is_none()
+            // What it said is on the disk all the same.
+            assert std.sys.Fs.exists("/desk/claims/box.json")? && w.poll()?.is_empty() && trouble_of(w) == "box enrolment unusable"
+
+            std.sys.Fs.remove_tree("/desk/pairs")?
+            std.sys.Fs.rename("/desk/away", "/desk/pairs")?
+            if anew { write_record("/desk/pairs/box.json", text)? }
+            let back = w.poll()?
+            let again = told_as(back, BOX)?
+            assert back.len() == 1 && again.rights_unknown && again.device.paired.is_some() && again.device.standing == .Current
+            if anew {
+                assert again.device.claims.is_none()
+            } else {
+                assert again.device.claims is .Some(e) && is_same_claims(e, before)
+            }
+            assert w.poll()?.is_empty()
+        }
+    }
+}
+
+test "a device that is enrolled just as its pairing ends keeps nothing that it said" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = claimed_box()?
+        let w = PresenceWatch.new("/desk", .None)
+        assert told_as(w.poll()?, BOX)?.device.claims.is_some()
+        provide { MovesBetween } {
+            let bare = told_as(w.poll()?, BOX)?
+            assert is_bare(bare) && bare.device.claims.is_none()
+        }
+        let next = told_as(w.poll()?, BOX)?
+        assert next.device.enrolled.is_some() && next.paired.is_none() && next.device.claims.is_none()
+        assert std.sys.Fs.exists("/desk/claims/box.json")? && w.poll()?.is_empty()
+    }
+}
+
+test "a conflict that one look misses lets that look show what the paired device said, and nothing of the other one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = claimed_box()?
+        pair_far()?
+        let .Some(before) = box_claims()? else { fail Problem { text: "nothing was kept" } }
+        // Another device is enrolled under the name.
+        put_peer(known_as("box", REPLY))?
+        let w = PresenceWatch.new("/desk", .Some(identity_of(OWN_KEY)))
+        let first = w.poll()?
+        assert first.len() == 3 && told_as(first, FAR)?.device.claims.is_some()
+        for id in [REPLY, BOX] {
+            let d = told_as(first, id)?.device
+            assert d.clashes == [Clash.Name] && d.claims.is_none()
+        }
+
+        // It is replaced by a third one, which only the second look finds. So this look knows of no conflict, and no trouble
+        // says so. It does know that some enrolment may forbid something.
+        put_peer(known_as("box", ITEM))?
+        provide { ChangesMidway("/desk/peers", .Blink) } {
+            let news = w.poll()?
+            assert news.len() == 2 && news[0] is .Removed { id, .. } && id == REPLY
+            let d = told_as(news, BOX)?
+            assert d.rights_unknown && !d.device.may_send && !d.device.may_collect && d.device.clashes.is_empty()
+            assert d.device.claims is .Some(c) && is_same_claims(c, before) && trouble_of(w) == ""
+        }
+        // The next look reads all of it.
+        let next = w.poll()?
+        assert next.len() == 2
+        for id in [ITEM, BOX] {
+            let d = told_as(next, id)?
+            assert d.device.clashes == [Clash.Name] && d.device.claims.is_none() && !d.rights_unknown
+        }
+        // And once the conflict is over, what the box said is back, because its pairing is the same.
+        std.sys.Fs.remove("/desk/peers/box.json")?
+        let last = w.poll()?
+        let d = told_as(last, BOX)?.device
+        assert last.len() == 2 && d.clashes.is_empty() && d.may_send && d.may_collect && d.claims is .Some(e) && is_same_claims(e, before)
+        assert w.poll()?.is_empty()
+    }
+}
