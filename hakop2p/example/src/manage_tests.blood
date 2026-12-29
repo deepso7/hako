@@ -1332,27 +1332,34 @@ test "enrolments are told by the ID of the device, under any name, and never wit
     }
 }
 
-test "without the record of this folder nothing is taken away and nobody is let in, and the pairing counts once it is repaired" {
+test "while the record of this folder is damaged nothing can be taken away, and after the repair the pairing counts until it is" {
     provide { std.sys.Host } {
-        std.test.with_temp_dir("hakop2p") { root =>
-            let (desk, box) = two_paired(root)?
-            let (file, record) = ("$root/file", "${box.home}/device.json")
-            std.sys.Fs.write(file, b"file")?
-            let (good, pairs) = (std.sys.Fs.read(record)?, pairs_text(box.home)?)
-            while_serving(box.home) { at =>
-                std.sys.Fs.write(record, b"{")?
-                assert !run_paired(desk.home, send_args("send", file, at))?.out.contains("Delivered") && count(box.home, .In)? == 0
-                for args in [change_args("desk", "nothing"), ["unpair", "desk"]] {
-                    let r = run_paired(box.home, args)?
-                    assert r.code == 1 && r.out == "" && r.err.contains("device.json is damaged") && pairs_text(box.home)? == pairs
-                }
-            }?
-            std.sys.Fs.write(record, good)?
-            while_serving(box.home) { at =>
-                assert run_paired(desk.home, send_args("sync", "box", at))?.out.contains("Delivered file") && count(box.home, .In)? == 1
-                assert run_paired(box.home, ["unpair", "desk"])?.code == 0
-                assert !run_paired(desk.home, send_args("send", file, at))?.out.contains("Delivered") && count(box.home, .In)? == 1
-            }?
-        }?
+        // The second time nothing serves from the repair until the pairing has ended, as the README says.
+        for waits in [false, true] {
+            for ends in [false, true] {
+                std.test.with_temp_dir("hakop2p") { root =>
+                    let (desk, box) = two_paired(root)?
+                    let (file, record) = ("$root/file", "${box.home}/device.json")
+                    std.sys.Fs.write(file, b"file")?
+                    let (good, pairs) = (std.sys.Fs.read(record)?, pairs_text(box.home)?)
+                    let last: Vec<str> = if ends { ["unpair", "desk"] } else { change_args("desk", "nothing") }
+                    while_serving(box.home) { at =>
+                        std.sys.Fs.write(record, b"{")?
+                        assert !run_paired(desk.home, send_args("send", file, at))?.out.contains("Delivered") && count(box.home, .In)? == 0
+                        let r = run_paired(box.home, last)?
+                        assert r.code == 1 && r.out == "" && r.err.contains("device.json is damaged") && pairs_text(box.home)? == pairs
+                    }?
+                    std.sys.Fs.write(record, good)?
+                    if waits { assert run_paired(box.home, last)?.code == 0 }
+                    while_serving(box.home) { at =>
+                        let came = run_paired(desk.home, send_args("sync", "box", at))?.out.contains("Delivered file")
+                        assert came != waits && count(box.home, .In)? == (if waits { 0 } else { 1 })
+                        if !waits { assert run_paired(box.home, last)?.code == 0 }
+                        let before = count(box.home, .In)?
+                        assert !run_paired(desk.home, send_args("send", file, at))?.out.contains("Delivered") && count(box.home, .In)? == before
+                    }?
+                }?
+            }
+        }
     }
 }
