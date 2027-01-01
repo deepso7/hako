@@ -195,6 +195,84 @@ test "a node moves only when nobody holds a connection of the old endpoint" {
     }
 }
 
+priv fn listener_failed(kind: minip2p.IoErrorKind) -> minip2p.EndpointEvent {
+    .Transport { event: .ListenerFailed { addr: b"", message: b"", error: .Io { kind } } }
+}
+
+priv fn note(node: Shared<Mutex<Node>>, event: minip2p.EndpointEvent) {
+    node.with_mutex { mut n =>
+        if n.lan.clone() is .Some(lan) {
+            note_event(mut lan, event)
+            n.lan = .Some(move lan)
+        }
+    }
+}
+
+test "a node leaves an endpoint whose interface was removed, and not one whose interface is down" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            make_key("$root/key")?
+            // This machine cannot listen there, so the node stays on loopback, which stands for its address.
+            let here = link("eth0", "10.255.255.77", true)
+            let links: Mutex<Vec<Link>> = Mutex.new([here.clone()])
+            defer { let _ = Mutex.into_inner(move links) }
+            let asked = Mutex.new(0u64)
+            defer { let _ = Mutex.into_inner(move asked) }
+            provide { Pretend(links, asked) } {
+                // It has just looked at its networks.
+                let was = Lan { key_path: "$root/key", ip: .None, port: 0, link: .Some(here.clone()), looked: .Some(std.sys.Clock.now()) }
+                let node = open_on("$root/key", NOWHERE, .Some(move was))?
+                defer close_node(move node)
+                let before = node_route(node)
+                for e in [listener_failed(.NetworkUnreachable), listener_failed(.Other), .Transport { event: .ListenerRecovered { addr: b"" } }] {
+                    note(node, e)
+                    follow_lan(node)?
+                    assert node_route(node) == before && lan_state(node).route.is_some() && enter(node)
+                    leave(node)
+                }
+                assert asked.with({ mut n => n }) == 0
+
+                // One with the same name and address is there at the next look, which comes at once.
+                assert enter(node)
+                note(node, listener_failed(.NotFound))
+                assert lan_state(node).route.is_none() && !enter(node)
+                follow_lan(node)?
+                assert asked.with({ mut n => n }) == 1 && node_route(node) == before
+                leave(node)
+                follow_lan(node)?
+                assert node_route(node) != before && lan_state(node).trouble is .Some(why) && why.contains("cannot use")
+            }
+        }?
+    }
+}
+
+test "trouble with mDNS is told until it is over, and moves nobody" {
+    let lan = Lan { key_path: "", ip: .None, port: 0, link: .None }
+    note_event(mut lan, .Discovery { event: .MdnsFailed { error: .SelectedAddressUnavailable { address: b"10.0.0.1" }, message: b"gone" } })
+    assert lan.deaf == ""
+    note_event(mut lan, .Discovery { event: .MdnsFailed { error: .Other { code: 99 }, message: b"no socket" } })
+    assert lan.deaf.contains("no socket") && !lan.stale
+    note_event(mut lan, .Discovery { event: .MdnsRecovered })
+    assert lan.deaf == "" && !lan.stale
+}
+
+test "connections are held to an interface on Linux, and macOS goes on without that" {
+    provide { std.sys.Host, minip2p.Native } {
+        for (name, there) in [(if std.os.target() is .Linux { "lo" } else { "lo0" }, true), ("hako-none", false)] {
+            let config = minip2p.Config.new().with_listen(NOWHERE).with_protocol(PROTOCOL)
+            let refused: Option<minip2p.ConfigError> = try {
+                minip2p.Endpoint.open_config(hold_to(move config, name))?.close()
+                .None
+            } catch { e => .Some(e) }
+            if there || !(std.os.target() is .Linux) {
+                assert refused.is_none()
+            } else {
+                assert refused is .Some(e) && e.cause == .InterfaceUnavailable && e.message.contains(name)
+            }
+        }
+    }
+}
+
 test "where a device proved its key is tried although nobody finds it, but only on that network" {
     provide { std.sys.Host, minip2p.Native } {
         std.test.with_temp_dir("hakop2p") { root =>

@@ -64,6 +64,19 @@ priv struct Verified {
 /// served. mDNS goes by the address and not by the hardware, so it runs on every network that has the address. Not
 /// all of those are seen: a labelled address on Linux and a further one on macOS are missed. Do not use this where
 /// another network of this device may have the same address.
+///
+/// On Linux connections are held to the network, as far as the system's routes and rules can be seen: if they lead a
+/// packet to another network or forbid it, it is not sent, also when a route changes meanwhile. **That has limits:**
+///
+/// - After such a change, and in answers to a device that calls, packets can go through a router on this network, and
+///   nobody here sees where that sends them.
+/// - Rules that go by a packet's mark are missed, and so is one that is added at the very moment of sending. What IPsec or
+///   `tc` redirects can still leave by another network.
+/// - mDNS is not held. It goes by the address, as said above.
+///
+/// Where the system does not allow the hold, the node stays on no network and `lan_state` says why. That is so on Linux
+/// before 5.7 without `CAP_NET_RAW`, and before 5.1 always, unless the distribution changed that. macOS has no such hold,
+/// and neither has a node from `open_node`.
 pub fn open_lan_node(key_path: str, listen: Option<str>) -> Shared<Mutex<Node>>
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock, Links } fails { std.sys.IoError, hako.Problem } {
     let lan = Lan { key_path: key_path.clone(), ip: .None, port: 0, link: .None, stale: true }
@@ -132,7 +145,7 @@ priv fn move_node(mut n: Node) needs { minip2p.Native, std.sys.Fs } fails { std.
     lan.deaf = ""
     if lan.link is .Some(link) {
         try {
-            let there = open_lan_endpoint(seed, link.ip, lan.port)?
+            let there = open_lan_endpoint(seed, link, lan.port)?
             replace_endpoint(mut n, move there)?
         } catch {
             hako.Problem { text, .. } => {
@@ -167,9 +180,10 @@ priv fn replace_endpoint(mut n: Node, move next: minip2p.Endpoint) needs { minip
     n.fresh = []
 }
 
-/// Announces and searches only on the network that has `ip`, and dials nobody by itself.
-priv fn open_lan_endpoint(seed: [u8], ip: str, port: u64) -> minip2p.Endpoint
+/// Announces and searches only on the network that has the address of `link`, and dials nobody by itself.
+priv fn open_lan_endpoint(seed: [u8], link: Link, port: u64) -> minip2p.Endpoint
     needs { minip2p.Native } fails { hako.Problem } {
+    let ip = link.ip.clone()
     let listen = "/ip4/$ip/udp/$port/quic-v1"
     let config = minip2p.Config.new()
         .with_seed(seed)
@@ -182,10 +196,17 @@ priv fn open_lan_endpoint(seed: [u8], ip: str, port: u64) -> minip2p.Endpoint
             interfaces: .Some([ip.clone()]), ttl_ms: .Some(FOUND_MS), query_interval_ms: .Some(ASK_MS),
         })
     try {
-        minip2p.Endpoint.open_config(config)?
+        minip2p.Endpoint.open_config(hold_to(move config, link.name))?
     } catch {
         minip2p.ConfigError { message, .. } => fail hako.Problem { text: "cannot use $listen now: ${hako.printable(message)}" }
     }
+}
+
+/// Asks MiniP2P to hold all connections to the interface `name`. It then also asks the system before each packet, and
+/// does not send one that a route or rule that it can see leads elsewhere or forbids. `open_lan_node` says what it
+/// misses. Only Linux has this, and elsewhere an endpoint that asks for it does not open. mDNS is not held.
+priv fn hold_to(move config: minip2p.Config, name: str) -> minip2p.Config {
+    if std.os.target() is .Linux { config.with_quic_interface(name) } else { move config }
 }
 
 /// Where the node is now.
@@ -281,9 +302,10 @@ pub fn sync_found(node: Shared<Mutex<Node>>, home: str, remote: hako.Identity) -
     provide { OwnWay } { sync_at(node, home, remote, FOUND)? }
 }
 
-/// Whether the system now goes to an address over the network that a node is on. MiniP2P's connections are tied to an
-/// address of this device and not to its network, so the system's routes decide where they lead. This looks before each
-/// dial, and cannot see a route that changes afterwards.
+/// Whether the system now goes to an address over the network that a node is on, and straight. This looks before each
+/// dial, and cannot see a route that changes afterwards. On Linux MiniP2P then looks before each packet, as `hold_to`
+/// says and with the limits that `open_lan_node` names. That also takes a way through a router on this network, which
+/// this does not. On macOS there is only this.
 priv service Way {
     fn is_ours(link: str, ours: Spot, theirs: Spot) -> bool
 }
@@ -346,18 +368,29 @@ priv fn note_failure(mut n: Node) {
     }
 }
 
-/// Notes in the events of the last poll whether mDNS works.
-priv fn note_mdns(mut n: Node) fails { minip2p.Error } {
+/// Notes what the events of the last poll say about the network.
+priv fn note_network(mut n: Node) fails { minip2p.Error } {
     let .Some(lan) = n.lan.clone() else { return }
     let events = n.batch.all_events()
-    while events.next()? is .Some(event) {
-        let .Discovery(e) = event else { continue }
-        if e is .MdnsFailed { error, message } {
-            // The address is gone for a moment, or `follow_lan` moves the node.
-            if error is .SelectedAddressUnavailable { .. } { continue }
+    while events.next()? is .Some(event) { note_event(mut lan, event) }
+    n.lan = .Some(move lan)
+}
+
+priv fn note_event(mut lan: Lan, event: minip2p.EndpointEvent) {
+    match event {
+        // The interface that the endpoint is held to was removed, or MiniP2P lost track of it. The endpoint never works
+        // again, also when one with the same name and address is back, which `note_choice` cannot tell apart. So look
+        // at the networks anew and replace it. One that is only down comes back by itself.
+        .Transport { event: .ListenerFailed { error: .Io { kind: .NotFound }, .. } } => {
+            lan.stale = true
+            lan.looked = .None
+        }
+        // The address is gone for a moment, or `follow_lan` moves the node.
+        .Discovery { event: .MdnsFailed { error: .SelectedAddressUnavailable { .. }, .. } } => {}
+        .Discovery { event: .MdnsFailed { message, .. } } => {
             lan.deaf = "cannot look for devices now: ${hako.printable(std.text.from_utf8_lossy(message))}"
         }
-        if e is .MdnsRecovered { lan.deaf = "" }
+        .Discovery { event: .MdnsRecovered } => lan.deaf = ""
+        _ => {}
     }
-    n.lan = .Some(move lan)
 }
