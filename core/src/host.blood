@@ -113,6 +113,20 @@ pub fn pair_as_seen(home: str, mine: Identity, card: Card, consent: Consent, see
     save_as_seen(home, mine, card, consent, seen)?
 }
 
+/// As `pair_as_seen`, and keeps what the device said about itself, for `list_devices` to show. That is only a claim. It is
+/// not proved and allows nothing. All that `pair_as_seen` says holds here too, whatever this answers.
+///
+/// **If this answers false, the device is paired, and only `words` may not be kept.** They are not if one of them is not as
+/// `ClaimWords` says, or if they could not be saved. If only the last flush failed, they are there and shown, and a power
+/// cut may still take them. So say that they may be missing, never that they are, and do not pair again for that. They are
+/// saved in the same step as the pairing and for that alone: they go when it ends, and the same device paired again starts
+/// without them. If this fails with an error instead, the pairing may be there without them.
+pub fn pair_as_seen_claimed(
+    home: str, mine: Identity, card: Card, consent: Consent, seen: BeforePairing, words: ClaimWords,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    save_as_seen_claimed(home, mine, card, consent, seen, .Some(words.clone()))?
+}
+
 /// As `pair`, only if at that moment the items held for the device are exactly those with the IDs `held`, from
 /// `held_items`. Otherwise it fails with `Conflict` and changes nothing, so look again and ask again. An item that
 /// cannot be read is `Damaged`, as for `count_held`. This is for a command that a script may repeat: pass on the
@@ -123,7 +137,8 @@ pub fn pair_as_seen(home: str, mine: Identity, card: Card, consent: Consent, see
 /// what is there now agreed to. Never accept changed items silently.
 ///
 /// It replaces what `pair` replaces: what the device may do, and a pairing with an earlier key of this device. It
-/// keeps an enrolment. Another ID or key of the other device is a `Conflict`.
+/// keeps an enrolment, and what the device said about itself if both keys stay the same. Another ID or key of the other
+/// device is a `Conflict`.
 ///
 /// **It checks only the items, not the pairing that was there.** An old answer can undo a change of what the device
 /// may do, and pairs one that was removed meanwhile. If a user was asked, use `pair_new` or `change_allowed`. To take

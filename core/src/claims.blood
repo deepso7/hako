@@ -1,0 +1,209 @@
+namespace hako
+
+// What a paired device said about itself when it was paired. Nobody proved any of it and it decides nothing: what a
+// device may do is in `pairs/` alone, and this is not even read for that. Trouble with it is never trouble with the
+// pairing. It is kept beside the pairings, because every version refuses one with a field that it does not know.
+
+priv const MAX_WORD: u64 = 32
+
+/// The words of the device as it gave them, such as "linux", "laptop" and "files+replies". Do not show these: a device
+/// can say anything, also "trusted". `KnownDevice.claims` has only what this version knows.
+///
+/// **Each of the three has to be 1 to 32 bytes of `a` to `z` and `+`.** So no capitals, digits, spaces or hyphens, and not
+/// empty. If one of them is anything else, none of the three is kept: `pair_as_seen_claimed` answers false, and the device
+/// is paired all the same. Words that fit and that this version does not know are kept, for a later one that may.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ClaimWords {
+    /// "linux", "macos", "ios" or "android". Anything else is `Platform.Unknown`.
+    pub platform: str
+    /// "laptop", "desktop", "server", "phone" or "tablet". Anything else is `DeviceKind.Unknown`.
+    pub kind: str
+    /// What it can do, with "+" between the words: "files" and "replies". Anything else between them sets `Claims.more`,
+    /// also nothing at all, as in "files+".
+    pub can: str
+}
+
+@derive(Copy, Eq)
+pub enum Platform {
+    /// It said nothing that this version knows.
+    Unknown
+    Linux
+    MacOs
+    Ios
+    Android
+}
+
+@derive(Copy, Eq)
+pub enum DeviceKind {
+    /// It said nothing that this version knows, or that it is something else.
+    Unknown
+    Laptop
+    Desktop
+    Server
+    Phone
+    Tablet
+}
+
+/// What a device says about itself. **Not proved,** and no permission: `files` says that it knows what to do with files,
+/// not that it may send any here.
+@derive(Copy)
+pub struct Claims {
+    pub platform: Platform
+    pub kind: DeviceKind
+    pub files: bool
+    pub replies: bool
+    /// It said that it can do something else, which this version does not know.
+    pub more: bool
+    /// When it was paired. What it said then may be out of date.
+    pub at: std.time.Timestamp
+}
+
+/// One with a field that is not known here, in `words`, or in one of the two keys is not read at all, so a later version
+/// that adds one has to raise `v`. This version then shows nothing, and the next change of what the device may do removes
+/// the record. Only in `record` such a field is passed over, and lost with the next write: a `Stamp` is also in `seen/`, and
+/// is compared by the three values that this version knows.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ClaimRecord {
+    v: u64
+    name: str
+    id: str
+    identity: Identity
+    mine: Identity
+    /// The saved pairing that they came with.
+    record: Stamp
+    at: str
+    words: ClaimWords
+}
+
+/// Whose words a record has, also one of another version.
+@derive(std.Json)
+priv struct ClaimOwner {
+    name: str
+}
+
+/// In the Hako folder itself, because a folder for them could be a link to the records that decide something. The ending
+/// comes last, so no name of a device makes this the path of anything else that Hako keeps there. A link at this path is
+/// never followed: it is not read, and it is replaced and not written through.
+priv fn claims_path(home: str, name: str) -> str { "$home/$name.claims" }
+
+/// Later versions may have other words, so these are kept, but nothing that is not a word.
+priv fn are_words(w: ClaimWords) -> bool { is_words(w.platform) && is_words(w.kind) && is_words(w.can) }
+
+priv fn is_words(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_WORD { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || c == '+') { return false }
+    }
+    true
+}
+
+/// Keeps the words of the device in `p`, whose record was saved under the same hold of the folder's lock. The pairing is
+/// there either way. Answers false if they may not be kept: they are no words, or could not be saved, or only the last flush
+/// failed. In that case they are there and count, and a power cut may still take them. They are not deleted for that,
+/// because they are right as long as they are there.
+priv fn keep_claims(home: str, p: Pairing, words: ClaimWords) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !are_words(words) { return false }
+    let .Some(record) = stamp_of(home, true, p.name) else { return false }
+    write_claims(home, ClaimRecord {
+        v: LAYOUT, name: p.name.clone(), id: p.id.clone(), identity: p.identity.clone(), mine: p.mine.clone(), record,
+        at: now_text(), words: words.clone(),
+    })
+}
+
+priv fn write_claims(home: str, r: ClaimRecord) -> bool needs { std.sys.Fs } {
+    try {
+        write_record(claims_path(home, r.name), std.json.encode(r))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Makes the words that were kept for the record `before` count for the one that has just replaced it, if both are the
+/// same pairing and only what the device may do is different. Forgets any other ones. The caller holds the folder's lock.
+/// If this fails, they count no more, or if only the last flush failed, they do until a power cut takes them. Neither
+/// changes what was saved about the pairing.
+priv fn carry_claims(home: str, now: Pairing, before: Option<Stamp>) needs { std.sys.Fs } {
+    if before is .Some(old) && read_claims(home, now) is .Some(r) && r.record == old
+        && stamp_of(home, true, now.name) is .Some(record) {
+        let _ = write_claims(home, ClaimRecord { record, ..r })
+    } else {
+        forget_claims(home, now.name)
+    }
+}
+
+/// Removes the words of a device that is not paired under `name` any more. The caller holds the folder's lock. What is left
+/// counts for no other pairing, see `claims_of`.
+///
+/// Only if the record itself says exactly that name. On a disk that ignores case the path also leads to the words of a
+/// device whose name is spelled otherwise, and the name of the file does not tell: it keeps the spelling of an earlier one.
+/// So one that does not say whose it is stays.
+priv fn forget_claims(home: str, name: str) needs { std.sys.Fs } {
+    let path = claims_path(home, name)
+    let _gone: Option<()> = try {
+        let .Some(text) = read_record(path)? else { return }
+        if std.json.decode<ClaimOwner>(text)?.name != name { return }
+        std.sys.Fs.remove(path)?
+        // If this fails, a power cut can bring them back. Then they count for nothing, as any that are left.
+        sync_dir(home)?
+    }
+}
+
+/// What the device in `p` said when this pairing was made, whatever it was allowed since. Counts only for the very record
+/// that `p` was read from, which is `record`. One that says the same and was made later, also by a program that knows no
+/// claims, is another one.
+///
+/// A `Stamp` tells them apart only as far as the disk does. A snapshot of it can keep both the number of a file and its
+/// time. And where times are coarse and numbers are used again, a pairing that an older program ended and made anew at once
+/// can have both of the old one.
+priv fn claims_of(home: str, p: Pairing, record: Option<Stamp>) -> Option<Claims> needs { std.sys.Fs } {
+    let .Some(r) = read_claims(home, p) else { return .None }
+    // Looked at last, so that they do not outlive their pairing either.
+    if record != .Some(r.record) || stamp_of(home, true, p.name) != record { return .None }
+    let at = try { std.time.parse_rfc3339(r.at)? } catch { std.Malformed { .. } => return .None }
+    .Some(understand(r.words, at))
+}
+
+/// What is kept for the name, ID and keys in `p`. Anything that is damaged or from another version is nothing.
+priv fn read_claims(home: str, p: Pairing) -> Option<ClaimRecord> needs { std.sys.Fs } {
+    try {
+        let .Some(text) = read_record(claims_path(home, p.name))? else { return .None }
+        let r = std.json.decode<ClaimRecord>(text)?
+        let same = r.name == p.name && r.id == p.id && is_same(r.identity, p.identity) && is_same(r.mine, p.mine)
+        if r.v == LAYOUT && same && are_words(r.words) { .Some(r) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None
+        Problem { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn understand(w: ClaimWords, at: std.time.Timestamp) -> Claims {
+    let c = Claims { platform: .Unknown, kind: .Unknown, files: false, replies: false, more: false, at }
+    c.platform = match w.platform {
+        "linux" => .Linux
+        "macos" => .MacOs
+        "ios" => .Ios
+        "android" => .Android
+        _ => .Unknown
+    }
+    c.kind = match w.kind {
+        "laptop" => .Laptop
+        "desktop" => .Desktop
+        "server" => .Server
+        "phone" => .Phone
+        "tablet" => .Tablet
+        _ => .Unknown
+    }
+    for word in w.can.split("+") {
+        match word {
+            "files" => c.files = true
+            "replies" => c.replies = true
+            _ => c.more = true
+        }
+    }
+    c
+}

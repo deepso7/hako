@@ -1,7 +1,8 @@
 namespace hako
 
 // `look_before_pairing` and `pair_as_seen`: a user who was asked about one enrolment, or none, never pairs beside
-// another. What both share with `pair_new` is tested in `manage_tests.blood`.
+// another. What both share with `pair_new` is tested in `manage_tests.blood`. `pair_as_seen_claimed` has to refuse all that
+// `pair_as_seen` does, so most tests here are about both.
 
 priv const BOX_ENROLMENT: str = "/desk/peers/box.json"
 
@@ -55,6 +56,12 @@ priv fn as_seen_code(seen: BeforePairing) -> Option<Code> needs { std.sys.Fs, st
     }
 }
 
+/// As `as_seen_code`, or if `claimed` with what the box said about itself. Both have to refuse the same.
+priv fn either_code(claimed: bool, seen: BeforePairing) -> Option<Code>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if claimed { claimed_code_as(seen)? } else { as_seen_code(seen)? }
+}
+
 /// Writes `text` to `path`, or removes the file if it is empty, at the last moment before the folder's lock is taken.
 layer WrittenBeforeLock(move path: str, move text: str): std.sys.Fs needs { std.sys.Fs } {
     let uses: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
@@ -72,32 +79,34 @@ priv fn put_or_remove(path: str, text: str) needs { std.sys.Fs } fails { std.sys
 }
 
 test "a pairing needs the very enrolment that the user saw, or none if they saw none" {
-    let peer = known_as("box", BOX)
-    let states: Vec<str> = [""]
-    for p in [
-        peer.clone(), Peer { send: false, ..peer.clone() }, Peer { back: false, ..peer.clone() },
-        Peer { address: "/other", ..peer.clone() }, Peer { transport: "ssh", address: "box", ..peer.clone() },
-        Peer { transport: "ssh", address: "box", remote_dir: "/srv/hako", ..peer.clone() },
-    ] { states.push(std.json.encode(p)) }
-    for before in states {
-        for after in states {
-            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-                old_desk()?
-                upgrade_home("/desk")?
-                put_or_remove(BOX_ENROLMENT, before)?
-                let seen = look_at_box()?
-                let shown = if seen.enrolled is .Some(p) { std.json.encode(p) } else { "" }
-                assert shown == before && seen.mine.id == DESK && [i.id.clone() for i in seen.held] == [ITEM]
-                assert pairs_now()? == ""
+    for claimed in [false, true] {
+        let peer = known_as("box", BOX)
+        let states: Vec<str> = [""]
+        for p in [
+            peer.clone(), Peer { send: false, ..peer.clone() }, Peer { back: false, ..peer.clone() },
+            Peer { address: "/other", ..peer.clone() }, Peer { transport: "ssh", address: "box", ..peer.clone() },
+            Peer { transport: "ssh", address: "box", remote_dir: "/srv/hako", ..peer.clone() },
+        ] { states.push(std.json.encode(p)) }
+        for before in states {
+            for after in states {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    old_desk()?
+                    upgrade_home("/desk")?
+                    put_or_remove(BOX_ENROLMENT, before)?
+                    let seen = look_at_box()?
+                    let shown = if seen.enrolled is .Some(p) { std.json.encode(p) } else { "" }
+                    assert shown == before && seen.mine.id == DESK && [i.id.clone() for i in seen.held] == [ITEM]
+                    assert pairs_now()? == ""
 
-                let code = provide { WrittenBeforeLock("/desk/peers/box.json", after.clone()) } { as_seen_code(seen)? }
-                assert (if std.sys.Fs.exists(BOX_ENROLMENT)? { std.sys.Fs.read_text(BOX_ENROLMENT)? } else { "" }) == after
-                if before == after {
-                    assert code.is_none() && pairs_now()? == "box ${reviewed_box()}\n"
-                } else {
-                    assert code is .Some(.Conflict) && pairs_now()? == ""
-                    // Asked again, the user sees what is there now.
-                    assert as_seen_code(look_at_box()?)?.is_none()
+                    let code = provide { WrittenBeforeLock("/desk/peers/box.json", after.clone()) } { either_code(claimed, seen)? }
+                    assert (if std.sys.Fs.exists(BOX_ENROLMENT)? { std.sys.Fs.read_text(BOX_ENROLMENT)? } else { "" }) == after
+                    if before == after {
+                        assert code.is_none() && pairs_now()? == "box ${reviewed_box()}\n"
+                    } else {
+                        assert code is .Some(.Conflict) && pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))?
+                        // Asked again, the user sees what is there now.
+                        assert either_code(claimed, look_at_box()?)?.is_none()
+                    }
                 }
             }
         }
@@ -105,33 +114,36 @@ test "a pairing needs the very enrolment that the user saw, or none if they saw 
 }
 
 test "what else happens while the user is asked stops the pairing only if it concerns that device or cannot be read" {
-    for enrolled in [false, true] {
-        for (what, want) in [
-            (Meanwhile.Neighbours, Option<Code>.None), (.Unrelated, .None), (.PeerDamaged, .Some(.Damaged)),
-            (.BoxPeerDamaged, .Some(.Damaged)), (.OtherPairingDamaged, .Some(.Damaged)), (.PeerOtherId, .Some(.Conflict)),
-            (.PeerSameId, .Some(.Conflict)), (.OtherAllowed, .Some(.Conflict)), (.PairingRepaired, .Some(.Conflict)),
-            (.PairingSameId, .Some(.Conflict)), (.PairingSameKey, .Some(.Conflict)), (.PairingKeyIsOurs, .Some(.Conflict)),
-            (.ItemSaved, .Some(.Conflict)), (.ItemSettled, .Some(.Conflict)), (.ItemSwapped, .Some(.Conflict)),
-            (.ReplySaved, .Some(.Conflict)), (.ItemDamaged, .Some(.Damaged)), (.DamagedItemSaved, .Some(.Damaged)),
-        ] {
-            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
-                let alone = provide { std.sys.MemFs } {
+    for claimed in [false, true] {
+        for enrolled in [false, true] {
+            for (what, want) in [
+                (Meanwhile.Neighbours, Option<Code>.None), (.Unrelated, .None), (.PeerDamaged, .Some(.Damaged)),
+                (.BoxPeerDamaged, .Some(.Damaged)), (.OtherPairingDamaged, .Some(.Damaged)), (.PeerOtherId, .Some(.Conflict)),
+                (.PeerSameId, .Some(.Conflict)), (.OtherAllowed, .Some(.Conflict)), (.PairingRepaired, .Some(.Conflict)),
+                (.PairingSameId, .Some(.Conflict)), (.PairingSameKey, .Some(.Conflict)), (.PairingKeyIsOurs, .Some(.Conflict)),
+                (.ItemSaved, .Some(.Conflict)), (.ItemSettled, .Some(.Conflict)), (.ItemSwapped, .Some(.Conflict)),
+                (.ReplySaved, .Some(.Conflict)), (.ItemDamaged, .Some(.Damaged)), (.DamagedItemSaved, .Some(.Damaged)),
+            ] {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+                    let alone = provide { std.sys.MemFs } {
+                        old_desk()?
+                        upgrade_home("/desk")?
+                        std.sys.Fs.make_dir_all("/desk/pairs")?
+                        do_meanwhile(what)?
+                        pairs_now()?
+                    }
                     old_desk()?
                     upgrade_home("/desk")?
                     std.sys.Fs.make_dir_all("/desk/pairs")?
-                    do_meanwhile(what)?
-                    pairs_now()?
-                }
-                old_desk()?
-                upgrade_home("/desk")?
-                std.sys.Fs.make_dir_all("/desk/pairs")?
-                if enrolled { save_peer("/desk", known_as("box", BOX))? }
-                let seen = look_at_box()?
-                assert provide { JustBeforeLock(what) } { as_seen_code(seen)? } == want
-                if want.is_some() {
-                    assert pairs_now()? == alone
-                } else {
-                    assert std.sys.Fs.read_text("/desk/pairs/box.json")? == reviewed_box()
+                    if enrolled { save_peer("/desk", known_as("box", BOX))? }
+                    let seen = look_at_box()?
+                    assert provide { JustBeforeLock(what) } { either_code(claimed, seen)? } == want
+                    assert std.sys.Fs.exists(claims_path("/desk", "box"))? == (claimed && want.is_none())
+                    if want.is_some() {
+                        assert pairs_now()? == alone
+                    } else {
+                        assert std.sys.Fs.read_text("/desk/pairs/box.json")? == reviewed_box()
+                    }
                 }
             }
         }
@@ -139,17 +151,19 @@ test "what else happens while the user is asked stops the pairing only if it con
 }
 
 test "a pairing that was not seen like this is refused before anything is flushed" {
-    // The box is enrolled meanwhile, or another name for it is.
-    for name in ["box", "attic"] {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-            old_desk()?
-            upgrade_home("/desk")?
-            save_receipt("/desk", ITEM, true, "")?
-            let seen = look_at_box()?
-            put_peer(known_as(name, BOX))?
-            put_text("/notes", "")?
-            assert provide { LockWatched } { as_seen_code(seen)? } is .Some(.Conflict)
-            assert std.sys.Fs.read_text("/notes")? == "lock\nunlock\n" && pairs_now()? == ""
+    for claimed in [false, true] {
+        // The box is enrolled meanwhile, or another name for it is.
+        for name in ["box", "attic"] {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                old_desk()?
+                upgrade_home("/desk")?
+                save_receipt("/desk", ITEM, true, "")?
+                let seen = look_at_box()?
+                put_peer(known_as(name, BOX))?
+                put_text("/notes", "")?
+                assert provide { LockWatched } { either_code(claimed, seen)? } is .Some(.Conflict)
+                assert std.sys.Fs.read_text("/notes")? == "lock\nunlock\n" && pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))?
+            }
         }
     }
 }
@@ -168,98 +182,109 @@ priv fn other_folders() -> Vec<(str, Code)> {
 }
 
 test "a pairing is not saved in a folder that became another one, whatever else that would stop" {
-    for before_call in [true, false] {
-        for (text, want) in other_folders() {
-            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-                old_desk()?
-                assert look_code()? is .Some(.NotAllowed)
-                upgrade_home("/desk")?
-                save_receipt("/desk", ITEM, true, "")?
-                let seen = look_at_box()?
-                assert seen.mine.id == DESK && seen.mine.v == PAIRED_LAYOUT
-                put_text("/notes", "")?
-                let code = if before_call {
-                    put_text("/desk/device.json", text)?
-                    provide { LockWatched } { as_seen_code(seen)? }
-                } else {
-                    provide { WrittenBeforeLock("/desk/device.json", text.clone()), LockWatched } { as_seen_code(seen)? }
+    for claimed in [false, true] {
+        for before_call in [true, false] {
+            for (text, want) in other_folders() {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    old_desk()?
+                    assert look_code()? is .Some(.NotAllowed)
+                    upgrade_home("/desk")?
+                    save_receipt("/desk", ITEM, true, "")?
+                    let seen = look_at_box()?
+                    assert seen.mine.id == DESK && seen.mine.v == PAIRED_LAYOUT
+                    put_text("/notes", "")?
+                    let code = if before_call {
+                        put_text("/desk/device.json", text)?
+                        provide { LockWatched } { either_code(claimed, seen)? }
+                    } else {
+                        provide { WrittenBeforeLock("/desk/device.json", text.clone()), LockWatched } { either_code(claimed, seen)? }
+                    }
+                    assert code is .Some(got) && got == want
+                    assert std.sys.Fs.read_text("/notes")? == if before_call { "" } else { "lock\nunlock\n" }
+                    assert pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))?
                 }
-                assert code is .Some(got) && got == want
-                assert std.sys.Fs.read_text("/notes")? == if before_call { "" } else { "lock\nunlock\n" }
-                assert pairs_now()? == ""
             }
         }
     }
 }
 
 test "a folder that is gone or from a later version, and a card that was not confirmed, fail as for any pairing" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        old_desk()?
-        upgrade_home("/desk")?
-        let seen = look_at_box()?
-        let good = std.sys.Fs.read_text("/desk/device.json")?
-        for text in ["", std.json.encode(Device { v: PAIRED_LAYOUT + 1, ..seen.mine.clone() })] {
-            put_or_remove("/desk/device.json", text)?
-            let code = as_seen_code(seen)?
-            assert code.is_some() && code == new_code("box", [ITEM])? && code != .Some(.Conflict)
+    for claimed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            old_desk()?
+            upgrade_home("/desk")?
+            let seen = look_at_box()?
+            let good = std.sys.Fs.read_text("/desk/device.json")?
+            for text in ["", std.json.encode(Device { v: PAIRED_LAYOUT + 1, ..seen.mine.clone() })] {
+                put_or_remove("/desk/device.json", text)?
+                let code = either_code(claimed, seen)?
+                assert code.is_some() && code == new_code("box", [ITEM])? && code != .Some(.Conflict)
+            }
+            put_text("/desk/device.json", good)?
+            let other = card_of(BOX, OTHER_KEY)
+            let refused = try {
+                let words: Option<ClaimWords> = if claimed { .Some(words_of("linux", "server", "files")) } else { .None }
+                let _ = save_as_seen_claimed("/desk", identity_of(OWN_KEY), other, agree("box", box_card()), seen, words)?
+                false
+            } catch {
+                Problem { code, .. } => code == .NotAllowed
+                _ => ?
+            }
+            assert refused && pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))?
         }
-        put_text("/desk/device.json", good)?
-        let other = card_of(BOX, OTHER_KEY)
-        let refused = try {
-            save_as_seen("/desk", identity_of(OWN_KEY), other, agree("box", box_card()), seen)?
-            false
-        } catch {
-            Problem { code, .. } => code == .NotAllowed
-            _ => ?
-        }
-        assert refused && pairs_now()? == ""
     }
 }
 
 test "a pairing needs the whole records of the held items as the user saw them, not only their IDs" {
-    let was = parse_item(SENT_TEXT)?
-    for now in [
-        Item { name: "other.txt", ..was.clone() }, Item { size: was.size + 1, ..was.clone() },
-        Item { sha256: parse_item(REPLY_TEXT)?.sha256.clone(), ..was.clone() }, Item { from: REPLY, ..was.clone() },
-        Item { from_name: "other", ..was.clone() }, Item { to_name: "other", ..was.clone() },
-        Item { created: "2026-12-01T00:00:00Z", ..was.clone() }, Item { expires: "2027-01-31T00:00:00Z", ..was.clone() },
-        Item { reply_to: .Some(REPLY), ..was.clone() },
-    ] {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
-            old_desk()?
-            upgrade_home("/desk")?
-            save_receipt("/desk", keep_reply()?, true, "")?
-            let seen = look_at_box()?
-            assert seen.held.len() == 1 && std.json.encode(seen.held[0]) == std.json.encode(was)
-            put_text("/notes", "")?
-            let changed = std.json.encode(now)
-            let code = provide { WrittenBeforeLock("/desk/out/$ITEM/item.json", changed.clone()), LockWatched } { as_seen_code(seen)? }
-            // Refused after a single look, and before the receipt of the reply is flushed.
-            assert code is .Some(.Conflict) && std.sys.Fs.read_text("/notes")? == "lock\nreview\nunlock\n"
-            assert pairs_now()? == "" && std.sys.Fs.read_text("/desk/out/$ITEM/item.json")? == changed
-            // The calls that take IDs still compare only those.
-            assert new_code("box", [ITEM])?.is_none() && reviewed_code("box", [ITEM])?.is_none()
+    for claimed in [false, true] {
+        let was = parse_item(SENT_TEXT)?
+        for now in [
+            Item { name: "other.txt", ..was.clone() }, Item { size: was.size + 1, ..was.clone() },
+            Item { sha256: parse_item(REPLY_TEXT)?.sha256.clone(), ..was.clone() }, Item { from: REPLY, ..was.clone() },
+            Item { from_name: "other", ..was.clone() }, Item { to_name: "other", ..was.clone() },
+            Item { created: "2026-12-01T00:00:00Z", ..was.clone() }, Item { expires: "2027-01-31T00:00:00Z", ..was.clone() },
+            Item { reply_to: .Some(REPLY), ..was.clone() },
+        ] {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+                old_desk()?
+                upgrade_home("/desk")?
+                save_receipt("/desk", keep_reply()?, true, "")?
+                let seen = look_at_box()?
+                assert seen.held.len() == 1 && std.json.encode(seen.held[0]) == std.json.encode(was)
+                put_text("/notes", "")?
+                let changed = std.json.encode(now)
+                let code = provide { WrittenBeforeLock("/desk/out/$ITEM/item.json", changed.clone()), LockWatched } { either_code(claimed, seen)? }
+                // Refused after a single look, and before the receipt of the reply is flushed.
+                assert code is .Some(.Conflict) && std.sys.Fs.read_text("/notes")? == "lock\nreview\nunlock\n"
+                assert pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))?
+                assert std.sys.Fs.read_text("/desk/out/$ITEM/item.json")? == changed
+                // The calls that take IDs still compare only those.
+                assert new_code("box", [ITEM])?.is_none() && reviewed_code("box", [ITEM])?.is_none()
+            }
         }
     }
 }
 
 test "the order of the held items does not matter, and one that is there twice stands for no other" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
-        old_desk()?
-        upgrade_home("/desk")?
-        let _ = keep_reply()?
-        let seen = look_at_box()?
-        assert seen.held.len() == 2
-        let (a, b) = (seen.held[0].clone(), seen.held[1].clone())
-        let wrong: Vec<Vec<Item>> = [
-            [], [a.clone()], [a.clone(), a.clone()], [b.clone(), b.clone()], [a.clone(), b.clone(), b.clone()],
-            [a.clone(), Item { name: "other.txt", ..b.clone() }], [a.clone(), Item { id: REPLY, ..b.clone() }],
-            [a.clone(), b.clone(), Item { name: "other.txt", ..b.clone() }],
-        ]
-        for held in wrong {
-            assert as_seen_code(BeforePairing { held: held.clone(), ..seen.clone() })? is .Some(.Conflict)
+    for claimed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            old_desk()?
+            upgrade_home("/desk")?
+            let _ = keep_reply()?
+            let seen = look_at_box()?
+            assert seen.held.len() == 2
+            let (a, b) = (seen.held[0].clone(), seen.held[1].clone())
+            let wrong: Vec<Vec<Item>> = [
+                [], [a.clone()], [a.clone(), a.clone()], [b.clone(), b.clone()], [a.clone(), b.clone(), b.clone()],
+                [a.clone(), Item { name: "other.txt", ..b.clone() }], [a.clone(), Item { id: REPLY, ..b.clone() }],
+                [a.clone(), b.clone(), Item { name: "other.txt", ..b.clone() }],
+            ]
+            for held in wrong {
+                assert either_code(claimed, BeforePairing { held: held.clone(), ..seen.clone() })? is .Some(.Conflict)
+            }
+            assert pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))? && either_code(claimed, BeforePairing { held: [b, a], ..seen })?.is_none()
+            assert std.sys.Fs.exists(claims_path("/desk", "box"))? == claimed
         }
-        assert pairs_now()? == "" && as_seen_code(BeforePairing { held: [b, a], ..seen })?.is_none()
     }
 }
 

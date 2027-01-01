@@ -4,7 +4,8 @@ namespace hako
 
 pub enum PresenceEvent {
     /// The device is new to the subscriber, or was enrolled, paired or allowed something else, or what is known about
-    /// reaching it changed. That it was seen again is not told.
+    /// reaching it changed, or only `KnownDevice.claims` did. So this alone is no sign that it may do anything else now.
+    /// That it was seen again is not told.
     Changed { device: WatchedDevice }
     /// It is neither enrolled nor paired any more under this name and ID, as far as every record with that name tells.
     /// If another device has the name now, this comes before that one is told.
@@ -61,8 +62,11 @@ pub fn PresenceWatch.new(home: str, mine: Option<Identity>) -> PresenceWatch {
 ///
 /// A state that came and went between two calls is not told, and the latest one always is. A record that cannot be read, or
 /// a folder of records that cannot be listed, is no removal. Until that works again the device has a `RouteState` for that
-/// way with nothing known, and `device` has no such record: no key, place or permission from before is kept. After a failure
-/// nothing is forgotten, so ask again.
+/// way with nothing known, and `device` has no such record: no key, place, permission or `claims` from before is kept. If
+/// only what a device said about itself cannot be read for a moment, the device is `Changed` without `claims`, and
+/// `Changed` again once it can. The same goes for a record that only the second look finds, if it contradicts the pairing:
+/// then `claims` is `.None` at once, and `clashes` and `standing` say so from the next call on. After a failure nothing is
+/// forgotten, so ask again.
 pub fn PresenceWatch.poll(mut w: PresenceWatch) -> Vec<PresenceEvent>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     let missed: Vec<RecordName> = []
@@ -101,6 +105,7 @@ pub fn PresenceWatch.poll(mut w: PresenceWatch) -> Vec<PresenceEvent>
         known[i].device.may_send = false
         known[i].device.may_collect = false
     }
+    drop_doubtful_claims(mut known, back)
     for d in known { if !w.told.any({ old => is_same_device(d, old) && is_no_news(d, old) }) { events.push(.Changed(d.clone())) } }
     w.told = known
     w.had_pairings = had
@@ -134,12 +139,48 @@ priv fn has_record_of(now: DeviceStates, name: str, paired: bool) -> bool {
     now.known.any { d => d.device.name == name && (if paired { d.device.paired.is_some() } else { d.device.enrolled.is_some() }) }
 }
 
-/// A record that the scan did not find, and that was there a moment later. Only the next `poll` reads all of it.
+/// A record that the scan did not find, and that was there a moment later. Only the next `poll` tells what it says.
 priv struct FoundAgain {
-    name: str
     paired: bool
-    /// The device that it is for.
-    id: str
+    /// The device that it is for, with no more than what can make a conflict: name, ID and the pairing if it is one.
+    device: KnownDevice
+}
+
+/// Drops what a device said about itself if a record in `back` contradicts its pairing, because then nobody can tell who
+/// said it. Decides nothing else. Each device is compared only with those that share something with it, so a folder that
+/// was away for a moment does not make this slow.
+priv fn drop_doubtful_claims(mut known: Vec<WatchedDevice>, back: [FoundAgain]) {
+    if back.is_empty() { return }
+    let found: std.Map<str, Vec<KnownDevice>> = std.Map.new()
+    for f in back {
+        for mark in marks_of(f.device, false) {
+            let same = found.remove(mark) ?? []
+            same.push(f.device.clone())
+            found.insert(mark.clone(), same)
+        }
+    }
+    for i in 0..known.len() {
+        let d = known[i].device.clone()
+        if d.claims.is_none() { continue }
+        for mark in marks_of(d, true) {
+            if found.get_view(mark) is .Some(others) && others.any({ o => contradicts(o, d) }) { known[i].device.claims = .None }
+        }
+    }
+}
+
+/// What two devices have in common if one contradicts the other, see `contradicts`. With `other` as the other one has it:
+/// its key for this one's own key, and the other way round.
+priv fn marks_of(d: KnownDevice, other: bool) -> Vec<str> {
+    let out: Vec<str> = ["name ${std.text.ascii_lower_str(d.name)}", "id ${d.id}"]
+    if d.paired is .Some(p) {
+        let (its, ours) = ("${p.identity.transport} ${p.identity.key}", "${p.mine.transport} ${p.mine.key}")
+        out.push("key $its")
+        if can_meet(p) {
+            out.push("its ${if other { ours } else { its }}")
+            out.push("ours ${if other { its } else { ours }}")
+        }
+    }
+    out
 }
 
 /// Looks once more for each record in `missed`, unless the scan did read it or says why it could not. Between listing
@@ -181,13 +222,17 @@ priv fn look_again(home: str, had: bool, missed: [RecordName], mut now: DeviceSt
 
 priv fn read_again(home: str, name: str, paired: bool, mut now: DeviceStates, mut back: Vec<FoundAgain>) needs { std.sys.Fs } {
     let reason = try {
-        let id: Option<str> = if paired {
-            if read_pairing(home, name)? is .Some(p) { .Some(p.id.clone()) } else { .None }
-        } else {
-            if read_peer(home, name)? is .Some(p) { .Some(p.id.clone()) } else { .None }
+        let id: Option<str> = .None
+        let pairing: Option<Pairing> = .None
+        if paired {
+            pairing = read_pairing(home, name)?
+            if pairing is .Some(p) { id = .Some(p.id.clone()) }
+        } else if read_peer(home, name)? is .Some(p) {
+            id = .Some(p.id.clone())
         }
         if id is .Some(found) {
-            back.push(FoundAgain { name: name.clone(), paired, id: found })
+            let device = KnownDevice { name: name.clone(), id: found, enrolled: .None, paired: pairing, may_send: false, may_collect: false }
+            back.push(FoundAgain { paired, device })
             return
         }
         storage_reason(.NotFound)
@@ -207,7 +252,7 @@ priv fn has_trouble(now: DeviceStates, name: str, paired: bool) -> bool {
 
 /// Whether a record that was not read may be for this very device.
 priv fn may_be_its(d: WatchedDevice, paired: bool, now: DeviceStates, back: [FoundAgain]) -> bool {
-    has_trouble(now, d.device.name, paired) || back.any { f => f.paired == paired && f.name == d.device.name && f.id == d.device.id }
+    has_trouble(now, d.device.name, paired) || back.any { f => f.paired == paired && f.device.name == d.device.name && f.device.id == d.device.id }
 }
 
 /// Whether what this device may do with `d` depends on a record that was not read. An enrolment forbids by its name, so
@@ -216,7 +261,7 @@ priv fn has_unknown_rights(d: WatchedDevice, now: DeviceStates, back: [FoundAgai
     let is_pairing_unsure = d.device.paired.is_none() && may_be_its(d, true, now, back)
     // It decides alone, unless nobody can be reached that way. Then a pairing may still allow something.
     if d.device.enrolled.is_some() { return d.device.reach is .Invalid { .. } && is_pairing_unsure }
-    is_pairing_unsure || has_trouble(now, d.device.name, false) || back.any { f => !f.paired && f.name == d.device.name }
+    is_pairing_unsure || has_trouble(now, d.device.name, false) || back.any { f => !f.paired && f.device.name == d.device.name }
 }
 
 priv fn is_no_news(a: WatchedDevice, b: WatchedDevice) -> bool {
@@ -229,6 +274,11 @@ priv fn is_no_news(a: WatchedDevice, b: WatchedDevice) -> bool {
 /// answers.
 priv fn live_of(r: Option<RouteState>) -> Option<(Liveness, bool)> { if r is .Some(s) { .Some((s.live, s.last_seen.is_some())) } else { .None } }
 
+priv fn is_same_claims(a: Claims, b: Claims) -> bool {
+    a.at.ns == b.at.ns && a.platform == b.platform && a.kind == b.kind && a.files == b.files && a.replies == b.replies
+        && a.more == b.more
+}
+
 /// Whether both were read from the same records.
 priv fn has_same_records(a: KnownDevice, b: KnownDevice) -> bool {
     let peers = if a.enrolled is .Some(p) && b.enrolled is .Some(q) { std.json.encode(p) == std.json.encode(q) } else {
@@ -237,5 +287,7 @@ priv fn has_same_records(a: KnownDevice, b: KnownDevice) -> bool {
     let pairs = if a.paired is .Some(p) && b.paired is .Some(q) { std.json.encode(p) == std.json.encode(q) } else {
         a.paired.is_none() && b.paired.is_none()
     }
-    peers && pairs
+    // They are saved right after the pairing, so a subscriber can see that alone first.
+    let claims = if a.claims is .Some(c) && b.claims is .Some(d) { is_same_claims(c, d) } else { a.claims.is_none() && b.claims.is_none() }
+    peers && pairs && claims
 }

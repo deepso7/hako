@@ -84,6 +84,15 @@ pub struct KnownDevice {
     /// The same for collecting replies. The other device still decides what it hands over.
     pub may_collect: bool
     pub clashes: Vec<Clash> = []
+    /// What it said about itself when it was paired. **Not proved,** so show it only as its own words. `.None` if nothing
+    /// was kept for exactly this pairing, or if there are `clashes`, because then nobody can tell who said it. An enrolment
+    /// or another pairing that cannot be read can hide such a clash, and so can a folder of records that cannot be listed
+    /// or is missing. This is still shown then, if this pairing itself can be read. So look at `unusable` and `unlisted`.
+    ///
+    /// Both can be empty and a clash hidden all the same: a record that is changed, replaced or removed while the records
+    /// are read can be missed, and nothing says so. `PresenceWatch` looks once more for some of these, and leaves this out
+    /// if it finds a clash then, but it can miss one too. The device said this itself, so never allow anything because of it.
+    pub claims: Option<Claims> = .None
 }
 
 /// A record that cannot be read or does not count, so not even its device is known.
@@ -167,10 +176,13 @@ priv fn scan_devices(home: str, mine: Option<Identity>, mut missed: Vec<RecordNa
             []
         }
     }
+    // Of the very records that are shown. What a device said counts for no other one.
+    let stamps: std.Map<str, Option<Stamp>> = std.Map.new()
     for name in paired {
         let reason = try {
             if out.mine.v != PAIRED_LAYOUT { fail Problem { text: "this folder has not been upgraded for pairing" } }
-            if read_pairing(home, name)? is .Some(p) {
+            if read_stamped_pairing(home, name)? is .Some((p, stamp)) {
+                stamps.insert(name.clone(), stamp)
                 add_pairing(mut out, p, barred)
             } else {
                 missed.push(RecordName { name: name.clone(), paired: true, was_listed: true })
@@ -186,6 +198,11 @@ priv fn scan_devices(home: str, mine: Option<Identity>, mut missed: Vec<RecordNa
     out.unusable.sort_by { a, b => a.name.cmp(b.name) }
     find_clashes(mut out)
     judge_ways(mut out.known, mine)
+    for i in 0..out.known.len() {
+        if out.known[i].paired is .Some(p) && out.known[i].clashes.is_empty() {
+            out.known[i].claims = claims_of(home, p, stamps.lookup_str(p.name) ?? .None)
+        }
+    }
     out
 }
 
@@ -232,6 +249,13 @@ priv fn find_clashes(mut all: Devices) {
         if d.paired is .Some(p) && !can_meet(p) { clashes.push(.Ends) }
         all.known[i].clashes = clashes
     }
+}
+
+/// Whether `a` and `b`, read from the same folder, would be marked for each other as `find_clashes` does. One name and ID
+/// are one device.
+priv fn contradicts(a: KnownDevice, b: KnownDevice) -> bool {
+    if a.name == b.name && a.id == b.id { return false }
+    std.text.eq_ignore_ascii_case(a.name, b.name) || a.id == b.id || has_same_key(a, b) || has_mixed_roles(a, b)
 }
 
 priv fn can_meet(p: Pairing) -> bool {
