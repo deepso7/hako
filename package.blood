@@ -5,4 +5,5 @@ Package {
     src: "src"
     deps: [Dep { name: "hako", caps: [.Fs, .Process, .Clock, .Random] }]
     caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Random]
+    test_caps: [.Net]
 }

@@ -16,7 +16,10 @@ pub enum Hako {
         name: str
     }
     /// Lists this device and those it knows, with what is allowed and whether they answer. Contacts nobody
-    Devices
+    Devices {
+        /// Go on, and tell what changes until you stop it
+        watch: bool
+    }
     /// Enrols or removes another machine
     Peer { action: PeerCommand }
     /// Saves a copy of a file and delivers it
@@ -69,7 +72,8 @@ pub enum PeerCommand {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+pub fn main() -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll } {
     std.sys.Process.ignore_sigpipe()
     provide { Report.Print } {
         cli.run<Hako> { command =>
@@ -98,7 +102,7 @@ priv fn home_path() -> str needs { std.sys.Env } fails { Problem } {
 }
 
 priv fn run(command: Hako) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, Report }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Poll, Report }
     fails { std.sys.IoError, Problem } {
     let home = home_path()?
     match command {
@@ -109,7 +113,7 @@ priv fn run(command: Hako) -> u8
             say("ID ${device.id}")
             0
         }
-        .Devices => devices(home)?,
+        .Devices(watch) => if watch { watch_devices(home)? } else { devices(home)? },
         .Peer(.Add { name, local, ssh, remote_dir, allow }) => peer_add(home, name, local, ssh, remote_dir, allow)?,
         .Peer(.Remove(name)) => {
             let _ = open_home(home)?

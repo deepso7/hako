@@ -152,3 +152,653 @@ test "a device is known to answer while a program keeps contact, and only its da
         }?
     }
 }
+
+/// Adds what the command says to `said`, until that has `what`. Answers false if it takes too long.
+priv fn hears(mut c: std.sys.IoChild, mut said: std.bytes.Bytes, what: str) -> bool needs { std.sys.Clock } {
+    let since = std.sys.Clock.now()
+    while std.sys.Clock.now() - since < 20_000_000_000 {
+        if std.text.from_utf8_lossy(said.view_of()).contains(what) { return true }
+        let n = try { c.read_stdout_within(mut said, 500_000_000)? } catch { std.sys.IoError { .. } => 1 }
+        if n == 0 { return false }
+    }
+    false
+}
+
+test "watching tells each change once" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let c = std.sys.spawn_io(hako_command(home, ["devices", "--watch"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let said = std.bytes.Bytes.new()
+            assert hears(mut c, mut said, "; presence unknown\n  this device may send files and collect replies\n")
+            {
+                let k = open_keeper(home, .None, 30, 600)
+                defer close_keeper(move k)
+                assert keeper_trouble(k).is_none()
+                for _ in 0..3 { assert run_hako(home, ["sync"], "")?.code == 0 }
+                assert hears(mut c, mut said, "; last reached ")
+            }
+            // Its evidence goes with it, and the date stays.
+            assert hears(mut c, mut said, "; presence unknown; last seen 20")
+            assert run_hako(home, ["peer", "remove", "box"], "")?.code == 0
+            assert hears(mut c, mut said, "  removed\n")
+            let text = std.text.from_utf8_lossy(said.view_of())
+            assert text.starts_with("desk  ID ") && text.split("; last reached ").len() == 2 && text.split("  removed\n").len() == 2
+        }?
+    }
+}
+
+/// Watches with its output going to `reader`, after `wait`. Answers the exit code, and then what it complained about.
+priv fn watched_by(root: str, wait: str, reader: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let cmd = std.sys.command("sh")
+    let script = "{ $wait; \"$$0\" devices --watch 2>\"$$1/err\"; echo $$? >\"$$1/code\"; } | $reader"
+    for a in ["-c", script, program(), root.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["HAKO_HOME=$root/desk", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"])
+    std.sys.timeout(mut cmd, 20_000_000_000)
+    let _ = std.sys.Process.run(cmd)?
+    "${std.sys.Fs.read_text("$root/code")?.trim()}${std.sys.Fs.read_text("$root/err")?}"
+}
+
+test "the other end of a socket still reads when it will send nothing more" {
+    provide { std.sys.Host } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let ours = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+        defer std.sys.Net.close_quiet(move ours)
+        let theirs = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move theirs)
+        assert has_reader(ours.borrow().raw_fd())
+        // As Bun does right away with the output of a program that it starts.
+        std.sys.Net.shutdown_write(theirs)?
+        // The end is here before the looks, which would show nothing without it.
+        let end = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_some(ours, mut end)? == 0
+        for _ in 0..100 { assert has_reader(ours.borrow().raw_fd()) }
+        std.sys.Fs.write_all(ours, b"still read")?
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_some(theirs, mut got)? == 10 && has_reader(ours.borrow().raw_fd())
+    }
+}
+
+test "watching ends well when its reader goes, whenever that is, and not when its output fails" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            for _ in 0..5 {
+                // Gone before it starts, and gone at the first line.
+                assert watched_by(root, "sleep 0.05", ":")? == "0"
+                assert watched_by(root, ":", "head -n 1")? == "0"
+            }
+            // Nothing changes, so no write tells that the reader is gone.
+            assert watched_by(root, ":", "{ head -n 3; sleep 0.2; }")? == "0"
+            if std.sys.Fs.exists("/dev/full")? {
+                let full = std.sys.command("sh")
+                for a in ["-c", "\"$$0\" devices --watch >/dev/full", program()] { std.sys.arg(mut full, a) }
+                full.env = .Some(["HAKO_HOME=$root/desk"])
+                std.sys.timeout(mut full, 20_000_000_000)
+                let failed = try {
+                    let _ = std.sys.Process.run(full)?
+                    ""
+                } catch {
+                    std.sys.Nonzero { output } => std.text.from_utf8_lossy(output.stderr)
+                    _ => ?
+                }
+                assert failed.starts_with("hako: ") && failed.lines().len() == 1
+            }
+        }?
+    }
+}
+
+/// Saves a pairing of the box at `root`, as a program with a transport of its own would.
+priv fn put_pairing_file(root: str, id: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let home = "$root/desk"
+    std.sys.Fs.write("$home/device.json", std.bytes.of_str(std.json.encode(Device { v: PAIRED_LAYOUT, ..open_home(home)? })))?
+    std.sys.Fs.make_dir_all("$home/pairs")?
+    let p = Pairing {
+        v: LAYOUT, name: "box", id: id.clone(), accept: true, collect: true,
+        identity: Identity { transport: "example.link", key: key.clone() }, mine: Identity { transport: "example.link", key: "KeyOfDesk" },
+    }
+    std.sys.Fs.write("$home/pairs/box.json", std.bytes.of_str(std.json.encode(p)))?
+}
+
+/// The rest of what is said until `what`, or "" if that takes too long.
+priv fn next_words(mut c: std.sys.IoChild, what: str) -> str needs { std.sys.Clock } {
+    let said = std.bytes.Bytes.new()
+    if hears(mut c, mut said, what) { std.text.from_utf8_lossy(said.view_of()) } else { "" }
+}
+
+test "watching tells which way to a device cannot be read, and never that it was removed or what it may do then" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let (home, id) = ("$root/desk", open_home("$root/box")?.id)
+            put_pairing_file(root, id, "KeyOfBox")?
+            let c = std.sys.spawn_io(hako_command(home, ["devices", "--watch"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            assert next_words(mut c, "files and collect replies here\n").contains("KeyOfBox")
+
+            std.sys.Fs.rename("$home/pairs", "$home/away")?
+            let unpaired = next_words(mut c, "  its pairing cannot be read now; presence unknown\n")
+            // What the enrolment allows is as sure as before.
+            assert unpaired.contains("  this device may only send files\n") && !unpaired.contains("KeyOf") && !unpaired.contains("removed")
+            let err = std.bytes.Bytes.new()
+            assert c.read_stderr_within(mut err, 20_000_000_000)? > 0
+            assert std.text.from_utf8_lossy(err.view_of()).starts_with("hako: cannot list the pairings, so devices may be missing: ")
+            std.sys.Fs.rename("$home/away", "$home/pairs")?
+            assert next_words(mut c, "files and collect replies here\n").contains("KeyOfBox")
+
+            std.sys.Fs.rename("$home/peers", "$home/away")?
+            let unenrolled = next_words(mut c, "  what this device may do is not known\n")
+            assert unenrolled.contains("  its enrolment cannot be read now; presence unknown\n")
+            assert unenrolled.contains("KeyOfBox") && !unenrolled.contains("it is, this device may") && !unenrolled.contains("removed")
+            std.sys.Fs.rename("$home/away", "$home/peers")?
+            assert next_words(mut c, "files and collect replies here\n").contains("  this device may only send files\n")
+
+            // One that starts now never saw the enrolment. It cannot tell either.
+            std.sys.Fs.rename("$home/peers", "$home/away")?
+            let late = std.sys.spawn_io(hako_command(home, ["devices", "--watch"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move late)
+            let first = next_words(mut late, "  what this device may do is not known\n")
+            assert first.contains("KeyOfBox") && !first.contains("it is, this device may") && !first.contains("its enrolment")
+            // It looks once a second, so it could miss this if it were over sooner.
+            assert next_words(mut c, "  what this device may do is not known\n") != ""
+            // The list by itself says what a program would do now.
+            assert run_hako(home, ["devices"], "")?.out.contains("  if it is, this device may send files and collect replies\n")
+            std.sys.Fs.rename("$home/away", "$home/peers")?
+            assert next_words(mut late, "files and collect replies here\n").contains("  this device may only send files\n")
+            assert next_words(mut c, "files and collect replies here\n").contains("  this device may only send files\n")
+
+            // Another device has the name after the pairings and enrolments were away.
+            for dir in ["pairs", "peers"] { std.sys.Fs.rename("$home/$dir", "$home/$dir-away")? }
+            assert next_words(mut c, "  its pairing cannot be read now; presence unknown\n").contains("$id\n")
+            for dir in ["pairs", "peers"] { std.sys.Fs.make_dir_all("$home/$dir")? }
+            put_pairing_file(root, ITEM, "KeyOfOther")?
+            let words = next_words(mut c, "files and collect replies here\n")
+            let parts = words.split("box  ID $id  removed\n")
+            assert parts.len() == 2 && !parts[0].contains("KeyOfOther") && parts[1].contains("box  ID $ITEM\n") && parts[1].contains("KeyOfOther")
+            assert run_hako(home, ["peer", "remove", "box"], "")?.code == 0
+            assert next_words(mut c, "  removed\n").contains("box  ID $ITEM  removed\n")
+        }?
+    }
+}
+
+/// Waits until the system knows that the other side refused what was written to `fd`, or for 10 seconds, and returns each
+/// event until then. Reads nothing and does not ask for the error, as that would take it away. Only changes are told,
+/// because a socket has room for more all the time until then. It is not `has_reader`, so the one cannot hide what is
+/// wrong with the other.
+priv fn events_until_refused(fd: i32) -> Vec<std.sys.PollEvent> needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable).with(.Edge))?
+    let until = std.sys.Clock.now() + 10_000_000_000
+    let (seen, ready): (Vec<std.sys.PollEvent>, Vec<std.sys.PollEvent>) = ([], [])
+    while !is_refused(seen) {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(until - now))?
+        for e in ready { seen.push(e) }
+    }
+    seen
+}
+
+priv fn is_refused(seen: [std.sys.PollEvent]) -> bool { seen.any { e => e.hangup || e.error } }
+
+test "a closed end shows at once on this machine, and over TCP only once something was written" {
+    provide { std.sys.Host } {
+        let (ours, theirs) = std.sys.Unix.pair()?
+        defer std.sys.Fs.close_quiet(move ours)
+        assert has_reader(ours.borrow().raw_fd())
+        std.sys.Fs.close_quiet(move theirs)
+        assert !has_reader(ours.borrow().raw_fd())
+
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let far = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+        defer std.sys.Net.close_quiet(move far)
+        std.sys.Net.close_quiet(move std.sys.Net.accept(door)?)
+        // The end is here, and nothing was refused yet.
+        let none = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_some(far, mut none)? == 0
+        for _ in 0..100 { assert has_reader(far.borrow().raw_fd()) }
+        std.sys.Fs.write_all(far, b"anyone?")?
+        // Another read would not wait for the refusal, because the end is there already.
+        let seen = events_until_refused(far.borrow().raw_fd())?
+        std.test.assert_eq("the system told of the refusal, after $seen", is_refused(seen), true)
+        // One look, right away: what the system knows, this has to say.
+        assert !has_reader(far.borrow().raw_fd())
+    }
+}
+
+// The outputs of a scripted watch, kept in files of a simulated disk. `/log` has what was written, with a "|" before each
+// output and each error line, and `/err` the very bytes of the errors. `/room` is how many bytes find room, `/waited` how
+// many nanoseconds were waited for some, and `/stuck` how many writes a real pipe would have made wait.
+
+priv fn number_in(path: str) -> i64 needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    std.text.parse_i64(text ?? "0") ?? 0
+}
+
+priv fn add_to(path: str, n: i64) needs { std.sys.Fs } {
+    let _saved: Option<()> = try std.sys.Fs.write(path, std.bytes.of_str("${number_in(path) + n}"))
+}
+
+priv fn script_log() -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("/log")
+    text ?? ""
+}
+
+priv fn error_bytes() -> Vec<u8> needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = try std.sys.Fs.read("/err")
+    got ?? []
+}
+
+priv fn log_more(text: str) needs { std.sys.Fs } {
+    let _saved: Option<()> = try std.sys.Fs.write("/log", std.bytes.of_str("${script_log()}|$text"))
+}
+
+/// An error line starts with "!". The reader leaves at the output numbered `leaves`. Each write of an error takes
+/// `cost_ns`.
+layer Script(leaves: i64, code: i32, blocks: bool, cost_ns: i64): std.sys.Stdio
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock.TestControl } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        log_more(std.text.from_utf8_lossy(bytes))
+        add_to("/outputs", 1)
+        if number_in("/outputs") == leaves { fail std.sys.io_of(code, "<stdout>") }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        if blocks { fail std.sys.io(.WouldBlock, "<stderr>") }
+        let size = bytes.len().to_i64()
+        if size > number_in("/room") { add_to("/stuck", 1) }
+        add_to("/room", -size)
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: cost_ns })
+        let all = error_bytes()
+        // The next piece of a line that is not ended yet belongs to it.
+        let is_new = all.is_empty() || all[all.len() - 1] == '\n'
+        for b in bytes { all.push(b) }
+        std.sys.Fs.write("/err", all)?
+        let text = std.text.from_utf8_lossy(bytes)
+        if is_new { log_more("!$text") } else { std.sys.Fs.write("/log", std.bytes.of_str("${script_log()}$text"))? }
+    }
+    ..
+}
+
+/// Says that there is room once at least `least` bytes are free.
+layer Room(least: i64): std.sys.Poll needs { std.sys.Poll, std.sys.Fs, std.sys.Clock.TestControl } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        if number_in("/room") >= least {
+            out.push(std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: false, writable: true, hangup: false, error: false })
+            return 1
+        }
+        add_to("/waited", (timeout_ns ?? 0).to_i64())
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: (timeout_ns ?? 0).to_i64() })
+        0
+    }
+    ..
+}
+
+/// Everything that was written to standard error so far.
+priv fn all_errors() -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(error_bytes()) }
+
+test "a warning is told whole and once however slowly it is read, and no write waits" {
+    // A pipe on Linux, and a named one on macOS.
+    for (piece, least) in [(512u64, 4096i64), (1, 1)] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.SystemStdio } {
+            // Two bytes for each of these, after seven others, so that a piece ends within a character.
+            let long = "x"
+            for _ in 0..600 { long.push("é") }
+            let all: Vec<str> = [long.clone(), "second", "third"]
+            let c = Complaints { piece }
+            provide { Room(least), Script(0, 0, false, 0) } {
+                tell_trouble(mut c, all)
+                // One grace for the whole look, not one for each warning.
+                assert number_in("/waited") == GRACE_NS.to_i64() && c.told.is_empty() && c.line.is_empty() && script_log() == ""
+                add_to("/room", least + 700)
+                tell_trouble(mut c, all)
+                let begun = error_bytes().len()
+                assert begun > 0 && begun < 1208 && c.told.len() == 1 && number_in("/stuck") == 0
+                // A line that was begun is ended, although it is not so any more. One that never was is not told late.
+                add_to("/room", 100_000)
+                tell_trouble(mut c, ["third"])
+                assert all_errors() == "hako: $long\nhako: third\n" && c.told.len() == 1 && c.told.contains("third")
+                tell_trouble(mut c, ["third"])
+                assert all_errors() == "hako: $long\nhako: third\n"
+                // It came back.
+                tell_trouble(mut c, [])
+                tell_trouble(mut c, ["third"])
+                assert all_errors() == "hako: $long\nhako: third\nhako: third\n"
+            }
+            provide { Room(least), Script(0, 0, true, 0) } {
+                tell_trouble(mut c, ["fourth"])
+                assert c.done == 0 && std.text.from_utf8_lossy(c.line) == "hako: fourth\n"
+            }
+            provide { Room(least), Script(0, 0, false, 0) } {
+                tell_trouble(mut c, ["fourth"])
+                assert all_errors().ends_with("hako: third\nhako: fourth\n") && c.done == c.line.len() && number_in("/stuck") == 0
+            }
+        }
+    }
+}
+
+test "a warning goes on at the very byte where there was no more room, also within a character" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let c = Complaints { piece: 1 }
+        let want = std.bytes.of_str("hako: é漢🙂 z\nhako: ü\n")
+        provide { Room(1), Script(0, 0, false, 0) } {
+            for i in 0..want.len() {
+                add_to("/room", 1)
+                tell_trouble(mut c, ["é漢🙂 z", "ü"])
+                assert error_bytes() == want[0..i + 1].to_vec() && number_in("/stuck") == 0
+            }
+            add_to("/room", 100)
+            tell_trouble(mut c, ["é漢🙂 z", "ü"])
+            assert error_bytes() == want
+        }
+    }
+}
+
+test "many warnings take no look for longer than its grace, however fast they are read, and all are told in the end" {
+    for piece in [512u64, 1] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.SystemStdio } {
+            let all: Vec<str> = []
+            for i in 0..300 { all.push("trouble $i") }
+            let c = Complaints { piece }
+            add_to("/room", 1_000_000)
+            // Each write takes a millisecond.
+            let cost: i64 = 1_000_000
+            provide { Room(1), Script(0, 0, false, cost) } {
+                let looks: u64 = 0
+                while c.told.len() < all.len() || c.done < c.line.len() {
+                    let (since, before) = (std.sys.Clock.now(), error_bytes().len())
+                    tell_trouble(mut c, all)
+                    assert error_bytes().len() > before && std.sys.Clock.now() - since <= GRACE_NS + cost.to_u64()
+                    looks += 1
+                    assert looks < 100
+                }
+                let want = std.text.join(["hako: $line\n" for line in all], "")
+                assert looks > 1 && all_errors() == want
+            }
+        }
+    }
+}
+
+test "writing and waiting for room share the grace of one look" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let c = Complaints { piece: 1 }
+        add_to("/room", 1)
+        let since = std.sys.Clock.now()
+        provide { Room(1), Script(0, 0, false, 60_000_000) } { tell_trouble(mut c, ["trouble"]) }
+        assert error_bytes().len() == 1 && std.sys.Clock.now() - since == GRACE_NS && number_in("/waited") == 40_000_000
+    }
+}
+
+test "only what surely has room for more is written to in longer pieces" {
+    let st = std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 1, mode: 4480, dev: 0 }
+    assert piece_for(true, .None) == LONG_PIECE && piece_for(false, .None) == 1
+    for (mode, dev, kind, piece) in [
+        // An unnamed pipe, a named one, a socket, a terminal and a file.
+        (4480u16, 0u64, std.sys.FileKind.Other, LONG_PIECE), (4480, 9, .Other, 1), (49536, 0, .Other, 1), (8592, 9, .Other, 1),
+        (33152, 9, .File, LONG_PIECE),
+    ] {
+        assert piece_for(false, .Some(std.sys.Stat { mode, dev, kind, ..st })) == piece && piece_for(true, .Some(st)) == LONG_PIECE
+    }
+}
+
+test "looking at standard error leaves it open" {
+    provide { std.sys.Host } {
+        for _ in 0..3 { assert error_piece() > 0 }
+        std.sys.Stdio.write_err_bytes(b"")?
+        let fd = std.os.from_raw(2)
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+        let _ = std.os.into_raw(move fd)
+        assert st.is_some()
+    }
+}
+
+/// What changes in `/home` each time that a scripted watch sleeps: one of `steps`, which has a space between any two.
+layer Changes(steps: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    let at: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn sleep(d: std.time.Duration) {
+        log_more("~")
+        let all = steps.split(" ")
+        let now = at.fetch_add(1, .Relaxed)
+        let step = if now < all.len() { all[now].clone() } else { "" }
+        let _done: Option<()> = try {
+            match step {
+                "away" => std.sys.Fs.rename("/home/peers", "/home/away")?,
+                "back" => std.sys.Fs.rename("/home/away", "/home/peers")?,
+                "damage" => std.sys.Fs.write("/home/device.json", b"{")?,
+                "lose" => std.sys.Fs.remove("/home/device.json")?,
+                "mend" => std.sys.Fs.write("/home/device.json", std.sys.Fs.read("/good.json")?)?,
+                _ => {}
+            }
+        }
+    }
+    ..
+}
+
+/// Each line that a watch tells while `steps` happen, and how it ended.
+priv fn scripted(steps: str, leaves: i64, code: i32) -> (Vec<str>, str)
+    needs { std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Clock.TestControl } {
+    for path in ["/log", "/outputs", "/err"] { let _gone: Option<()> = try std.sys.Fs.remove(path) }
+    add_to("/room", 1_000_000)
+    let end = provide { Changes(steps), Room(4096), Script(leaves, code, false, 0) } {
+        try { "${watch_devices("/home")?}" } catch {
+            Problem { text, .. } => text
+            std.sys.IoError { kind, .. } => kind.message()
+        }
+    }
+    let said: Vec<str> = []
+    for part in script_log().split("|") {
+        for line in part.lines() { if !line.is_empty() && line != "~" && !line.starts_with("  ") { said.push(line.split("  ID ")[0].clone()) } }
+    }
+    (said, end)
+}
+
+test "watching tells trouble with the look that found it, again if it comes back, and not once it is over" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let _ = init_home("/home", "desk")?
+        save_peer("/home", Peer { v: LAYOUT, name: "box", id: ITEM, transport: "local", address: "/box", send: true, back: true })?
+        let gone = "!hako: cannot list the enrolments, so devices may be missing: ${storage_reason(.NotFound)}"
+        let (said, end) = scripted("away back - away back", 5, std.os.EPIPE)
+        assert end == "0" && said == ["desk", "box", "box", gone.clone(), "box", "box", gone.clone(), "box"]
+        std.sys.Fs.write("/home/peers/bad.json", b"{")?
+        let bad = "!hako: cannot use the enrolment of bad: "
+        let (first, _) = scripted("away back", 3, std.os.EPIPE)
+        // Each before the pause that follows its look.
+        let looks = script_log().split("~")
+        assert looks[0].contains(bad) && looks[1].contains(gone) && !looks[2].contains("!")
+        assert first.len() == 6 && first[0..2].to_vec() == ["desk", "box"] && first[2].starts_with(bad) && first[3..].to_vec() == ["box", gone, "box"]
+        // Two ways in which nothing can be read, one after the other and back. The other trouble goes on, and is not
+        // told again.
+        std.sys.Fs.write("/good.json", std.sys.Fs.read("/home/device.json")?)?
+        let (all, _) = scripted("lose damage lose mend away", 2, std.os.EPIPE)
+        assert all.len() == 7 && all[2].starts_with(bad) && all[3] == all[5] && all[3].starts_with("!hako: ") && all[4] != all[3] && all[6] == "box"
+    }
+}
+
+test "a reader that is gone ends the watch well, and any other trouble with its output does not" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let _ = init_home("/home", "desk")?
+        for code in [std.os.EPIPE, std.os.ECONNRESET] { assert scripted("-", 1, code).1 == "0" }
+        for code in [28i32, 5, 110] { assert scripted("-", 1, code).1 != "0" }
+    }
+}
+
+/// Starts a watch whose errors can go into a pipe at `$root/err`. Another program keeps that open and never reads it, until
+/// this test lets go of its end. So also a watch that waits there for ever ends with the test.
+priv fn watch_unheard(root: str, then: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    let keep = "{ { exec 9<>\"$$1/err\"; exec cat <&6 >/dev/null; } & }"
+    let script = "mkfifo \"$$1/err\" && exec 6<&0 && $keep && $then"
+    for a in ["-c", script, program(), root.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["HAKO_HOME=$root/desk", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"])
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn damage_many(root: str, count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..count { std.sys.Fs.write("$root/desk/peers/bad$i.json", b"{")? }
+}
+
+/// How long the 1000 warnings of the test below may take in all once somebody reads them. Each look tells some for 100 ms
+/// at most, and there is one each second. On macOS each byte into a named pipe is a write of its own, about 100,000 of
+/// them, so that takes more looks, and how many depends on the machine. Nothing else in the test may take longer there.
+priv const LATE_NS: u64 = if std.os.linux() { 20_000_000_000 } else { 60_000_000_000 }
+
+test "warnings that nobody reads hold up neither the news nor the end, and one who reads them late gets each once" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            // More than any pipe takes.
+            damage_many(root, 1000)?
+            {
+                let c = watch_unheard(root, "exec \"$$0\" devices --watch 2>\"$$1/err\"")?
+                defer std.sys.IoChild.abort(move c)
+                let said = std.bytes.Bytes.new()
+                assert hears(mut c, mut said, "  this device may send files and collect replies\n")
+                assert run_hako("$root/desk", ["peer", "remove", "box"], "")?.code == 0
+                assert hears(mut c, mut said, "  removed\n")
+
+                let late = std.sys.Fs.open("$root/err", .ReadNonBlock)?
+                defer std.sys.Fs.close_quiet(move late)
+                let got = std.bytes.Bytes.new()
+                let since = std.sys.Clock.now()
+                let lines: u64 = 0
+                while lines < 1000 && std.sys.Clock.now() - since < LATE_NS {
+                    let n = try { std.sys.Fs.read_some(late, mut got)? } catch { std.sys.IoError { .. } => 0 }
+                    if n == 0 { let _ = c.wait_within(20_000_000)? }
+                    lines = std.text.from_utf8_lossy(got.view_of()).split("\n").len() - 1
+                }
+                let all = std.text.from_utf8_lossy(got.view_of()).lines()
+                assert all.len() == 1000 && all.all { l => l.starts_with("hako: cannot use the enrolment of bad") && l.split("hako: ").len() == 2 }
+                let names = [l.split(" of ")[1].split(":")[0].clone() for l in all]
+                names.sort()
+                for i in 1..names.len() { assert names[i] != names[i - 1] }
+            }
+            // Its reader leaves while they are stuck.
+            std.sys.Fs.remove("$root/err")?
+            let c = watch_unheard(root, "{ \"$$0\" devices --watch 2>\"$$1/err\"; echo \"ended $$?\" >&2; } | { head -n 1; sleep 1.5; }")?
+            defer std.sys.IoChild.abort(move c)
+            let end = std.bytes.Bytes.new()
+            assert c.read_stderr_within(mut end, 20_000_000_000)? > 0 && std.text.from_utf8_lossy(end.view_of()) == "ended 0\n"
+        }?
+    }
+}
+
+test "an unnamed pipe of errors that nobody reads does not keep the watch from ending" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            damage_many(root, 1000)?
+            let cmd = std.sys.command("sh")
+            // Its errors go to one who keeps that pipe open and never reads it, until this test lets go of its own end.
+            let watch = "{ \"$$0\" devices --watch 2>&3; echo \"ended $$?\" >&5; }"
+            let script = "{ { $watch | { head -n 1; sleep 1.5; } >/dev/null; } 3>&1 | { exec 7<&0; cat <&6 >/dev/null; }; } 5>&2 6<&0"
+            for a in ["-c", script, program()] { std.sys.arg(mut cmd, a) }
+            cmd.env = .Some(["HAKO_HOME=$root/desk", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"])
+            let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let end = std.bytes.Bytes.new()
+            assert c.read_stderr_within(mut end, 20_000_000_000)? > 0 && std.text.from_utf8_lossy(end.view_of()) == "ended 0\n"
+        }?
+    }
+}
+
+test "a warning about the start comes with it" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            damage_many(root, 1)?
+            let c = std.sys.spawn_io(hako_command("$root/desk", ["devices", "--watch"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let err = std.bytes.Bytes.new()
+            assert c.read_stderr_within(mut err, 20_000_000_000)? > 0
+            // Longer than a look takes, so that a second one would be here.
+            let _ = c.wait_within(1_500_000_000)?
+            let _ = try c.read_stderr_within(mut err, 1_000_000)
+            let text = std.text.from_utf8_lossy(err.view_of())
+            assert text.starts_with("hako: cannot use the enrolment of bad0: ") && text.lines().len() == 1
+        }?
+    }
+}
+
+/// Our end of a TCP connection that the other side has reset: it closed that with something unread.
+priv fn reset_connection() -> std.os.Fd needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    let ours = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+    errdefer std.sys.Net.close_quiet(move ours)
+    std.sys.Fs.write_all(ours, b"unread")?
+    let theirs = std.sys.Net.accept(door)?
+    defer std.sys.Net.close_quiet(move theirs)
+    // It is there once this one can be read.
+    let one = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_some_max(theirs, mut one, 1)?
+    ours
+}
+
+test "a reader that reset its connection is one that left" {
+    provide { std.sys.Host } {
+        let ours = reset_connection()?
+        defer std.sys.Net.close_quiet(move ours)
+        let kind = try {
+            // The first can still be on its way out when the other side ends.
+            for _ in 0..1000 { std.sys.Fs.write_all(ours, b"more")? }
+            Option<std.sys.IoKind>.None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind)
+        }
+        assert kind is .Some(k) && is_reader_gone(k)
+    }
+}
+
+test "watching goes on when the folder cannot be read" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send")?
+            let home = "$root/desk"
+            let c = std.sys.spawn_io(hako_command(home, ["devices", "--watch"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let said = std.bytes.Bytes.new()
+            assert hears(mut c, mut said, "; presence unknown\n")
+            std.sys.Fs.rename("$home/device.json", "$home/away")?
+            let err = std.bytes.Bytes.new()
+            assert c.read_stderr_within(mut err, 20_000_000_000)? > 0 && c.wait_within(2_500_000_000)?.is_none()
+            std.sys.Fs.rename("$home/away", "$home/device.json")?
+            assert run_hako(home, ["peer", "remove", "box"], "")?.code == 0
+            assert hears(mut c, mut said, "  removed\n")
+            // Told once.
+            let _ = try c.read_stderr_within(mut err, 100_000_000)
+            assert std.text.from_utf8_lossy(err.view_of()).lines().len() == 1
+        }?
+        assert run_hako("/nowhere", ["devices", "--watch"], "")?.code == 1
+    }
+}
+
+test "watching claims nothing about a device while its records cannot be listed, and does not call it removed" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hako") { root =>
+            pair(root, "send,return")?
+            let home = "$root/desk"
+            let c = std.sys.spawn_io(hako_command(home, ["devices", "--watch"]), std.sys.SpawnOptions.piped())?
+            defer std.sys.IoChild.abort(move c)
+            let said = std.bytes.Bytes.new()
+            assert hears(mut c, mut said, "; presence unknown\n  this device may send files and collect replies\n")
+            std.sys.Fs.rename("$home/peers", "$home/away")?
+            assert hears(mut c, mut said, "\n  its enrolment cannot be read now; presence unknown\n")
+            let err = std.bytes.Bytes.new()
+            assert c.read_stderr_within(mut err, 20_000_000_000)? > 0
+            assert std.text.from_utf8_lossy(err.view_of()).starts_with("hako: cannot list the enrolments, so devices may be missing: ")
+            std.sys.Fs.rename("$home/away", "$home/peers")?
+            // Told again in full, with what its record allows.
+            let whole = std.bytes.Bytes.new()
+            assert hears(mut c, mut whole, "  this device may send files and collect replies\n")
+            assert !std.text.from_utf8_lossy(said.view_of()).contains("removed") && !std.text.from_utf8_lossy(whole.view_of()).contains("removed")
+        }?
+    }
+}

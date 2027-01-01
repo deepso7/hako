@@ -1,0 +1,898 @@
+namespace hako
+
+priv fn news(mut w: PresenceWatch) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let out: Vec<str> = []
+    for e in w.poll()? {
+        out.push(match e {
+            .Changed(d) => "${d.device.name}${way_text("enrolled", d.enrolled)}${way_text("paired", d.paired)}"
+            .Removed { name, .. } => "$name removed"
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+test "a subscriber hears each device once and then what changes, also when it asks seldom" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let (w, slow) = (PresenceWatch.new("/desk", .None), PresenceWatch.new("/desk", .None))
+        assert news(mut w)? == "box paired unknown" && news(mut slow)? == "box paired unknown"
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        assert news(mut w)? == ""
+        for i in 0..5 {
+            reach_box()?
+            // That it answers again is no news.
+            assert news(mut w)? == if i == 0 { "box paired recent@1000" } else { "" }
+            wait_s(30)
+        }
+        assert try_box("", [])? == "unreachable" && news(mut w)? == ""
+        wait_s(60)
+        assert news(mut w)? == "box paired offline@1120" && news(mut w)? == ""
+        assert news(mut slow)? == "box paired offline@1120"
+        save_pairing("/desk", identity_of(OWN_KEY), far_card(), agree("far", far_card()))?
+        assert news(mut w)? == "far paired unknown"
+        save_peer("/desk", ssh_route(true, true))?
+        assert news(mut w)? == "box enrolled unknown paired offline@1120"
+        // Something else is allowed.
+        save_peer("/desk", ssh_route(false, true))?
+        assert news(mut w)? == "box enrolled unknown paired offline@1120"
+        remove_peer("/desk", "box")?
+        assert news(mut w)? == "box removed" && news(mut w)? == ""
+    }
+}
+
+test "a new key is news, although the name and the ID are the same" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        reach_box()?
+        let w = PresenceWatch.new("/desk", .None)
+        assert news(mut w)? == "box paired recent@1000"
+        remove_peer("/desk", "box")?
+        let card = Card { identity: identity_of(OTHER_KEY), ..box_card() }
+        save_pairing("/desk", identity_of(OWN_KEY), card, agree("box", card))?
+        assert news(mut w)? == "box paired unknown"
+    }
+}
+
+/// As `watched_box`, when there are other devices too.
+priv fn watched_box_among() -> PresenceWatch
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, Problem } {
+    save_peer("/desk", ssh_route(true, true))?
+    reach_box()?
+    let w = PresenceWatch.new("/desk", .None)
+    assert news(mut w)?.contains("box enrolled unknown paired recent@1000")
+    w
+}
+
+/// The box is enrolled and paired, and has answered by its key.
+priv fn watched_box() -> PresenceWatch
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { std.sys.IoError, Problem } {
+    save_peer("/desk", ssh_route(true, true))?
+    reach_box()?
+    let w = PresenceWatch.new("/desk", .None)
+    assert news(mut w)? == "box enrolled unknown paired recent@1000" && w.unusable().is_empty()
+    w
+}
+
+test "a record that cannot be read for a while is no removal, and what was known comes back with it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        let w = watched_box()?
+        // The disk fails. The record itself stays as it is.
+        provide { Unreadable("/desk/pairs/box.json") } {
+            assert news(mut w)? == "box enrolled unknown paired unknown" && w.unusable().len() == 1
+            assert news(mut w)? == ""
+        }
+        assert news(mut w)? == "box enrolled unknown paired recent@1000" && w.unusable().is_empty()
+        assert news(mut w)? == ""
+    }
+}
+
+test "a damaged record is no removal, and one that is written again starts without evidence" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        let w = watched_box()?
+        let (pairing, peer) = (std.sys.Fs.read_text("/desk/pairs/box.json")?, std.sys.Fs.read_text("/desk/peers/box.json")?)
+        put_text("/desk/pairs/box.json", "{")?
+        assert news(mut w)? == "box enrolled unknown paired unknown" && w.unusable().len() == 1
+        put_text("/desk/peers/box.json", "{")?
+        let _ = news(mut w)?
+        assert news(mut w)? == "" && w.unusable().len() == 2
+        // The same text, but nobody can tell who wrote it, or what happened in between.
+        write_record("/desk/pairs/box.json", pairing)?
+        write_record("/desk/peers/box.json", peer)?
+        assert news(mut w)? == "box enrolled unknown paired unknown" && w.unusable().is_empty()
+        reach_box()?
+        assert news(mut w)? == "box enrolled unknown paired recent@1000"
+        // Removed while it could not be read.
+        put_text("/desk/pairs/box.json", "{")?
+        put_text("/desk/peers/box.json", "{")?
+        let _ = news(mut w)?
+        remove_peer("/desk", "box")?
+        assert news(mut w)? == "box removed"
+    }
+}
+
+/// The one event, about one device, as what is left of its record.
+priv fn only_news(mut w: PresenceWatch) -> WatchedDevice needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let events = w.poll()?
+    if events.len() != 1 { fail Problem { text: "${events.len()} events" } }
+    match events[0] {
+        .Changed(d) => d.clone()
+        .Removed { .. } => fail Problem { text: "removed" }
+    }
+}
+
+test "a folder of records that cannot be listed removes no device, and nothing that its records said is kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for paired in [true, false] {
+            idle_desk()?
+            save_pairing("/desk", identity_of(OWN_KEY), far_card(), agree("far", far_card()))?
+            save_peer("/desk", Peer { name: "shed", id: DESK.replace("1", "5"), ..ssh_route(true, true) })?
+            let k = keep(OWN_KEY)
+            defer close_keeper(move k)
+            let w = watched_box_among()?
+            let dir = if paired { "/desk/pairs" } else { "/desk/peers" }
+            provide { Unlistable(dir.clone(), .Other { code: 5 }) } {
+                let events = w.poll()?
+                assert w.unlisted().len() == 1 && w.unlisted()[0].paired == paired && w.unusable().is_empty()
+                let seen: Vec<str> = []
+                for e in events {
+                    let .Changed(d) = e else { fail Problem { text: "removed" } }
+                    seen.push(d.device.name.clone())
+                    // The way that cannot be read is still one of its ways, and that is all.
+                    let lost = if paired { d.paired } else { d.enrolled }
+                    if lost is .Some(r) { assert r.live == .Unknown && r.last_seen.is_none() && r.ago_ns.is_none() }
+                    if paired { assert d.device.paired.is_none() && d.device.standing == .Unchecked } else { assert d.device.enrolled.is_none() }
+                    // `box` has both ways, and only what the other record says is left.
+                    if d.device.name != "box" { assert !d.device.may_send && !d.device.may_collect && d.device.clashes.is_empty() }
+                }
+                assert seen == if paired { ["box", "far"] } else { ["box", "far", "shed"] }
+                assert w.poll()?.is_empty()
+            }
+            // The same records again, so what was known about them counts again.
+            assert news(mut w)?.contains("box enrolled unknown paired recent@1000") && w.unlisted().is_empty() && news(mut w)? == ""
+            // Removed while nobody could tell.
+            provide { Unlistable(dir.clone(), .Other { code: 5 }) } { let _ = w.poll()? }
+            for name in ["box", "far", "shed"] { remove_peer("/desk", name)? }
+            let gone = news(mut w)?
+            for name in ["box", "far", "shed"] { assert gone.contains("$name removed") }
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "a subscriber that starts while a folder cannot be listed is told so, and hears of the devices later" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let w = PresenceWatch.new("/desk", .None)
+        provide { Unlistable("/desk/pairs", .Other { code: 5 }) } { assert news(mut w)? == "" && w.unlisted().len() == 1 }
+        assert news(mut w)? == "box paired unknown" && w.unlisted().is_empty()
+        // Written anew meanwhile: the same device, without evidence.
+        let k = keep(OWN_KEY)
+        defer close_keeper(move k)
+        reach_box()?
+        assert news(mut w)? == "box paired recent@1000"
+        let text = std.sys.Fs.read_text("/desk/pairs/box.json")?
+        provide { Unlistable("/desk/pairs", .Other { code: 5 }) } { assert news(mut w)? == "box paired unknown" }
+        write_record("/desk/pairs/box.json", text)?
+        let d = only_news(mut w)?
+        assert d.paired is .Some(r) && r.live == .Unknown && r.last_seen.is_none() && d.device.paired.is_some()
+    }
+}
+
+test "a folder that cannot be read forgets nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let w = PresenceWatch.new("/desk", .None)
+        assert news(mut w)? == "box paired unknown"
+        let device = std.sys.Fs.read_text("/desk/device.json")?
+        put_text("/desk/device.json", "{")?
+        let failed = try {
+            let _ = news(mut w)?
+            false
+        } catch {
+            Problem { code, .. } => code == .Damaged
+            _ => ?
+        }
+        assert failed
+        put_text("/desk/device.json", device)?
+        assert news(mut w)? == ""
+    }
+}
+
+/// Once `path` was listed, does something at the moment when the first record in it is about to be read.
+@derive(Copy)
+priv enum Midway {
+    /// The whole folder is moved away.
+    FolderGone
+    /// The record is removed.
+    RecordGone
+    /// The record is out of its place only for this one read.
+    Blink
+    /// The record is listed and never found, as when something keeps replacing it.
+    NeverFound
+}
+
+layer ChangesMidway(dir: str, what: Midway): std.sys.Fs needs { std.sys.Fs } {
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "$dir/box.json" {
+            let first = done.fetch_add(1, .Relaxed) == 0
+            match what {
+                .FolderGone => if first { std.sys.Fs.rename(dir, "$dir-away")? }
+                .RecordGone => if first { std.sys.Fs.remove(path)? }
+                .Blink => if first { fail std.sys.io(.NotFound, path) }
+                .NeverFound => fail std.sys.io(.NotFound, path)
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn trouble_of(w: PresenceWatch) -> str {
+    let out: Vec<str> = []
+    for f in w.unlisted() { out.push("${if f.paired { "pairs" } else { "peers" }} unlisted") }
+    for r in w.unusable() { out.push("${r.name} ${if r.paired { "pairing" } else { "enrolment" }} unusable") }
+    std.text.join(out, ", ")
+}
+
+test "a folder of pairings that is moved away removes no device" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for both in [false, true] {
+            idle_desk()?
+            if both { save_peer("/desk", ssh_route(true, true))? }
+            let w = PresenceWatch.new("/desk", .None)
+            let rest = if both { "box enrolled unknown paired unknown" } else { "box paired unknown" }
+            assert news(mut w)? == rest
+            std.sys.Fs.rename("/desk/pairs", "/desk/away")?
+            assert news(mut w)? == rest && trouble_of(w) == "pairs unlisted"
+            for _ in 0..3 { assert news(mut w)? == "" && trouble_of(w) == "pairs unlisted" }
+            std.sys.Fs.rename("/desk/away", "/desk/pairs")?
+            assert news(mut w)? == rest && trouble_of(w) == "" && news(mut w)? == ""
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "a record that goes missing between listing and reading is a removal only if it is really gone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for paired in [true, false] {
+            let (dir, place) = if paired { ("/desk/pairs", "pairs") } else { ("/desk/peers", "peers") }
+            let record = if paired { "box pairing unusable" } else { "box enrolment unusable" }
+            for both in [false, true] {
+                let whole = if both { "box enrolled unknown paired unknown" } else if paired { "box paired unknown" } else { "box enrolled unknown" }
+                let left = if paired { "box enrolled unknown" } else { "box paired unknown" }
+                for (what, first, trouble) in [
+                    (Midway.FolderGone, whole.clone(), "$place unlisted"), (.Blink, whole.clone(), ""), (.NeverFound, whole.clone(), record.clone()),
+                    (.RecordGone, if both { left } else { "box removed" }, ""),
+                ] {
+                    idle_desk()?
+                    if both || !paired { save_peer("/desk", ssh_route(true, true))? }
+                    if !both && !paired { std.sys.Fs.remove("/desk/pairs/box.json")? }
+                    let w = PresenceWatch.new("/desk", .None)
+                    assert news(mut w)? == whole
+                    provide { ChangesMidway(dir, what) } { assert news(mut w)? == first && trouble_of(w) == trouble }
+                    std.sys.Fs.remove_tree("/desk")?
+                }
+            }
+        }
+    }
+}
+
+test "a folder without pairings is no trouble, whether it was never made, emptied by the user or moved away then" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        std.sys.Fs.remove_tree("/desk/pairs")?
+        save_peer("/desk", ssh_route(true, true))?
+        assert open_home("/desk")?.v == PAIRED_LAYOUT
+        let w = PresenceWatch.new("/desk", .None)
+        assert news(mut w)? == "box enrolled unknown" && trouble_of(w) == ""
+        for _ in 0..3 { assert news(mut w)? == "" && trouble_of(w) == "" }
+        save_pairing("/desk", identity_of(OWN_KEY), box_card(), agree("box", box_card()))?
+        assert news(mut w)? == "box enrolled unknown paired unknown" && trouble_of(w) == ""
+        std.sys.Fs.remove("/desk/pairs/box.json")?
+        assert news(mut w)? == "box enrolled unknown" && trouble_of(w) == "" && news(mut w)? == ""
+        // Nothing is missing with it.
+        std.sys.Fs.remove_tree("/desk/pairs")?
+        assert news(mut w)? == "" && trouble_of(w) == ""
+    }
+}
+
+/// Each event, with the ID of its device.
+priv fn told_ids(mut w: PresenceWatch) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let out: Vec<str> = []
+    for e in w.poll()? {
+        out.push(match e {
+            .Changed(d) => "changed ${d.device.id}"
+            .Removed { id, .. } => "removed $id"
+        })
+    }
+    out
+}
+
+test "another device under the same name ends the one before it, also if that happened while nobody could look" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let card = Card { id: REPLY, identity: identity_of(OTHER_KEY), ..box_card() }
+        let route = Peer { id: REPLY, ..ssh_route(true, true) }
+        for away in [false, true] {
+            idle_desk()?
+            save_peer("/desk", ssh_route(true, true))?
+            let w = PresenceWatch.new("/desk", .None)
+            assert told_ids(mut w)? == ["changed $BOX"]
+            let first = std.sys.Fs.read_text("/desk/pairs/box.json")?
+            if away {
+                for dir in ["pairs", "peers"] { std.sys.Fs.rename("/desk/$dir", "/desk/$dir-away")? }
+                assert told_ids(mut w)? == ["changed $BOX"] && trouble_of(w) == "peers unlisted, pairs unlisted"
+                for dir in ["pairs", "peers"] { std.sys.Fs.rename("/desk/$dir-away", "/desk/$dir")? }
+            }
+            remove_peer("/desk", "box")?
+            save_pairing("/desk", identity_of(OWN_KEY), card, agree("box", card))?
+            assert told_ids(mut w)? == ["removed $BOX", "changed $REPLY"] && trouble_of(w) == "" && told_ids(mut w)?.is_empty()
+            // One record at a time, as a restored backup does it. The old device stays for as long as one may be its.
+            std.sys.Fs.remove("/desk/pairs/box.json")?
+            save_peer("/desk", route)?
+            assert told_ids(mut w)? == ["changed $REPLY"]
+            std.sys.Fs.rename("/desk/peers", "/desk/peers-away")?
+            put_text("/desk/pairs/box.json", first)?
+            assert told_ids(mut w)? == ["changed $BOX", "changed $REPLY"] && trouble_of(w) == "peers unlisted"
+            std.sys.Fs.rename("/desk/peers-away", "/desk/peers")?
+            std.sys.Fs.remove("/desk/peers/box.json")?
+            // What may be done with the other one is known again.
+            assert told_ids(mut w)? == ["removed $REPLY", "changed $BOX"]
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "nothing that a missing record said is kept, and what the other one says is not made more of" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for paired in [true, false] {
+            idle_desk()?
+            let k = keep(OWN_KEY)
+            defer close_keeper(move k)
+            reach_box()?
+            // The enrolment forbids collecting, and the pairing alone would not.
+            save_peer("/desk", ssh_route(true, false))?
+            let w = PresenceWatch.new("/desk", .None)
+            assert news(mut w)? == "box enrolled unknown paired recent@1000"
+            let dir = if paired { "/desk/pairs" } else { "/desk/peers" }
+            std.sys.Fs.rename(dir, "/desk/away")?
+            let d = only_news(mut w)?
+            let (lost, record_kept) = if paired { (d.paired, d.device.paired.is_some()) } else { (d.enrolled, d.device.enrolled.is_some()) }
+            assert lost is .Some(r) && r.live == .Unknown && r.last_seen.is_none() && r.ago_ns.is_none() && !record_kept
+            assert d.device.standing == .Unchecked && d.device.clashes.is_empty() && !d.device.may_collect
+            // Its enrolment allows what it says by itself. Without that nobody knows what is forbidden.
+            assert d.device.may_send == paired
+            let other = if paired { d.enrolled } else { d.paired }
+            assert other is .Some(o) && o.live == if paired { Liveness.Unknown } else { .Recent }
+            std.sys.Fs.rename("/desk/away", dir)?
+            let back = only_news(mut w)?
+            assert back.device.may_send && !back.device.may_collect && back.paired is .Some(p) && p.live == .Recent && p.last_seen.is_some()
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "trouble at the first look is told, and does not turn into silence or a removal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        let w = PresenceWatch.new("/desk", .None)
+        // Only one of the two can be read.
+        provide { Unreadable("/desk/pairs/box.json") } {
+            assert news(mut w)? == "box enrolled unknown" && trouble_of(w) == "box pairing unusable"
+        }
+        // There was a pairing, though nobody was told of it.
+        std.sys.Fs.rename("/desk/pairs", "/desk/away")?
+        for _ in 0..3 { assert news(mut w)? == "" && trouble_of(w) == "pairs unlisted" }
+        std.sys.Fs.rename("/desk/away", "/desk/pairs")?
+        assert news(mut w)? == "box enrolled unknown paired unknown" && trouble_of(w) == ""
+        // The first look of another one, without the enrolments.
+        let other = PresenceWatch.new("/desk", .None)
+        std.sys.Fs.rename("/desk/peers", "/desk/away")?
+        assert news(mut other)? == "box paired unknown" && trouble_of(other) == "peers unlisted"
+        std.sys.Fs.rename("/desk/away", "/desk/peers")?
+        assert news(mut other)? == "box enrolled unknown paired unknown" && trouble_of(other) == ""
+        // Read at the same moment as the folder goes.
+        for what in [Midway.FolderGone, .Blink] {
+            let third = PresenceWatch.new("/desk", .None)
+            provide { ChangesMidway("/desk/pairs", what) } { assert news(mut third)? == "box enrolled unknown" }
+            if std.sys.Fs.exists("/desk/pairs-away")? { std.sys.Fs.rename("/desk/pairs-away", "/desk/pairs")? }
+            assert news(mut third)? == "box enrolled unknown paired unknown" && trouble_of(third) == ""
+        }
+    }
+}
+
+test "a pairing that ends while the enrolments are away does not end the device, and the enrolment does then" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(true, true))?
+        let w = PresenceWatch.new("/desk", .None)
+        assert news(mut w)? == "box enrolled unknown paired unknown"
+        std.sys.Fs.rename("/desk/peers", "/desk/away")?
+        std.sys.Fs.remove("/desk/pairs/box.json")?
+        assert news(mut w)? == "box enrolled unknown" && news(mut w)? == ""
+        std.sys.Fs.rename("/desk/away", "/desk/peers")?
+        let d = only_news(mut w)?
+        assert d.device.enrolled.is_some() && d.device.may_send && d.paired.is_none()
+        std.sys.Fs.remove("/desk/peers/box.json")?
+        assert news(mut w)? == "box removed" && news(mut w)? == "" && trouble_of(w) == ""
+    }
+}
+
+/// Counts how often a folder is listed, and how often a file is opened.
+layer CountingLooks: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        add_one("/lists")?
+        std.sys.Fs.list(dir)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        add_one("/opens")?
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// How many looks one more poll takes, and how many `list_states` alone.
+priv fn looks(mut w: PresenceWatch) -> (str, str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let out: Vec<str> = []
+    for alone in [false, true] {
+        let (lists, opens) = (length_of("/lists"), length_of("/opens"))
+        provide { CountingLooks } {
+            if alone { let _ = list_states("/desk", .None)? } else { let _ = w.poll()? }
+        }
+        out.push("${length_of("/lists") - lists} ${length_of("/opens") - opens}")
+    }
+    (out[0].clone(), out[1].clone())
+}
+
+test "asking costs no more than the list itself, and one look more at each folder while something is missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        for i in 0..20 {
+            save_peer("/desk", Peer { name: "shed$i", id: "${DESK[0..34]}${10 + i}", ..ssh_route(true, true) })?
+        }
+        let w = PresenceWatch.new("/desk", .None)
+        // Also the first time.
+        let (first, list) = looks(mut w)?
+        assert first == list
+        for part in ["pairs", "peers"] {
+            let _ = w.poll()?
+            let (all, alone) = looks(mut w)?
+            assert all == alone && all.starts_with("2 ")
+            std.sys.Fs.rename("/desk/$part", "/desk/away")?
+            let _ = w.poll()?
+            let (missing, bare) = looks(mut w)?
+            // However many devices were enrolled there. That their folder is missing is in the list already, and only
+            // the other one is looked at.
+            assert missing == bare.replace("2 ", if part == "pairs" { "4 " } else { "3 " })
+            std.sys.Fs.rename("/desk/away", "/desk/$part")?
+        }
+        let _ = w.poll()?
+        std.sys.Fs.remove("/desk/pairs/box.json")?
+        let _ = w.poll()?
+        // Once to see that there are none, and not again.
+        let (after, bare) = looks(mut w)?
+        assert after == bare
+    }
+}
+
+/// Each device that is told, with whether what this device may do with it is known: `box send`, `box ?`.
+priv fn rights(mut w: PresenceWatch) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let out: Vec<str> = []
+    for e in w.poll()? {
+        out.push(match e {
+            .Changed(d) => {
+                let may = "${if d.device.may_send { " send" } else { "" }}${if d.device.may_collect { " collect" } else { "" }}"
+                "${d.device.name}${if d.rights_unknown { " ?" } else { "" }}$may"
+            }
+            .Removed { name, .. } => "$name removed"
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+test "what may be done with a paired device is not known while an enrolment with its name may be there, also at the first look" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_pairing("/desk", identity_of(OWN_KEY), far_card(), agree("far", far_card()))?
+        let fresh = PresenceWatch.new("/desk", .None)
+        assert rights(mut fresh)? == "box send collect, far send collect" && rights(mut fresh)? == ""
+        // The enrolments of all, whoever has one.
+        for kind in [std.sys.IoKind.NotFound, .Denied] {
+            let first = PresenceWatch.new("/desk", .None)
+            provide { Unlistable("/desk/peers", kind.clone()) } {
+                assert rights(mut first)? == "box ?, far ?" && rights(mut fresh)? == "box ?, far ?" && rights(mut fresh)? == ""
+                assert !list_devices("/desk", .None)?.known.any({ d => d.may_send != (kind is .NotFound) })
+            }
+            assert rights(mut first)? == "box send collect, far send collect" && rights(mut fresh)? == "box send collect, far send collect"
+        }
+        // Only the one with exactly this name.
+        for (name, box) in [("box", "box ?"), ("Box", ""), ("shed", "")] {
+            put_text("/desk/peers/$name.json", "{")?
+            let first = PresenceWatch.new("/desk", .None)
+            assert rights(mut fresh)? == box && rights(mut fresh)? == ""
+            assert rights(mut first)? == if box.is_empty() { "box send collect, far send collect" } else { "box ?, far send collect" }
+            std.sys.Fs.remove("/desk/peers/$name.json")?
+            assert rights(mut fresh)? == if box.is_empty() { "" } else { "box send collect" }
+        }
+    }
+}
+
+test "an enrolment of another device under the same name makes rights unknown while it cannot be read, and is never mixed up" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let route = std.json.encode(Peer { id: REPLY, ..ssh_route(true, false) })
+        let w = PresenceWatch.new("/desk", .None)
+        assert rights(mut w)? == "box send collect"
+        // Only a restored or edited folder can have this. It forbids, and that is known.
+        put_text("/desk/peers/box.json", route)?
+        let clash = w.poll()?
+        assert clash.len() == 2
+        for e in clash {
+            let .Changed(d) = e else { fail Problem { text: "removed" } }
+            assert !d.rights_unknown && d.device.clashes.contains(.Name) && d.device.may_send == (d.device.id == REPLY)
+        }
+        // Missing for one look, so nothing says why.
+        provide { ChangesMidway("/desk/peers", .Blink) } {
+            let events = w.poll()?
+            assert events.len() == 2 && trouble_of(w) == ""
+            for e in events {
+                let .Changed(d) = e else { fail Problem { text: "removed" } }
+                assert d.rights_unknown && !d.device.may_send && !d.device.may_collect && d.device.enrolled.is_none()
+                // Each is told with its own ways only.
+                if d.device.id == BOX { assert d.paired.is_some() && d.enrolled.is_none() } else { assert d.device.id == REPLY && d.paired.is_none() && d.enrolled.is_some() }
+            }
+        }
+        assert w.poll()?.len() == 2
+        std.sys.Fs.remove("/desk/peers/box.json")?
+        assert rights(mut w)? == "box removed, box send collect"
+        // The same ID under another name says nothing about this one.
+        put_text("/desk/peers/shed.json", std.json.encode(Peer { name: "shed", ..ssh_route(true, true) }))?
+        let _ = w.poll()?
+        put_text("/desk/peers/shed.json", "{")?
+        for e in w.poll()? { if e is .Changed(d) && d.device.name == "box" { assert !d.rights_unknown && d.device.may_send && d.enrolled.is_none() } }
+    }
+}
+
+test "an enrolment that was damaged and is not found for a moment still leaves rights unknown" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for what in [Midway.Blink, .NeverFound, .FolderGone, .RecordGone] {
+            idle_desk()?
+            put_text("/desk/peers/box.json", "{")?
+            let w = PresenceWatch.new("/desk", .None)
+            assert rights(mut w)? == "box ?"
+            provide { ChangesMidway("/desk/peers", what) } { assert rights(mut w)? == if what is .RecordGone { "box send collect" } else { "" } }
+            std.sys.Fs.remove_tree("/desk")?
+        }
+        // Repaired just then, and found only by the second look, which does not read all of it.
+        idle_desk()?
+        put_text("/desk/peers/box.json", "{")?
+        let w = PresenceWatch.new("/desk", .None)
+        assert rights(mut w)? == "box ?"
+        put_text("/desk/peers/box.json", std.json.encode(ssh_route(true, false)))?
+        provide { ChangesMidway("/desk/peers", .Blink) } { assert rights(mut w)? == "" && trouble_of(w) == "" }
+        assert rights(mut w)? == "box send"
+    }
+}
+
+test "a pairing that cannot be read leaves rights unknown only if no enrolment decides them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for (route, whole, lost) in [
+            (Option<Peer>.None, "box send collect", "box ?"), (.Some(ssh_route(true, false)), "box send", "box send"),
+            (.Some(ssh_route(false, false)), "box", "box"), (.Some(Peer { address: "-x", ..ssh_route(true, true) }), "box send collect", "box ?"),
+        ] {
+            idle_desk()?
+            if route is .Some(p) { save_peer("/desk", p)? }
+            let w = PresenceWatch.new("/desk", .None)
+            assert rights(mut w)? == whole
+            std.sys.Fs.rename("/desk/pairs", "/desk/away")?
+            assert rights(mut w)? == lost && rights(mut w)? == ""
+            std.sys.Fs.rename("/desk/away", "/desk/pairs")?
+            assert rights(mut w)? == whole && rights(mut w)? == ""
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "that rights are not known any more is news by itself" {
+    let d = WatchedDevice { device: KnownDevice { name: "box", id: BOX, enrolled: .None, paired: .None, may_send: false, may_collect: false } }
+    assert is_no_news(d, d) && !is_no_news(d, WatchedDevice { rights_unknown: true, ..d.clone() })
+}
+
+test "a missing folder of enrolments forbids nothing, and what was forbidden is refused again once it is back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        save_peer("/desk", ssh_route(false, false))?
+        let box = admit("/desk", box_guest())?
+        assert !may_send(enrolled_as("/desk", box)?) && !may_collect(enrolled_as("/desk", box)?)
+        std.sys.Fs.rename("/desk/peers", "/desk/away")?
+        assert may_send(enrolled_as("/desk", box)?) && may_collect(enrolled_as("/desk", box)?)
+        let w = PresenceWatch.new("/desk", .None)
+        assert rights(mut w)? == "box ?" && trouble_of(w) == "peers unlisted"
+        std.sys.Fs.rename("/desk/away", "/desk/peers")?
+        assert !may_send(enrolled_as("/desk", box)?) && !may_collect(enrolled_as("/desk", box)?) && rights(mut w)? == "box"
+    }
+}
+
+test "the first look finds out that an enrolment went missing while it looked" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for (what, first, trouble, next) in [
+            (Midway.Blink, "box ?", "", "box send"), (.NeverFound, "box ?", "box enrolment unusable", "box send"),
+            (.FolderGone, "box ?", "peers unlisted", ""), (.RecordGone, "box send collect", "", ""),
+        ] {
+            idle_desk()?
+            save_peer("/desk", ssh_route(true, false))?
+            let w = PresenceWatch.new("/desk", .None)
+            // One that failed is no first look.
+            let device = std.sys.Fs.read_text("/desk/device.json")?
+            put_text("/desk/device.json", "{")?
+            let none: Option<Vec<PresenceEvent>> = try w.poll()
+            assert none.is_none()
+            put_text("/desk/device.json", device)?
+            provide { ChangesMidway("/desk/peers", what) } { assert rights(mut w)? == first && trouble_of(w) == trouble }
+            assert rights(mut w)? == next && trouble_of(w) == if what is .FolderGone { trouble } else { "" } && rights(mut w)? == ""
+            if what is .FolderGone {
+                std.sys.Fs.rename("/desk/peers-away", "/desk/peers")?
+                assert rights(mut w)? == "box send" && trouble_of(w) == ""
+            }
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "a place that cannot be used decides nothing, so a pairing that cannot be read leaves rights unknown, whoever saw it before" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for (address, damaged, healthy) in [("-x", "box ?", "box send collect"), ("me@far.example", "box send", "box send")] {
+            idle_desk()?
+            save_peer("/desk", Peer { address: address.clone(), ..ssh_route(true, address == "-x") })?
+            let old = PresenceWatch.new("/desk", .None)
+            assert rights(mut old)? == healthy
+            let pairing = std.sys.Fs.read_text("/desk/pairs/box.json")?
+            put_text("/desk/pairs/box.json", "{")?
+            let first = PresenceWatch.new("/desk", .None)
+            assert rights(mut first)? == damaged && rights(mut old)? == damaged && rights(mut first)? == ""
+            put_text("/desk/pairs/box.json", pairing)?
+            assert rights(mut first)? == healthy && rights(mut old)? == healthy
+            provide { Unlistable("/desk/pairs", .Denied) } {
+                let second = PresenceWatch.new("/desk", .None)
+                assert rights(mut second)? == damaged && rights(mut old)? == damaged && trouble_of(second) == "pairs unlisted"
+            }
+            assert rights(mut old)? == healthy
+            // Another pairing says nothing about this one, and without any there is no trouble at all.
+            std.sys.Fs.remove("/desk/pairs/box.json")?
+            put_text("/desk/pairs/shed.json", "{")?
+            let alone = if address == "-x" { "box" } else { "box send" }
+            assert rights(mut PresenceWatch.new("/desk", .None))? == alone
+            std.sys.Fs.remove_tree("/desk/pairs")?
+            let never = PresenceWatch.new("/desk", .None)
+            for i in 0..3 { assert rights(mut never)? == if i == 0 { alone } else { "" } && trouble_of(never) == "" }
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "an enrolment that is new and not found when it is read leaves rights unknown, at any look" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for (what, then, trouble, next) in [
+            (Midway.Blink, "box ?", "", "box"), (.NeverFound, "box ?", "box enrolment unusable", "box"),
+            (.FolderGone, "box ?", "peers unlisted", ""), (.RecordGone, "", "", ""),
+        ] {
+            // For the paired device, or for another one, which forbids it too.
+            for id in [BOX, REPLY] {
+                idle_desk()?
+                let w = PresenceWatch.new("/desk", .None)
+                assert rights(mut w)? == "box send collect" && rights(mut w)? == ""
+                put_text("/desk/peers/box.json", std.json.encode(Peer { id: id.clone(), ..ssh_route(false, false) }))?
+                provide { ChangesMidway("/desk/peers", what) } { assert rights(mut w)? == then && trouble_of(w) == trouble }
+                let after = rights(mut w)?
+                assert after == if next != "" && id == REPLY { "box, box" } else { next }
+                assert rights(mut w)? == ""
+                std.sys.Fs.remove_tree("/desk")?
+            }
+        }
+    }
+}
+
+test "a pairing that is listed and not found at the first look is not one that was never there" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for (what, first, trouble, next) in [
+            (Midway.Blink, "box ?", "", "box send collect"), (.NeverFound, "box ?", "box pairing unusable", "box send collect"),
+            (.FolderGone, "box ?", "pairs unlisted", ""), (.RecordGone, "box", "", ""),
+        ] {
+            idle_desk()?
+            // Nobody can be reached there, so only the pairing could allow something.
+            save_peer("/desk", Peer { address: "-x", ..ssh_route(true, true) })?
+            let w = PresenceWatch.new("/desk", .None)
+            provide { ChangesMidway("/desk/pairs", what) } { assert rights(mut w)? == first && trouble_of(w) == trouble }
+            assert rights(mut w)? == next
+            for _ in 0..3 { assert rights(mut w)? == "" && trouble_of(w) == if what is .FolderGone { trouble } else { "" } }
+            if what is .FolderGone {
+                std.sys.Fs.rename("/desk/pairs-away", "/desk/pairs")?
+                assert rights(mut w)? == "box send collect" && trouble_of(w) == ""
+            }
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "an enrolment that only the second look finds ends the one before it, and allows nothing yet" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let route = Peer { id: REPLY, ..ssh_route(false, false) }
+        put_text("/desk/peers/box.json", std.json.encode(route))?
+        let w = PresenceWatch.new("/desk", .None)
+        assert told_ids(mut w)?.len() == 2
+        put_text("/desk/peers/box.json", std.json.encode(Peer { id: ITEM, ..route }))?
+        provide { ChangesMidway("/desk/peers", .Blink) } {
+            let events = w.poll()?
+            assert events.len() == 2 && events[0] is .Removed { id, .. } && id == REPLY
+            // The new one is not told before all of it was read.
+            assert events[1] is .Changed(d) && d.device.id == BOX && d.rights_unknown && !d.device.may_send && !d.device.may_collect && d.enrolled.is_none()
+        }
+        let events = told_ids(mut w)?
+        assert events.len() == 2 && events.contains("changed $ITEM") && events.contains("changed $BOX") && told_ids(mut w)?.is_empty()
+    }
+}
+
+/// The one device that is told, only by its name and ID.
+priv fn is_bare(d: WatchedDevice) -> bool {
+    let k = d.device
+    d.enrolled.is_none() && d.paired.is_none() && k.enrolled.is_none() && k.paired.is_none() && !k.may_send && !k.may_collect
+        && k.standing == .Unchecked && k.clashes.is_empty() && k.enrolled_presence is .Unknown && k.paired_presence is .Unknown && d.rights_unknown
+}
+
+test "a device is not removed while a record with its name may be its own, though nobody was ever told of that way" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for enrolled_first in [false, true] {
+            for unlisted in [false, true] {
+                for then in ["same", "other", "none"] {
+                    idle_desk()?
+                    let (mine, theirs) = if enrolled_first { ("/desk/peers", "/desk/pairs") } else { ("/desk/pairs", "/desk/peers") }
+                    let pairing = std.sys.Fs.read_text("/desk/pairs/box.json")?
+                    if enrolled_first { save_peer("/desk", ssh_route(true, true))? }
+                    let k = keep(OWN_KEY)
+                    defer close_keeper(move k)
+                    if !enrolled_first { reach_box()? }
+                    // The other record is there and was never readable.
+                    if unlisted { std.sys.Fs.rename(theirs, "$theirs-away")? } else { put_text("$theirs/box.json", "{")? }
+                    if unlisted && enrolled_first { std.sys.Fs.write(theirs, b"")? }
+                    let w = PresenceWatch.new("/desk", .None)
+                    assert told_ids(mut w)? == ["changed $BOX"]
+                    std.sys.Fs.remove("$mine/box.json")?
+                    let d = only_news(mut w)?
+                    assert is_bare(d) && d.device.name == "box" && d.device.id == BOX
+                    for _ in 0..3 { assert told_ids(mut w)?.is_empty() && trouble_of(w) != "" }
+
+                    if unlisted && enrolled_first { std.sys.Fs.remove(theirs)? }
+                    if unlisted { std.sys.Fs.rename("$theirs-away", theirs)? }
+                    let id = if then == "same" { BOX } else { REPLY }
+                    let _gone: Option<()> = try std.sys.Fs.remove("$theirs/box.json")
+                    if then != "none" {
+                        put_text("$theirs/box.json", if enrolled_first { pairing.replace(BOX, id) } else { std.json.encode(Peer { id: id.clone(), ..ssh_route(true, true) }) })?
+                    }
+                    let want: Vec<str> = if then == "same" { ["changed $BOX"] } else if then == "other" { ["removed $BOX", "changed $REPLY"] } else { ["removed $BOX"] }
+                    assert told_ids(mut w)? == want && trouble_of(w) == "" && told_ids(mut w)?.is_empty()
+                    std.sys.Fs.remove_tree("/desk")?
+                }
+            }
+        }
+    }
+}
+
+test "only a record with exactly the same name holds up a removal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for name in ["Box", "box2", "shed"] {
+            idle_desk()?
+            put_text("/desk/peers/$name.json", "{")?
+            let w = PresenceWatch.new("/desk", .None)
+            assert news(mut w)? == "box paired unknown"
+            std.sys.Fs.remove("/desk/pairs/box.json")?
+            assert news(mut w)? == "box removed" && news(mut w)? == ""
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+/// Once the enrolments were read, and before the pairings are, the box is enrolled and not paired any more.
+layer MovesBetween: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == "/desk/pairs" && std.sys.Fs.exists("/desk/pairs/box.json")? {
+            std.sys.Fs.write("/desk/peers/box.json", std.bytes.of_str(std.json.encode(ssh_route(true, true))))?
+            std.sys.Fs.remove("/desk/pairs/box.json")?
+        }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "a device that is enrolled just as its pairing ends was never removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let w = PresenceWatch.new("/desk", .None)
+        assert news(mut w)? == "box paired unknown"
+        provide { MovesBetween } { assert is_bare(only_news(mut w)?) && trouble_of(w) == "" }
+        assert news(mut w)? == "box enrolled unknown" && news(mut w)? == ""
+    }
+}
+
+/// The box is paired just after the pairings were listed for the first time, so only a second look can find that.
+layer PairsAfterScan(record: str): std.sys.Fs needs { std.sys.Fs } {
+    let lists: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == "/desk/pairs" && lists.fetch_add(1, .Relaxed) == 1 {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write("$dir/box.json", std.bytes.of_str(record))?
+        }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "a pairing that only the second look found is remembered when its folder goes next" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        // Nobody had ever paired, or somebody had and there is an empty folder.
+        for was_made in [false, true] {
+            for ends in [false, true] {
+                idle_desk()?
+                let record = std.sys.Fs.read_text("/desk/pairs/box.json")?
+                if was_made { std.sys.Fs.remove("/desk/pairs/box.json")? } else { std.sys.Fs.remove_tree("/desk/pairs")? }
+                save_peer("/desk", ssh_route(true, true))?
+                let w = PresenceWatch.new("/desk", .None)
+                assert news(mut w)? == "box enrolled unknown" && trouble_of(w) == ""
+                std.sys.Fs.remove("/desk/peers/box.json")?
+                provide { PairsAfterScan(record) } { assert is_bare(only_news(mut w)?) && trouble_of(w) == "" }
+
+                std.sys.Fs.rename("/desk/pairs", "/desk/away")?
+                for _ in 0..3 { assert news(mut w)? == "" && trouble_of(w) == "pairs unlisted" }
+                // Its pairing ends while nobody can look, or only later.
+                if ends { std.sys.Fs.remove("/desk/away/box.json")? }
+                std.sys.Fs.rename("/desk/away", "/desk/pairs")?
+                if !ends {
+                    assert news(mut w)? == "box paired unknown" && trouble_of(w) == ""
+                    std.sys.Fs.remove("/desk/pairs/box.json")?
+                }
+                assert news(mut w)? == "box removed" && trouble_of(w) == "" && news(mut w)? == ""
+                std.sys.Fs.remove_tree("/desk")?
+            }
+        }
+    }
+}
+
+test "pairings that could not be listed and then are not there at all stay reported" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let w = PresenceWatch.new("/desk", .None)
+        provide { Unlistable("/desk/pairs", .Denied) } { assert news(mut w)? == "" && trouble_of(w) == "pairs unlisted" }
+        std.sys.Fs.rename("/desk/pairs", "/desk/away")?
+        for _ in 0..3 { assert news(mut w)? == "" && trouble_of(w) == "pairs unlisted" }
+        std.sys.Fs.rename("/desk/away", "/desk/pairs")?
+        assert news(mut w)? == "box paired unknown" && trouble_of(w) == ""
+    }
+}
+
+test "that a device was seen for the first time is news, and not that it was seen again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        idle_desk()?
+        let w = PresenceWatch.new("/desk", .None)
+        assert news(mut w)? == "box paired unknown"
+        for i in 0..5 {
+            reach_box()?
+            assert news(mut w)? == if i == 0 { "box paired unknown@1000" } else { "" }
+            wait_s(30)
+        }
+        // Its date is gone with the notes.
+        std.sys.Fs.remove_tree("/desk/seen")?
+        assert news(mut w)? == "box paired unknown" && news(mut w)? == ""
+    }
+}

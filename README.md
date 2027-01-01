@@ -140,7 +140,7 @@ presence: box last reached 91 s ago
 | `hako init --name NAME` | Sets up the Hako folder: `$HAKO_HOME`, or `~/.local/share/hako` |
 | `hako peer add NAME --ssh HOST --allow send,return` | Shows the other side's ID, asks you to confirm, then remembers it. Use `--local PATH` for a folder on this machine |
 | `hako peer remove NAME` | Stops all contact. Spell the name as you enrolled it |
-| `hako devices` | Lists this device and every one you enrolled or paired, with its ID, what is allowed and whether it answers. Contacts nobody. |
+| `hako devices` | Lists this device and every one you enrolled or paired, with its ID, what is allowed and whether it answers. Contacts nobody. With `--watch` it goes on and tells what changes |
 | `hako send FILE --to NAME` | Saves a copy, then tries to deliver it |
 | `hako sync` | Retries what is unsettled and collects replies |
 | `hako` | Lists items and their last known state |
@@ -179,6 +179,12 @@ IDs and keys are shown whole; they are cut short here.
 - **"Last seen" is a date** that also stays when `hakod` ends, until you remove the device.
 - **Only proof counts.** Over SSH that is the accepted host key and the enrolled ID. For a folder on this machine it is only the ID.
 - **It gives nobody any rights,** and stays on this machine. Other devices are not told whom you know or who answers.
+- **`--watch` tells a device again when something about it changes,** and not each time it answers. It looks once a second and writes nothing to the disk. If records cannot be read for a while, or their whole folder is gone, it says so, repeats nothing that they said, and does not call those devices removed. If a device is both enrolled and paired and only one of the two records cannot be read, the other one is still shown. "Removed" means that Hako looked again and the device has no record any more, and that no unreadable one with its name could be its own. If its records are gone but there is such an unreadable one, the device stays with its name and ID alone: "whether it is still enrolled or paired is not known". If a record that decides what this device may do cannot be read, it says "not known" for that, and not "may not". That can be the enrolment, which may forbid something, or the pairing, if the enrolment has no usable place. `hako devices` without `--watch` shows what the records that it can read allow, and names those that it cannot.
+- **A missing `peers/` folder forbids nothing.** Hako takes that for a folder in which no device is enrolled. So while it is moved away, a program may send files to a paired device, or collect its replies, although the enrolment forbids that. It refuses again once the folder is back. Stop `hakod` and `hako-paired` before you move or restore it.
+- **`--watch` ends when its reader closes the output or ends,** not when that only stops reading. For a pipe or a socket on this machine that is within about a second. On macOS a named pipe may show it only when something is told. Over TCP, a program that closed its end looks the same as one that only stopped sending, so there it ends only after it told something that nobody took, or once the other side resets the connection.
+- **If its reader stops but keeps the output open, `--watch` waits,** as other commands do, once the pipe is full. Until you read on, it does not look again, and tells neither news nor warnings. Then you first get what was held up, with the warnings of that look, although it may be over by now. After that comes the latest state, not every one in between. So read all the time, or close the output.
+- **Its warnings go to standard error, and nobody has to read them.** Each comes right after the news of the look that found it, once, and again if the trouble comes back. If they are not read, `--watch` goes on without them, and tells later what still holds. Many of them can take several looks. A warning that was begun is finished first, even if the trouble is over by then. One that was not begun is dropped if a later look finds the trouble gone.
+- **Give it a standard error of its own if you can.** If another program writes to the same one, that can take the room that was there, and then `--watch` waits after all. The words of both can also mix within a line. And if the watch ends with an error, as when its own output fails, it tells that as any command does, and waits if nobody reads it.
 - **Names are the ones you gave.** What a device calls itself is not shown. One that is both enrolled and paired is listed once if name and ID are the same.
 - **A pairing counts only for a program that uses the key of this device that it was made with.** `hako` does not read that key, so it says that this was not checked. Compare it with the key that `hako-paired setup` printed. After a new key, a program that is still running with the old one goes on letting the device in, so stop or restart it.
 - **A device that only another program can reach is not an error.** If a program enrolled it over a connection of its own, `hako devices` says that `hako` and `hakod` cannot reach it there. `hako sync` still passes over it and exits `1`.
@@ -239,6 +245,7 @@ The rules, the folder and the conversation are a library, `hako`, in `core/`. Th
 | `keeper.blood` | Whether a program keeps contact now, and which run of it |
 | `seen.blood` | Notes about who answered, taken during each contact |
 | `presence.blood` | What those notes say about now |
+| `watch.blood` | What changed since a program last asked |
 | `host.blood` | What a program with its own transport calls to pair and to let paired devices in |
 
 | File in `src/` | Holds |
@@ -295,6 +302,7 @@ Add the library by commit, because its names can change from one commit to the n
 | `list_entries`, `item_state` | Reads the items and their last known state |
 | `list_devices` | Lists this device and the enrolled and paired ones, with permissions and conflicts. Contacts nobody |
 | `list_states` | As `list_devices`, with whether each device answers, as the programs that keep contact found out |
+| `PresenceWatch.new`, `poll` | A subscription: what changed in that since you last asked |
 | `open_keeper`, `close_keeper` | Says that your program keeps contact, so that what it finds out counts for others |
 | `note_enrolled`, `note_paired` | Adds to that list what your program knows about reaching a device. Saves nothing |
 
@@ -314,9 +322,10 @@ Every report lists the expired items it met, again each time, so your program ke
 
 `list_devices` gives every device the presence `Unknown`. A program that contacts devices can note `Reached` or `Offline`, separately for an enrolment, by its ID and place, and for a pairing, by both proved keys. Both are about contacts that your program made since it started: `Reached` says how long ago the device answered, not that a connection is open, and `Offline` that the last try this way failed, maybe minutes ago. A device that was not tried is `Unknown`. A pairing that does not count takes no presence, and noting one never makes a pairing `Current`.
 
-`list_states` fills that in by itself, and says more: a `Liveness` for each way to a device, and when it was last seen. The library notes who answered in every contact that proves it, in `seen/` in the Hako folder. Two things decide whether that says something about now:
+`list_states` fills that in by itself, and says more: a `Liveness` for each way to a device, and when it was last seen. The library notes who answered in every contact that proves it, in `seen/` in the Hako folder. Three things decide whether that says something about now:
 
 - **A program has to keep contact.** Call `open_keeper` with your transport's identity and your usual and longest wait, and hold it for as long as your program contacts its devices. Without one there is only the date. It never fails, and `keeper_trouble` says why others see nothing. Open it before you contact anyone: a contact that began earlier gives only a date, also if it goes on. Of a device that calls this one, only what it asks after this side has answered its greeting counts, because the greeting may have waited in a queue. This relies on a caller that waits for that answer, as Hako does.
+- **You ask, and nobody calls you.** `PresenceWatch.poll` never waits. Call it about once a second, on any thread or in any program. It tells the latest state, not every one in between. A record that cannot be read, or a folder of them that cannot be listed or was there and is gone, is not a removal: the device stays with nothing known, and without what its record allowed. If all its records are gone, and one with its name cannot be read, that may be its own or not: then the device is told with neither an enrolment nor a pairing, and `Removed` or told in full once that is known. While a record that decides what this device may do there cannot be read, `rights_unknown` is true, and `may_send` and `may_collect` are false. That means "not known" and not "forbidden". Only the watch has this: `list_devices` and `list_states` show what the readable records allow, so look at their `unusable` and `unlisted`. None of them is a snapshot of a single moment. A record that is saved or replaced while they read can be missing until the next call.
 - **It is no permission.** Use `standing` and the calls themselves for that, never a `Liveness`. What a transport of your own proves about a device that is only enrolled is not known here, so such a contact is not noted, also if the record says `ssh` or `local`. For those only `Transport.Processes` with `Start.Program` counts, because it says with `take_dialed` that it went where the record says. Hako trusts that answer, so a layer of yours that goes elsewhere must not pass it on as if it went there.
 
 A list can be incomplete, so look at its `unusable` and `unlisted` too.
