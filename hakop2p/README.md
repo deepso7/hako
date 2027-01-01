@@ -154,14 +154,23 @@ Run this on both devices. Each picks its own address and port, finds every devic
 - **One wired or Wi-Fi network with a private address is used,** and no VPN, bridge, mobile modem or virtual machine's network. A phone or modem that poses as a wired network counts as one. With several, the one with the default route is used. If that does not settle it, `run` says which addresses there are and waits. Hako does not read the default route itself. It compares which address the system would use for two far-off places, so with unusual routes it can pick another network. Then choose with `--listen`.
 - **Only the main address of a network counts,** not further ones that it has. If `run` sees that address on several networks of this device, it says so and waits. It can miss an address with a label of its own on Linux, and a further address of a network on a Mac. So do not use `--lan` where another network of this device may have the same address.
 - **It does not know one network from another.** It goes by this device's address, so it does the same at home as in a café. Stop it, or name addresses, where you do not want this device to be seen.
-- **Everyone on that network can see this device's key and address,** because devices find each other with mDNS. mDNS goes by the chosen address and not by the hardware, so it also runs on any other network of this device that has the same address. The key is public and only paired devices are served, but others can recognise the device by it. If that matters, name addresses instead.
+- **Everyone on that network can see this device's key and address,** because devices find each other with mDNS. mDNS goes by the chosen address and not by the hardware, so it also runs on any other network of this device that has the same address, on Linux too. The key is public and only paired devices are served, but others can recognise the device by it. If that matters, name addresses instead.
 - **What it finds is only a hint.** Anyone on the network can claim to be anywhere. So `run` dials only addresses on this very network and only for paired keys, and says nothing before that key is proved. On Linux it also looks, right before each dial, whether the system now sends such packets straight out of this network, and does not dial if a VPN or a rule leads them elsewhere. On a Mac it can only look which address of this device would be used, and a VPN can use the same one. Someone there can still keep two devices from finding each other.
 - **`--listen ADDRESS` chooses the address,** for example in a container, or with a fixed port that your firewall lets in. The firewall must also let in UDP port 5353. Some networks, such as Wi-Fi for guests, keep devices apart, and then nothing is found.
 - **Without a network it waits** with nothing open that others could reach, and goes on by itself when there is one.
 
-**On a Mac,** mDNS also takes in packets for UDP port 5353 from the other networks, and drops them. Other programs may wait about a second longer when they look something up with Bonjour while `run --lan` runs. With `--listen` and `--peer` instead, nothing is searched or announced and this does not happen.
+**On Linux, `--lan` holds connections to the chosen network,** also when you choose it with `--lan --listen ADDRESS`. That has limits, which are below.
 
-**`--lan` does not hold connections to one network.** mDNS goes by the chosen address, as said above. Connections go where the system's routes send them. The look before each dial is only a look: a route can change afterwards, and answers to a device that calls are not looked at. If nothing may ever leave by another network, set that up in the system.
+- **The system's routes cannot lead a connection to another network,** neither what this device sends first nor its answers to a device that calls, also when a route changes meanwhile. MiniP2P asks the system before each packet. If a route or rule that it can see leads the packet to a VPN or forbids it, it is not sent. Contact is then lost, and works again once the rule is gone.
+- **A router on the same network can still come in between.** `run` dials only where the system goes straight to the other device. If a route changes after that, or for answers to a device that calls, packets may go through a router on the chosen network, and Hako does not see where that sends them.
+- **It cannot see all of the system's rules.** It misses those that go by a packet's mark, so a packet that such a rule would lead to a VPN or forbid may still be sent. What IPsec or `tc` redirects can still leave by another network. A rule that is added at the very moment of sending can miss that packet.
+- **If the system does not allow it, `run` says so and waits,** with nothing open that others could reach. It never goes on without the hold. Linux before 5.7 allows it only with the right `CAP_NET_RAW`, and before 5.1 not at all, unless your distribution changed that. Do not run Hako with more rights for this. Name addresses instead, without the hold.
+- **If the network's interface is removed and comes back,** also with the same name and address, `run` starts anew on it by itself.
+- **mDNS is not held.** It goes by the address, as said above.
+
+**On a Mac, `--lan` does not hold connections to one network.** They go where the system's routes send them. The look before each dial is only a look: a route can change afterwards, and answers to a device that calls are not looked at. The system also picks the address that mDNS packets come from, which can be another one of the same network.
+
+**With `--listen` and `--peer` but without `--lan`, nothing is held,** on Linux and on a Mac. Connections use the address that you named and go where the system's routes send them. If nothing may ever leave by another network there, set that up in the system.
 
 **A private address is not a firewall.** Everyone on that network can connect to the port, and so can whoever the network lets in from elsewhere, such as over a VPN or a forwarded port. They are cut off unless they are paired. Use this on networks that you trust, and limit who reaches the port with a firewall if you need to.
 
@@ -219,7 +228,7 @@ That also gives you `hako` and `minip2p`, at the versions this package names. `.
 | `queue_file` | Saves a file for a paired device, by the name you gave it. Needs no node, so it works beside a program that has one |
 | `check_route` | Whether an address can be passed to `sync_with`. Ask before `hako.save_paired`, or a mistyped one leaves a file that is sent later |
 | `sync_with` | Contacts one paired device: delivers what is unsettled and collects replies |
-| `open_lan_node` | As `open_node`, but picks the address itself, and finds devices on that one network |
+| `open_lan_node` | As `open_node`, but picks the address itself, finds devices on that one network, and on Linux holds connections to it |
 | `follow_lan` | Moves such a node when this device's network changed. Call it about twice a second |
 | `lan_state` | Where such a node is, or why it is nowhere or cannot look for devices |
 | `sync_found` | As `sync_with`, wherever the device is found |
