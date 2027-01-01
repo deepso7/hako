@@ -7,7 +7,7 @@ Package {
     caps: [.Fs, .Net, .Process, .Clock, .Random]
     test_caps: [.Env, .Scheduler]
     deps: [
-        Dep { name: "hako", source: .Git { url: "https://github.com/deepso7/hako.git", rev: "21a6a223183d124020eaf632cf2476bf105db2c5", path: "core" }, caps: [.Clock, .Fs, .Process, .Random] }
+        Dep { name: "hako", source: .Git { url: "https://github.com/deepso7/hako.git", rev: "f68844f0f363b17c25a1ceae47e1fc2b8131caf4", path: "core" }, caps: [.Clock, .Fs, .Process, .Random] }
         Dep { name: "minip2p", source: .Git { url: "https://github.com/deepso7/minip2p-blood.git", tag: "v0.18.2" }, allow_ffi: true }
     ]
     // No C of its own. Blood asks for this where a layer over the binding is provided, and for `std.os.Libc`,
