@@ -17,6 +17,12 @@ priv fn printed_code(out: str) -> str {
     code
 }
 
+/// What a code has to say about this system, as a word and as what is read from it. It goes by what is on the disk, because
+/// the program goes by what it was built for.
+priv fn system_here() -> (str, hako.Platform) needs { std.sys.Fs } {
+    if is_there("/System/Library/CoreServices") { ("macos", .MacOs) } else { ("linux", .Linux) }
+}
+
 test "both devices learn what the other one says it is, and it goes with the pairing" {
     provide { std.sys.Host, std.os.Libc } {
         std.test.with_temp_dir("hakop2p") { root =>
@@ -24,9 +30,13 @@ test "both devices learn what the other one says it is, and it goes with the pai
             let first = run_accept(desk.home, code_of(box)?, ["box", "--type", "laptop"], "yes #\n")?
             assert first.code == 0 && !first.out.contains("may not have been kept") && !first.out.contains("code --type")
             assert kept_claims(desk.home)? is .Some(c) && c.kind == .Server && c.files && c.replies && !c.more
+            let (word, system) = system_here()
+            assert kept_claims(desk.home)? is .Some(p) && p.platform == system
+            assert std.sys.Fs.read_text("${desk.home}/box.claims")?.contains("\"platform\":\"$word\"")
             // The code that this printed is all that the other side needs.
             let second = run_accept(box.home, printed_code(first.out), ["desk"], "yes #\n")?
-            assert second.code == 0 && kept_claims(box.home)? is .Some(d) && d.kind == .Laptop && d.platform != .Unknown
+            assert second.code == 0 && kept_claims(box.home)? is .Some(d) && d.kind == .Laptop && d.platform == system
+            assert std.sys.Fs.read_text("${box.home}/desk.claims")?.contains("\"platform\":\"$word\"")
             // Without a type the code is as it always was, and it says where to get a better one.
             assert printed_code(second.out).contains(":other:files+replies:${box.id}:${box.key}:box") && second.out.contains("hako-paired code --type TYPE")
 
