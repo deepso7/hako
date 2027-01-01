@@ -150,7 +150,7 @@ priv fn left_behind(program: str, hakod: str, east: Device, west: Device)
 /// Why nobody was dialed. With any other reason somebody was.
 priv const NOT_DIALED: [str; 5] = [
     "it was not found on this network", "the system does not go to it straight over this network",
-    "this device is not on a private network", "the network is changing", "the network changed",
+    "this device has no private network that it can use now", "the network is changing", "the network changed",
 ]
 
 /// How often the device's log says that it dialed `other` and did not get through. The same reason several times in a row

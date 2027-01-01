@@ -327,7 +327,7 @@ priv fn dialable(node: Shared<Mutex<Node>>, address: str) -> Vec<str>
     let since = std.sys.Clock.now()
     let elsewhere = false
     while true {
-        if lan_state(node).route.is_none() { fail hako.Lost { reason: "this device is not on a private network" } }
+        if lan_state(node).route.is_none() { fail hako.Lost { reason: "this device has no private network that it can use now" } }
         let (routes, missing) = routes_out(node, key)
         if !routes.is_empty() {
             let out: Vec<str> = []

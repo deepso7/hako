@@ -163,6 +163,34 @@ test "a node without a usable network dials nobody, keeps its key and waits" {
     }
 }
 
+test "a contact does not deny a network that is there and cannot be used, and nothing else is used instead" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            make_key("$root/key")?
+            // This machine cannot listen there.
+            let links: Mutex<Vec<Link>> = Mutex.new([link("eth0", "10.255.255.77", true)])
+            defer { let _ = Mutex.into_inner(move links) }
+            let asked = Mutex.new(0u64)
+            defer { let _ = Mutex.into_inner(move asked) }
+            provide { Pretend(links, asked) } {
+                let node = open_lan_node("$root/key", .None)?
+                defer close_node(move node)
+                let lost: str = provide { OwnWay } {
+                    try {
+                        let _ = dialable(node, "$FOUND/p2p/$BOX_KEY")?
+                        ""
+                    } catch { hako.Lost { reason } => reason }
+                }
+                assert lost == "this device has no private network that it can use now"
+                // The cause itself is told by the node.
+                let now = lan_state(node)
+                assert now.route.is_none() && now.trouble is .Some(why) && why.starts_with("cannot use /ip4/10.255.255.77/udp/0/quic-v1 now: ")
+                assert node_route(node).starts_with("/ip4/127.0.0.1/")
+            }
+        }?
+    }
+}
+
 test "a node moves only when nobody holds a connection of the old endpoint" {
     provide { std.sys.Host, minip2p.Native } {
         std.test.with_temp_dir("hakop2p") { root =>
