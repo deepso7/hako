@@ -432,7 +432,8 @@ priv fn serve_until_stopped(
         let work = fork {
             say(hello)
             greeted.notify_all()
-            // Here, because nobody may be reading it, and that must not keep the program from stopping.
+            // Here, because nobody may be reading it, and that must not keep the program from stopping. Until there is room
+            // for it no caller is answered.
             if warning is .Some(why) { complain(why) }
             serve_for_ever(node, home, heard, whom)
             ended.store(true, .Release)

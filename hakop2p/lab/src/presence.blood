@@ -67,7 +67,8 @@ priv fn show_presence(program: str, hakod: str, root: str)
     forged_presence(program, root, east, west)?
 }
 
-/// Watches for twice as long as one answer counts. So it takes new ones, and each of those makes the age smaller.
+/// Watches for twice as long as one answer counts. So it takes new ones, and each of those makes the age smaller. Both
+/// sides dial here, and an answer may come from either contact, so this does not show that each of them keeps its pace.
 priv fn stay_idle(at: Device, other: str)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem, Failed } {
     let (since, answers, age): (u64, u64, u64) = (std.sys.Clock.now(), 0, 0)
@@ -93,8 +94,10 @@ priv fn has_stage(d: Device, seconds: u64) -> bool needs { std.sys.Fs, std.sys.C
     false
 }
 
-/// The west has a whole file and cannot save it. So the conversation goes on far longer than a device is recent. The west
-/// only answers here, because a dial from there at the same moment could replace the very connection that is watched.
+/// The west has a whole file and cannot save it. So the conversation stays open, and is watched for 20 seconds. That is
+/// longer than the 15 for which a device is recent here. It shows neither a whole transfer nor the 45 seconds for which
+/// movement counts. The west only answers here, because a dial from there at the same moment could replace the very
+/// connection that is watched.
 priv fn talk_long(program: str, file: str, east: Device, west: Device)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.sys.Nonzero, hako.Problem, Failed } {
