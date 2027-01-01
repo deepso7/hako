@@ -228,11 +228,11 @@ test "a power cut after words whose last flush failed leaves the pairing as it w
             provide { Unflushable("/box/claims") } {
                 assert !save_as_seen_claimed("/box", identity_of(OWN_KEY), desk_card(), consent, seen, .Some(words.clone()))?
             }
-            assert read_pairing("/box", "desk")? is .Some(p) && claims_of("/box", p).is_some()
+            assert read_pairing("/box", "desk")? is .Some(p) && claims_of("/box", p, stamp_of("/box", true, "desk")).is_some()
             std.sim.Disk.crash(seed)
             assert ask_code("/box", identity_of(KEY), DESK, .Accept)?.is_none()
             let .Some(q) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is not paired" } }
-            if claims_of("/box", q) is .Some(c) {
+            if claims_of("/box", q, stamp_of("/box", true, "desk")) is .Some(c) {
                 assert c.platform == .Linux && c.kind == .Server && c.files
                 stayed += 1
             } else {
@@ -331,7 +331,7 @@ test "after a disk error and a power cut the words are whole or gone, and never 
                         // Whatever became of the words, a pairing that was reported stays, beside the enrolment that was seen.
                         if kept is .Some(k) {
                             assert ask_code("/box", identity_of(KEY), DESK, .Accept)?.is_none() && found is .Some(p)
-                                && (!k || (claims_of("/box", p) is .Some(c) && c.platform == .Linux && c.kind == .Server))
+                                && (!k || (claims_of("/box", p, stamp_of("/box", true, "desk")) is .Some(c) && c.platform == .Linux && c.kind == .Server))
                             if !k { lost += 1 }
                             if k { if seed == 0 { passes += 1 } } else { passes = 0 }
                         } else {
@@ -348,7 +348,7 @@ test "after a disk error and a power cut the words are whole or gone, and never 
                         save_pairing("/box", identity_of(OWN_KEY), desk_card(), consent)?
                         std.sim.Disk.crash(seed + 200)
                         let .Some(p) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is not paired" } }
-                        assert claims_of("/box", p).is_none()
+                        assert claims_of("/box", p, stamp_of("/box", true, "desk")).is_none()
                     }
                 }
             }
@@ -379,7 +379,7 @@ test "a power cut never puts an enrolment beside a pairing with words that the u
                 }
                 assert save_as_seen_claimed("/box", identity_of(OWN_KEY), desk_card(), agree("desk", desk_card()), seen, .Some(words.clone()))?
                 std.sim.Disk.crash(seed)
-                assert peer_names("/box")?.is_empty() == removed && read_pairing("/box", "desk")? is .Some(p) && claims_of("/box", p).is_some()
+                assert peer_names("/box")?.is_empty() == removed && read_pairing("/box", "desk")? is .Some(p) && claims_of("/box", p, stamp_of("/box", true, "desk")).is_some()
             }
         }
     }
@@ -981,6 +981,92 @@ test "a claims folder that is a link, a file or unknown changes no record and no
             assert std.sys.Fs.list("/far")?.len() == 1 && std.sys.Fs.read_text("/far/$far")? == kept && !std.sys.Fs.exists("/nowhere")?
             if bad is .PlainFile { assert std.sys.Fs.read_text("/desk/claims")? == "mine" }
         }
+    }
+}
+
+/// What the box has after it was ended and paired again with the same keys, and with other rights and words, as of the
+/// moment when a look does `when` for the `nth` time.
+layer PairedAnew(when: str, nth: u64): std.sys.Fs needs { std.sys.Fs } {
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if "open $path" == when && seen.fetch_add(1, .Relaxed) + 1 == nth { swap_in_anew()? }
+        std.sys.Fs.open(path, how)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if "stat $path" == when && seen.fetch_add(1, .Relaxed) + 1 == nth { swap_in_anew()? }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+priv fn swap_in_anew() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename("/anew/pair", "/desk/pairs/box.json")?
+    std.sys.Fs.rename("/anew/words", claims_path("/desk", "box"))?
+}
+
+/// Pairs the box, and has all of another pairing of it with the same keys at hand for `PairedAnew`.
+priv fn claimed_twice() needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Problem, std.json.Bad, std.Malformed } {
+    let was = claimed_box()?
+    std.sys.Fs.make_dir_all("/anew")?
+    put_text("/anew/pair", std.json.encode(Pairing { accept: true, ..was.clone() }))?
+    let st = std.sys.Fs.stat("/anew/pair")?
+    let old = std.json.decode<ClaimRecord>(std.sys.Fs.read_text(claims_path("/desk", "box"))?)?
+    let record = Stamp { inode: st.inode, inode_hi: st.inode_hi, modified: st.modified.ns }
+    assert !was.accept && record != old.record
+    put_text("/anew/words", std.json.encode(ClaimRecord { record, words: words_of("macos", "phone", "files"), ..old }))?
+}
+
+/// Whether the box may send files here, and the system that it named.
+priv fn row_of(d: KnownDevice) -> (bool, Option<Platform>) fails { Problem } {
+    let .Some(p) = d.paired else { fail Problem { text: "the box is not paired" } }
+    (p.accept, if d.claims is .Some(c) { .Some(c.platform) } else { .None })
+}
+
+test "a row has no words of another pairing than the one that it shows, and the next look has those of the new one" {
+    let (none, mac): (Option<Platform>, Option<Platform>) = (.None, .Some(.MacOs))
+    for (when, nth, want) in [
+        // Before anything of it was looked at, so all is of the new one.
+        ("stat /desk/pairs/box.json", 1u64, (true, mac)),
+        ("open /desk/pairs/box.json", 1, (true, none)), ("open ${claims_path("/desk", "box")}", 1, (false, none)),
+        ("stat /desk/pairs/box.json", 2, (false, none)),
+    ] {
+        for first in [true, false] {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                claimed_twice()?
+                let listed = provide { PairedAnew(when, nth) } { known(list_devices("/desk", .None)?, "box", BOX)? }
+                assert row_of(listed)? == want && !std.sys.Fs.exists("/anew/pair")?
+                assert row_of(known(list_devices("/desk", .None)?, "box", BOX)?)? == (true, mac)
+            }
+            // The same for a subscriber, at its first look or once it was told of the old one.
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                claimed_twice()?
+                let w = PresenceWatch.new("/desk", .None)
+                if !first { assert row_of(told_as(w.poll()?, BOX)?.device)? == (false, Option<Platform>.Some(.Linux)) }
+                let news = provide { PairedAnew(when, nth) } { w.poll()? }
+                let d = told_as(news, BOX)?
+                assert news.len() == 1 && row_of(d.device)? == want && !d.rights_unknown && trouble_of(w) == ""
+                let next = w.poll()?
+                if want == (true, mac) { assert next.is_empty() } else { assert next.len() == 1 && row_of(told_as(next, BOX)?.device)? == (true, mac) }
+                assert w.poll()?.is_empty()
+            }
+        }
+    }
+}
+
+test "a pairing whose record cannot be told apart is shown without words, and has them once it can" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = claimed_box()?
+        let w = PresenceWatch.new("/desk", .None)
+        assert told_as(w.poll()?, BOX)?.device.claims.is_some()
+        provide { Hidden("/desk/pairs/box.json") } {
+            let news = w.poll()?
+            let d = told_as(news, BOX)?
+            assert news.len() == 1 && d.device.paired.is_some() && d.device.claims.is_none() && !d.rights_unknown && trouble_of(w) == ""
+            assert w.poll()?.is_empty() && box_claims()?.is_none()
+        }
+        let back = w.poll()?
+        assert back.len() == 1 && told_as(back, BOX)?.device.claims.is_some() && w.poll()?.is_empty()
     }
 }
 

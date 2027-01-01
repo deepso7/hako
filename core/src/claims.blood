@@ -150,11 +150,15 @@ priv fn forget_claims(home: str, name: str) needs { std.sys.Fs } {
 }
 
 /// What the device in `p` said when this pairing was made, whatever it was allowed since. Counts only for the very record
-/// that is there now. One that says the same and was made later, also by a program that knows no claims, is another one.
-priv fn claims_of(home: str, p: Pairing) -> Option<Claims> needs { std.sys.Fs } {
+/// that `p` was read from, as far as a `Stamp` can tell. One that says the same and was made later, also by a program that
+/// knows no claims, is another one.
+///
+/// `record` has to be from before `p` was read. If the pairing was made anew since then, before or after it was read, its
+/// words are for another record, and there are none now.
+priv fn claims_of(home: str, p: Pairing, record: Option<Stamp>) -> Option<Claims> needs { std.sys.Fs } {
     let .Some(r) = read_claims(home, p) else { return .None }
-    // Looked at last. If the pairing was made anew meanwhile, this is not the record that the words are for.
-    if stamp_of(home, true, p.name) != .Some(r.record) { return .None }
+    // Looked at last, so that they do not outlive their pairing either.
+    if record != .Some(r.record) || stamp_of(home, true, p.name) != record { return .None }
     let at = try { std.time.parse_rfc3339(r.at)? } catch { std.Malformed { .. } => return .None }
     .Some(understand(r.words, at))
 }
