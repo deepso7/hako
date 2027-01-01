@@ -888,6 +888,33 @@ test "what only the second look finds hides a device's words exactly if it would
     }
 }
 
+test "a field of a later version is passed over in what a device said, and another version is not read at all" {
+    for (from, to, shown) in [
+        ("{\"v\":1,", "{\"v\":1,\"trusted\":true,", true), ("\"words\":{", "\"words\":{\"accept\":\"yes\",", true),
+        ("{\"v\":1,", "{\"v\":2,", false), ("{\"v\":1,", "{\"v\":0,", false),
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            old_desk()?
+            upgrade_home("/desk")?
+            assert pair_claimed(words_of("linux", "robot", "files+fly"))?
+            let .Some(was) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is not paired" } }
+            let good = std.sys.Fs.read_text(claims_path("/desk", "box"))?
+            let text = good.replace(from, to)
+            assert text != good
+            put_text(claims_path("/desk", "box"), text)?
+            assert box_claims()?.is_some() == shown && ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotAllowed)
+            // Changing what the box may do keeps words that are not known, and drops a field that is not, or all of it.
+            assert change_code(was, false, true)?.is_none() && box_claims()?.is_some() == shown
+            if shown {
+                let now = std.sys.Fs.read_text(claims_path("/desk", "box"))?
+                assert now.contains("robot") && now.contains("files+fly") && !now.contains("trusted") && !now.contains("accept")
+            } else {
+                assert !std.sys.Fs.exists(claims_path("/desk", "box"))?
+            }
+        }
+    }
+}
+
 /// What is in the folders that decide what a device may do, and in the Hako folder itself.
 priv fn deciding_records() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let out = ""

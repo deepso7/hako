@@ -163,7 +163,11 @@ priv fn claims_of(home: str, p: Pairing, record: Option<Stamp>) -> Option<Claims
     .Some(understand(r.words, at))
 }
 
-/// What is kept for the name, ID and keys in `p`. Anything that is damaged or from a later version is nothing.
+/// What is kept for the name, ID and keys in `p`. Anything that is damaged, or has another `v`, is nothing.
+///
+/// A field that is not known is passed over, and not kept when `carry_claims` writes the rest. A pairing with one is
+/// refused, because that could be a limit on what it allows. This allows nothing. So a later version may add what this one
+/// can do without, and has to raise `v` for what changes the meaning of the rest.
 priv fn read_claims(home: str, p: Pairing) -> Option<ClaimRecord> needs { std.sys.Fs } {
     if !has_claims_dir(home) { return .None }
     try {
