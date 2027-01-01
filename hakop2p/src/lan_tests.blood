@@ -322,9 +322,14 @@ test "connections are held to an interface on Linux unless the system refuses, a
             if !(std.os.target() is .Linux) {
                 assert refused.is_none()
             } else if refused is .Some(e) {
-                // Not every system allows this for one that is there. The lab needs one that does.
-                assert e.cause == .InterfaceUnavailable && e.message.contains("`$name`")
-                assert e.message.contains("was not found") == !there
+                // Not every system allows this for one that is there, and only these two answers say so. The lab needs one
+                // that does.
+                let why: Vec<str> = if there {
+                    ["`$name`: bind socket to interface failed (permission denied)", "`$name` cannot be enforced on this platform: kernel does not support"]
+                } else {
+                    ["`$name` was not found"]
+                }
+                assert e.cause == .InterfaceUnavailable && why.any { w => e.message.contains(w) }
             } else {
                 assert there
             }
