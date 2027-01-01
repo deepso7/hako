@@ -729,11 +729,13 @@ test "a device that is enrolled just as its pairing ends keeps nothing that it s
     }
 }
 
-test "a conflict that one look misses lets that look show what the paired device said, and nothing of the other one" {
+test "a conflict that only the second look finds hides what the paired device said at once, and is named by the next one" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let _ = claimed_box()?
         pair_far()?
         let .Some(before) = box_claims()? else { fail Problem { text: "nothing was kept" } }
+        let twin = PresenceWatch.new("/desk", .Some(identity_of(OWN_KEY)))
+        assert told_as(twin.poll()?, BOX)?.device.claims.is_some()
         // Another device is enrolled under the name.
         put_peer(known_as("box", REPLY))?
         let w = PresenceWatch.new("/desk", .Some(identity_of(OWN_KEY)))
@@ -744,15 +746,21 @@ test "a conflict that one look misses lets that look show what the paired device
             assert d.clashes == [Clash.Name] && d.claims.is_none()
         }
 
-        // It is replaced by a third one, which only the second look finds. So this look knows of no conflict, and no trouble
-        // says so. It does know that some enrolment may forbid something.
+        // It is replaced by a third one, which only the second look finds. That one names no conflict, but nobody can tell
+        // any more who said it. Some enrolment may forbid something, as before.
         put_peer(known_as("box", ITEM))?
         provide { ChangesMidway("/desk/peers", .Blink) } {
             let news = w.poll()?
             assert news.len() == 2 && news[0] is .Removed { id, .. } && id == REPLY
             let d = told_as(news, BOX)?
             assert d.rights_unknown && !d.device.may_send && !d.device.may_collect && d.device.clashes.is_empty()
-            assert d.device.claims is .Some(c) && is_same_claims(c, before) && trouble_of(w) == ""
+            assert d.device.claims.is_none() && trouble_of(w) == ""
+        }
+        // The same for one that was told what the box said, and nothing is told of the other device.
+        provide { ChangesMidway("/desk/peers", .Blink) } {
+            let news = twin.poll()?
+            let d = told_as(news, BOX)?
+            assert news.len() == 1 && d.rights_unknown && d.device.clashes.is_empty() && d.device.claims.is_none()
         }
         // The next look reads all of it.
         let next = w.poll()?
@@ -767,5 +775,54 @@ test "a conflict that one look misses lets that look show what the paired device
         let d = told_as(last, BOX)?.device
         assert last.len() == 2 && d.clashes.is_empty() && d.may_send && d.may_collect && d.claims is .Some(e) && is_same_claims(e, before)
         assert w.poll()?.is_empty()
+    }
+}
+
+test "what only the second look finds hides a device's words exactly if it would be a conflict with it" {
+    let own = identity_of(OWN_KEY)
+    let pairing = Pairing { v: LAYOUT, name: "box", id: BOX, identity: identity_of(KEY), mine: own.clone(), accept: true }
+    for (dir, text, want) in [
+        ("peers", std.json.encode(known_as("box", BOX)), Vec<Clash>.new()),
+        ("peers", std.json.encode(known_as("box", FAR)), [Clash.Id]),
+        ("pairs", std.json.encode(pairing), []),
+        ("pairs", std.json.encode(Pairing { id: FAR, ..pairing.clone() }), [.Id]),
+        ("pairs", std.json.encode(Pairing { identity: identity_of(OTHER_KEY), ..pairing.clone() }), [.Key]),
+        ("pairs", std.json.encode(Pairing { mine: identity_of(OTHER_KEY), ..pairing.clone() }), [.Role]),
+        ("pairs", std.json.encode(Pairing { identity: own.clone(), mine: identity_of(KEY), ..pairing.clone() }), [.Role]),
+        // Its own two keys cannot meet, which says nothing about another device.
+        ("pairs", std.json.encode(Pairing { identity: own.clone(), ..pairing.clone() }), []),
+    ] {
+        // Under a name of its own, and under one that differs from that of the other record only in case.
+        for name in ["far", "Box"] {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                old_desk()?
+                upgrade_home("/desk")?
+                put_pairing(name, FAR, OTHER_KEY)?
+                let .Some(far) = read_pairing("/desk", name)? else { fail Problem { text: "far is not paired" } }
+                assert keep_claims("/desk", far, words_of("macos", "phone", "files"))
+                let w = PresenceWatch.new("/desk", .Some(own.clone()))
+                let first = told_as(w.poll()?, FAR)?
+                assert first.device.claims.is_some()
+
+                put_text("/desk/$dir/box.json", text)?
+                let clashes: Vec<Clash> = if name == "Box" { [.Name] } else { [] }
+                for c in want { clashes.push(c) }
+                provide { ChangesMidway("/desk/$dir", .Blink) } {
+                    let news = w.poll()?
+                    if clashes.is_empty() {
+                        assert news.is_empty()
+                    } else {
+                        // Only the words are gone. That look names no conflict and judges nothing by one.
+                        let d = told_as(news, FAR)?
+                        assert news.len() == 1 && d.device.claims.is_none() && d.device.clashes.is_empty() && d.device.standing == first.device.standing
+                        assert d.device.may_send == first.device.may_send && !d.rights_unknown && trouble_of(w) == ""
+                    }
+                }
+                // As the rules for a whole list say.
+                let listed = known(list_devices("/desk", .Some(own.clone()))?, name, FAR)?
+                assert listed.clashes == clashes && listed.claims.is_some() == clashes.is_empty()
+                if !clashes.is_empty() { assert told_as(w.poll()?, FAR)?.device.clashes == clashes }
+            }
+        }
     }
 }

@@ -90,7 +90,8 @@ pub struct KnownDevice {
     /// or is missing. This is still shown then, if this pairing itself can be read. So look at `unusable` and `unlisted`.
     ///
     /// Both can be empty and a clash hidden all the same: a record that is changed, replaced or removed while the records
-    /// are read can be missed, and nothing says so. The device said this itself, so never allow anything because of it.
+    /// are read can be missed, and nothing says so. `PresenceWatch` looks once more for some of these, and leaves this out
+    /// if it finds a clash then, but it can miss one too. The device said this itself, so never allow anything because of it.
     pub claims: Option<Claims> = .None
 }
 
@@ -243,6 +244,13 @@ priv fn find_clashes(mut all: Devices) {
         if d.paired is .Some(p) && !can_meet(p) { clashes.push(.Ends) }
         all.known[i].clashes = clashes
     }
+}
+
+/// Whether `a` and `b`, read from the same folder, would be marked for each other as `find_clashes` does. One name and ID
+/// are one device.
+priv fn contradicts(a: KnownDevice, b: KnownDevice) -> bool {
+    if a.name == b.name && a.id == b.id { return false }
+    std.text.eq_ignore_ascii_case(a.name, b.name) || a.id == b.id || has_same_key(a, b) || has_mixed_roles(a, b)
 }
 
 priv fn can_meet(p: Pairing) -> bool {
