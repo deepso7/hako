@@ -71,20 +71,16 @@ priv struct ClaimRecord {
     words: ClaimWords
 }
 
-priv fn claims_dir(home: str) -> str { "$home/claims" }
-
-/// Not `.json`, so this is never the name of a pairing, an enrolment or `device.json`, wherever the folder leads.
-priv fn claims_path(home: str, name: str) -> str { "${claims_dir(home)}/$name.claims" }
-
-/// Whether `claims/` is a folder itself. If it is a link or a file, is missing, or cannot be looked at, nothing in it is
-/// read, written or removed.
-///
-/// Another program can still put a link there right after this, because a folder cannot be held open for what comes next.
-/// Then a file called `NAME.claims` may be read, written or removed where that leads, or the temporary one that it is written
-/// as. No other name ever is, so no record that decides anything is touched then either.
-priv fn has_claims_dir(home: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.lstat(claims_dir(home))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+/// Whose words a record has, also one of another version.
+@derive(std.Json)
+priv struct ClaimOwner {
+    name: str
 }
+
+/// In the Hako folder itself, because a folder for them could be a link to the records that decide something. The ending
+/// comes last, so no name of a device makes this the path of anything else that Hako keeps there. A link at this path is
+/// never followed: it is not read, and it is replaced and not written through.
+priv fn claims_path(home: str, name: str) -> str { "$home/$name.claims" }
 
 /// Later versions may have other words, so these are kept, but nothing that is not a word.
 priv fn are_words(w: ClaimWords) -> bool { is_words(w.platform) && is_words(w.kind) && is_words(w.can) }
@@ -113,10 +109,6 @@ priv fn keep_claims(home: str, p: Pairing, words: ClaimWords) -> bool needs { st
 
 priv fn write_claims(home: str, r: ClaimRecord) -> bool needs { std.sys.Fs } {
     try {
-        // Flushed also when it was there: whoever made it may have died before that.
-        let _ = make_dir(claims_dir(home))?
-        sync_dir(home)?
-        if !has_claims_dir(home) { return false }
         write_record(claims_path(home, r.name), std.json.encode(r))?
         true
     } catch {
@@ -137,15 +129,21 @@ priv fn carry_claims(home: str, now: Pairing, before: Option<Stamp>) needs { std
     }
 }
 
-/// Leaves nothing behind of a device that is not paired under `name` any more. The caller holds the folder's lock. If it
-/// fails, what is left counts for no other pairing, see `claims_of`.
+/// Removes the words of a device that is not paired under `name` any more. The caller holds the folder's lock. What is left
+/// counts for no other pairing, see `claims_of`.
+///
+/// Only if the record itself says exactly that name. On a disk that ignores case the path also leads to the words of a
+/// device whose name is spelled otherwise, and the name of the file does not tell: it keeps the spelling of an earlier one.
+/// So one that does not say whose it is stays.
 priv fn forget_claims(home: str, name: str) needs { std.sys.Fs } {
-    if !has_claims_dir(home) { return }
+    let path = claims_path(home, name)
     let _gone: Option<()> = try {
-        // By the exact name, as for the records. A disk that ignores case would take those of another one.
-        if std.sys.Fs.list(claims_dir(home))?.any({ e => e.name == "$name.claims" }) { std.sys.Fs.remove(claims_path(home, name))? }
+        if read_record(path)? is .Some(text) {
+            if std.json.decode<ClaimOwner>(text)?.name != name { return }
+            std.sys.Fs.remove(path)?
+        }
         // Also when it is gone already: the removal before this one may have failed to.
-        sync_dir(claims_dir(home))?
+        sync_dir(home)?
     }
 }
 
@@ -169,7 +167,6 @@ priv fn claims_of(home: str, p: Pairing, record: Option<Stamp>) -> Option<Claims
 /// refused, because that could be a limit on what it allows. This allows nothing. So a later version may add what this one
 /// can do without, and has to raise `v` for what changes the meaning of the rest.
 priv fn read_claims(home: str, p: Pairing) -> Option<ClaimRecord> needs { std.sys.Fs } {
-    if !has_claims_dir(home) { return .None }
     try {
         let .Some(text) = read_record(claims_path(home, p.name))? else { return .None }
         let r = std.json.decode<ClaimRecord>(text)?

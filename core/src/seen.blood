@@ -16,9 +16,7 @@ priv const MISSED_AGAIN_NS: u64 = 5 * SEC
 /// How often a note at the start or end of a contact tries to get its turn, 5 milliseconds apart.
 priv const TURNS: u64 = 20
 
-/// Tells one saved record from every other one, also from one that says the same and was saved later under that name, as far
-/// as the disk does: by the number of its file and when that was written. A snapshot of the disk can keep both. And where
-/// times are coarse and numbers are used again, a record that was removed and saved anew at once can have both of the old.
+/// Tells one saved record from every other one, also from one that says the same and was saved later under that name.
 @derive(std.Json, Copy, Eq)
 priv struct Stamp {
     inode: u64

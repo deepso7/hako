@@ -103,7 +103,7 @@ test "a pairing needs the very enrolment that the user saw, or none if they saw 
                     if before == after {
                         assert code.is_none() && pairs_now()? == "box ${reviewed_box()}\n"
                     } else {
-                        assert code is .Some(.Conflict) && pairs_now()? == "" && !std.sys.Fs.exists("/desk/claims")?
+                        assert code is .Some(.Conflict) && pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))?
                         // Asked again, the user sees what is there now.
                         assert either_code(claimed, look_at_box()?)?.is_none()
                     }
@@ -162,7 +162,7 @@ test "a pairing that was not seen like this is refused before anything is flushe
                 put_peer(known_as(name, BOX))?
                 put_text("/notes", "")?
                 assert provide { LockWatched } { either_code(claimed, seen)? } is .Some(.Conflict)
-                assert std.sys.Fs.read_text("/notes")? == "lock\nunlock\n" && pairs_now()? == "" && !std.sys.Fs.exists("/desk/claims")?
+                assert std.sys.Fs.read_text("/notes")? == "lock\nunlock\n" && pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))?
             }
         }
     }
@@ -201,7 +201,7 @@ test "a pairing is not saved in a folder that became another one, whatever else 
                     }
                     assert code is .Some(got) && got == want
                     assert std.sys.Fs.read_text("/notes")? == if before_call { "" } else { "lock\nunlock\n" }
-                    assert pairs_now()? == "" && !std.sys.Fs.exists("/desk/claims")?
+                    assert pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))?
                 }
             }
         }
@@ -230,7 +230,7 @@ test "a folder that is gone or from a later version, and a card that was not con
                 Problem { code, .. } => code == .NotAllowed
                 _ => ?
             }
-            assert refused && pairs_now()? == "" && !std.sys.Fs.exists("/desk/claims")?
+            assert refused && pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))?
         }
     }
 }
@@ -256,7 +256,7 @@ test "a pairing needs the whole records of the held items as the user saw them, 
                 let code = provide { WrittenBeforeLock("/desk/out/$ITEM/item.json", changed.clone()), LockWatched } { either_code(claimed, seen)? }
                 // Refused after a single look, and before the receipt of the reply is flushed.
                 assert code is .Some(.Conflict) && std.sys.Fs.read_text("/notes")? == "lock\nreview\nunlock\n"
-                assert pairs_now()? == "" && !std.sys.Fs.exists("/desk/claims")?
+                assert pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))?
                 assert std.sys.Fs.read_text("/desk/out/$ITEM/item.json")? == changed
                 // The calls that take IDs still compare only those.
                 assert new_code("box", [ITEM])?.is_none() && reviewed_code("box", [ITEM])?.is_none()
@@ -282,7 +282,7 @@ test "the order of the held items does not matter, and one that is there twice s
             for held in wrong {
                 assert either_code(claimed, BeforePairing { held: held.clone(), ..seen.clone() })? is .Some(.Conflict)
             }
-            assert pairs_now()? == "" && !std.sys.Fs.exists("/desk/claims")? && either_code(claimed, BeforePairing { held: [b, a], ..seen })?.is_none()
+            assert pairs_now()? == "" && !std.sys.Fs.exists(claims_path("/desk", "box"))? && either_code(claimed, BeforePairing { held: [b, a], ..seen })?.is_none()
             assert std.sys.Fs.exists(claims_path("/desk", "box"))? == claimed
         }
     }

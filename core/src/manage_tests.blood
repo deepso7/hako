@@ -1140,7 +1140,7 @@ layer LockWatched: std.sys.Fs needs { std.sys.Fs } {
         if path.starts_with("/desk/out/") || path.starts_with("/desk/pinned/") { note_step("flush receipt")? }
         if path == "/desk/peers" { note_step("flush enrolments")? }
         if path == "/desk/pairs" { note_step("flush pairing")? }
-        if path == "/desk/claims" { note_step("flush claims")? }
+        if path == "/desk" { note_step("flush home")? }
     }
     ..
 }
@@ -1204,7 +1204,9 @@ test "one exclusive lock is held from the review of the held items until the pai
             let wrong: Vec<str> = [REPLY]
             // `pair_as_seen` also relies on which enrolments there are.
             let peers = if call == "seen" || call == "claimed" { "flush enrolments\n" } else { "" }
-            let claims = if call == "claimed" { "save claims\nflush claims\n" } else { "" }
+            let claims = if call == "claimed" { "save claims\nflush home\n" } else { "" }
+            // For a new folder of pairings. One that is there already is changed in place.
+            let folder = if call == "change" { "" } else { "flush home\n" }
             for held in [wrong, []] {
                 put_text("/notes", "")?
                 let code = provide { LockWatched } { grant_code(call, was, held)? }
@@ -1216,7 +1218,7 @@ test "one exclusive lock is held from the review of the held items until the pai
                 // Letting it collect hands over no files, so only the replies matter for that.
                 let flushes = if call == "change" { 2 } else { 3 }
                 assert code.is_none()
-                assert notes == "lock\nreview\n${"flush receipt\n".repeat(flushes)}${peers}save\nflush pairing\n${claims}unlock\n"
+                std.test.assert_eq("the steps of $call", notes, "lock\nreview\n${"flush receipt\n".repeat(flushes)}${peers}${folder}save\nflush pairing\nflush home\n${claims}unlock\n")
             }
         }
     }
