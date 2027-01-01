@@ -4,7 +4,8 @@ namespace hako
 
 pub enum PresenceEvent {
     /// The device is new to the subscriber, or was enrolled, paired or allowed something else, or what is known about
-    /// reaching it changed. That it was seen again is not told.
+    /// reaching it changed, or only `KnownDevice.claims` did. So this alone is no sign that it may do anything else now.
+    /// That it was seen again is not told.
     Changed { device: WatchedDevice }
     /// It is neither enrolled nor paired any more under this name and ID, as far as every record with that name tells.
     /// If another device has the name now, this comes before that one is told.

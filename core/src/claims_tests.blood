@@ -72,6 +72,14 @@ test "what a device said is kept with its pairing, and only in words that are kn
         let c = understand(words_of(platform, kind, "files+admin+files"), std.time.Timestamp { ns: 0 })
         assert c.platform == is_platform && c.kind == is_kind && c.files && !c.replies && c.more
     }
+    for (can, files, replies, more) in [
+        ("files", true, false, false), ("files+replies", true, true, false), ("replies+files+files", true, true, false),
+        ("files+", true, false, true), ("+", false, false, true), ("file", false, false, true),
+    ] {
+        let c = understand(words_of("linux", "server", can), std.time.Timestamp { ns: 0 })
+        assert is_words(can) && c.files == files && c.replies == replies && c.more == more
+    }
+    assert is_words(std.text.repeat("a", MAX_WORD)) && !is_words(std.text.repeat("a", MAX_WORD + 1))
 }
 
 test "words that are none are not kept, and the device is paired all the same" {

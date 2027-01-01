@@ -8,11 +8,18 @@ priv const MAX_WORD: u64 = 32
 
 /// The words of the device as it gave them, such as "linux", "laptop" and "files+replies". Do not show these: a device
 /// can say anything, also "trusted". `KnownDevice.claims` has only what this version knows.
+///
+/// **Each of the three has to be 1 to 32 bytes of `a` to `z` and `+`.** So no capitals, digits, spaces or hyphens, and not
+/// empty. If one of them is anything else, none of the three is kept: `pair_as_seen_claimed` answers false, and the device
+/// is paired all the same. Words that fit and that this version does not know are kept, for a later one that may.
 @derive(std.Json)
 pub struct ClaimWords {
+    /// "linux", "macos", "ios" or "android". Anything else is `Platform.Unknown`.
     pub platform: str
+    /// "laptop", "desktop", "server", "phone" or "tablet". Anything else is `DeviceKind.Unknown`.
     pub kind: str
-    /// What it can do, with "+" between the words.
+    /// What it can do, with "+" between the words: "files" and "replies". Anything else between them sets `Claims.more`,
+    /// also nothing at all, as in "files+".
     pub can: str
 }
 
