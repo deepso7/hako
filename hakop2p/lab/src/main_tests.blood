@@ -23,6 +23,18 @@ test "claims are forged only on a made-up device, from its own address" {
     assert !is_device(["lo", "eth0", "enp3s0"], links, "10.77.0.4")
 }
 
+test "one packet is made up only on a device of the lab, between two places that nobody can choose" {
+    let names = ["lo", "eth0", "wan0", "docker0", "vpn0", "wwan0"]
+    assert is_home(names, 1, 1)
+    // Without one of its addresses or with one twice, without its VPN, and beside a network with a real name.
+    assert !is_home(names, 0, 1) && !is_home(names, 1, 0) && !is_home(names, 2, 1) && !is_home(["lo", "eth0"], 1, 1)
+    assert !is_home(["lo", "eth0", "vpn0", "enp3s0"], 1, 1) && !is_home([], 1, 1)
+    for name in ["hill", "dale"] {
+        assert poke_from(name) is .Some(p) && p.ours != p.theirs && p.ours.starts_with("$NET.") && p.theirs.starts_with("$NET.")
+    }
+    for name in ["", "desk", "10.77.0.11", "8.8.8.8"] { assert poke_from(name).is_none() }
+}
+
 test "this machine is not the lab" {
     provide { std.sys.Host } {
         // Linux says otherwise, and macOS says nothing.

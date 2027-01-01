@@ -1,0 +1,418 @@
+namespace hakop2p.lab
+
+// What `run --lan` sends once the system's routes, or its network itself, change while it is in contact. The look before
+// each dial says nothing about that, and `lead_astray` is about that look. Two more devices, and all of it in the lab.
+//
+// A VPN that stays silent proves nothing alone. So each time an ordinary program sends one packet to the same place right
+// after, and that one has to leave by the VPN.
+
+priv const HILL: str = "10.77.0.11"
+priv const DALE: str = "10.77.0.12"
+/// Large enough that much of it is left when its receiver is halted.
+priv const LARGE: u64 = 64_000_000
+/// What an ordinary program sends at once, as much as the first packet of a connection has.
+priv const POKE_BYTES: u64 = 1200
+/// The networks of these two on which nothing is ever sent. Their VPN is not among them because of `poke`.
+priv const NEVER: [str; 3] = ["wan0", "docker0", "wwan0"]
+/// Of what `run` says when it has no network.
+priv const NO_NETWORK: str = "no wired or Wi-Fi network"
+
+// One packet of an ordinary program
+
+/// Where `poke` sends from and to. There are only these two, and nobody can name another place.
+priv struct Poke {
+    ours: str
+    /// The device's own address on its VPN.
+    vpn: str
+    theirs: str
+}
+
+priv fn poke_from(name: str) -> Option<Poke> {
+    match name {
+        "hill" => .Some(Poke { ours: HILL, vpn: "10.99.0.11", theirs: DALE })
+        "dale" => .Some(Poke { ours: DALE, vpn: "10.99.0.12", theirs: HILL })
+        _ => .None
+    }
+}
+
+/// Whether this can only be the namespace of that device. `ours` and `vpn` say how many interfaces have its two addresses,
+/// also one that is down.
+priv fn is_home(names: [str], ours: u64, vpn: u64) -> bool {
+    names.any({ n => n == "vpn0" }) && names.all({ n => n == "lo" || PRETENDED.any({ p => p == n }) }) && ours == 1 && vpn == 1
+}
+
+/// Sends one packet from port 4000 of the device to port 4001 of the other one, from a socket that is tied to no network.
+/// Does nothing unless this is that device in the lab and the system leads it to the VPN, whose other end is nobody.
+priv fn poke(name: str)
+    needs { std.sys.Net, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, Failed } {
+    check_pretended()?
+    let .Some(p) = poke_from(name) else { fail Failed { why: "there is no such device, so this does nothing" } }
+    let (home, led) = provide { hakop2p.Links.System } {
+        let (ours, theirs) = (hakop2p.Spot { ip: p.ours.clone(), port: 4000 }, hakop2p.Spot { ip: p.theirs.clone(), port: 4001 })
+        (is_home(interfaces()?, hakop2p.Links.holders(p.ours)?, hakop2p.Links.holders(p.vpn)?), hakop2p.Links.leads_out("vpn0", ours, theirs))
+    }
+    if !home { fail Failed { why: "this is not that device of the lab, so this does nothing" } }
+    if !led { fail Failed { why: "the system does not lead to the VPN, so this does nothing" } }
+    let fd = std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr.parse(p.ours)?, port: 4000 })?
+    defer std.sys.Net.close_quiet(move fd)
+    let packet: Vec<u8> = Vec.filled(POKE_BYTES, 0)
+    let _ = std.sys.Net.send_to(fd, .V4 { ip: std.sys.Ipv4Addr.parse(p.theirs)?, port: 4001 }, packet)?
+}
+
+// What the devices did
+
+/// What an interface sent or took in since it was made.
+@derive(Copy)
+priv struct Traffic {
+    bytes: u64
+    packets: u64
+}
+
+/// `way` is "TX:" or "RX:".
+priv fn traffic(d: Device, link: str, way: str) -> Traffic
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, Failed } {
+    let words = run("in ${d.name} ip -s -o link show dev $link")?.split(way)[1].split("\\")[1].split(" ").filter { w => !w.is_empty() }
+    try {
+        Traffic { bytes: std.num.parse_u64(words[0])?, packets: std.num.parse_u64(words[1])? }
+    } catch {
+        _ => fail Failed { why: "cannot read what $link of ${d.name} sent" }
+    }
+}
+
+/// Fails unless the device sent nothing by its VPN since `before`, and an ordinary program then does.
+priv fn only_others_leave(d: Device, before: Traffic, what: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, Failed } {
+    expect(traffic(d, "vpn0", "TX:")?.packets == before.packets, "nothing of ${d.name} leaves by its VPN $what")?
+    let me = std.sys.Fs.resolve("/proc/self/exe")?
+    let _ = run("in ${d.name} $me poke ${d.name}")?
+    let now = traffic(d, "vpn0", "TX:")?
+    // Exactly that one, so there still is nothing else.
+    expect(now.packets == before.packets + 1 && now.bytes >= before.bytes + POKE_BYTES, "and a packet of an ordinary program does")?
+}
+
+/// What a device has of a file that is on its way. Each time that a file is offered it gets a new name.
+priv struct Part {
+    name: str
+    size: u64
+}
+
+/// The largest one, if there is any now.
+priv fn part_at(d: Device) -> Option<Part> needs { std.sys.Fs } {
+    try {
+        let found: Option<Part> = .None
+        for stage in std.sys.Fs.list("${d.home}/tmp")? {
+            for file in std.sys.Fs.list("${d.home}/tmp/${stage.name}/file")? {
+                let size = std.sys.Fs.stat("${d.home}/tmp/${stage.name}/file/${file.name}")?.len
+                if !(found is .Some(f) && f.size >= size) { found = .Some(Part { name: stage.name.clone(), size }) }
+            }
+        }
+        found
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Waits for more than `size` bytes, and looks often, because the rest may come within a moment.
+priv fn has_more(d: Device, size: u64, seconds: u64) -> Option<Part> needs { std.sys.Fs, std.sys.Clock } {
+    let since = std.sys.Clock.now()
+    while std.sys.Clock.now() - since < seconds * SECOND {
+        if part_at(d) is .Some(p) && p.size > size { return .Some(p.clone()) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+/// What the device has once nothing was added for 3 seconds, or `.None` if something still comes after `seconds`.
+priv fn stands_still(d: Device, seconds: u64) -> Option<Part> needs { std.sys.Fs, std.sys.Clock } {
+    let since = std.sys.Clock.now()
+    let (last, changed) = (part_at(d), since)
+    while std.sys.Clock.now() - since < seconds * SECOND {
+        std.sys.Clock.sleep(std.time.millis(50))
+        let now = part_at(d)
+        let same = now is .Some(n) && last is .Some(l) && n.name == l.name && n.size == l.size
+        if !same { changed = std.sys.Clock.now() }
+        last = now
+        if last.is_some() && std.sys.Clock.now() - changed >= 3 * SECOND { return last }
+    }
+    .None
+}
+
+/// Stops the program where it is, until `go_on`. It cannot notice anything meanwhile.
+priv fn halt(c: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failed } {
+    signal(c, 19)?
+    for _ in 0..400 {
+        if std.sys.Fs.read_text("/proc/${c.pid()}/stat")?.split(") ")[1].starts_with("T") { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail Failed { why: "a program could not be halted" }
+}
+
+priv fn go_on(c: std.sys.IoChild) needs { std.sys.Process } fails { Failed } { signal(c, 18)? }
+
+/// What Linux says of the device's `eth0` in one line, which begins with its number.
+priv fn eth0_of(d: Device) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    run("in ${d.name} ip -o link show dev eth0")?
+}
+
+/// Brings the network of the hill back after it was down, with the default route that Linux dropped.
+priv fn bring_back(hill: Device)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero, Failed } {
+    let _ = run("in hill ip link set eth0 up")?
+    let _ = run("in hill ip route replace default via $NET.1")?
+    for _ in 0..100 {
+        if eth0_of(hill)?.contains("LOWER_UP") { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Failed { why: "the network did not come back" }
+}
+
+/// Keeps the device from saving what it has whole, so that this can be looked at however fast it comes.
+priv fn unsaved(d: Device, then: () -> () fails E) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let lock = std.sys.Fs.open("${d.home}/lock", .Read)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    then()?
+}
+
+/// Waits for a good part of the file and halts its receiver, so that the sender surely has something left to send.
+priv fn catch_part(to: Device, receiver: std.sys.IoChild)
+    -> Part needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failed } {
+    if has_more(to, 3_000_000, 60).is_none() { fail Failed { why: "no large file is on its way to ${to.name}" } }
+    halt(receiver)?
+    let .Some(part) = part_at(to) else { fail Failed { why: "the file was gone before ${to.name} was halted" } }
+    // What it was sent and did not read yet is far less than this.
+    if part.size + 8_000_000 > LARGE { fail Failed { why: "${to.name} was halted too late, with ${part.size} bytes" } }
+    part
+}
+
+/// Fails unless the rest of `part` comes too. A file that is offered once more gets another name, so this is the very
+/// conversation that it began in. One conversation has one stream, so its connection should be the same too, but nothing
+/// here looks at that.
+priv fn completes(to: Device, part: Part, what: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let whole = has_more(to, LARGE - 1, 60)
+    expect(whole is .Some(w) && w.name == part.name && w.size == LARGE, "the same conversation goes on $what")?
+}
+
+// What is tested
+
+priv fn hold_routes(program: str, root: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, hako.Problem, Failed } {
+    let (first, second) = (make_space("hill")?, make_space("dale")?)
+    defer std.sys.IoChild.abort(move first)
+    defer std.sys.IoChild.abort(move second)
+    let me = std.sys.Fs.resolve("/proc/self/exe")?
+    expect(refuses("$me poke hill")? && refuses("in hill $me poke hill")?, "no packet is made up where there is no device")?
+    plug_in("hill", "11")?
+    plug_in("dale", "12")?
+    expect(refuses("in hill $me poke hill")? && refuses("in hill $me poke dale")? && refuses("in hill $me poke desk")?, "nor while the system does not lead to the VPN, nor for another device")?
+    let (hill, dale) = (set_up(program, root, "hill")?, set_up(program, root, "dale")?)
+    pair(program, hill, dale)?
+    pair(program, dale, hill)?
+    for (d, other) in [(hill.clone(), DALE), (dale.clone(), HILL)] {
+        let _ = run("in ${d.name} ip route add $NET.0/24 dev vpn0 table 77")?
+        // Then what is led there leaves as it is, and not only a question of Linux about who has the address.
+        let _ = run("in ${d.name} ip neigh replace $other lladdr 02:00:00:00:00:01 dev vpn0 nud permanent")?
+        // Otherwise Linux drops the answers of the other one while a route leads elsewhere, and a file stops because of that.
+        let strict = run("in ${d.name} cat /proc/sys/net/ipv4/conf/all/rp_filter /proc/sys/net/ipv4/conf/eth0/rp_filter")?.lines()
+        expect(strict.len() == 2 && (strict.contains("2") || !strict.contains("1")), "${d.name} takes in packets whatever its routes are")?
+    }
+    let file = "$root/file-routes"
+    std.sys.Fs.write(file, std.rand.stream_bytes(4, LARGE))?
+
+    let b = start_with(program, dale, "run --lan --listen /ip4/$DALE/udp/4001/quic-v1 --every 300")?
+    defer std.sys.IoChild.abort(move b)
+    {
+        // Often, because after content was cut off it waits for as long as this.
+        let a = start_with(program, hill, "run --lan --every 10 --longest 10")?
+        defer std.sys.IoChild.abort(move a)
+        expect(says(hill, "in contact with dale", 60) && says(dale, "in contact with hill", 60), "the hill and the dale find each other")?
+        // For 5 seconds MiniP2P may still replace the connection, if both dialed.
+        std.sys.Clock.sleep(std.time.millis(7_000))
+        lead_caller_away(program, file, hill, dale, b)?
+        lead_reply_away(program, file, "$root/file", hill, dale, a)?
+        blink(program, file, hill, dale, a, b)?
+        go_down(program, file, hill, dale, b)?
+        make_anew(program, "$root/file", hill, dale, a)?
+        stay_tied(program, file, hill, dale, b)?
+    }
+    answer_caller(program, hill, dale)?
+    // This also covers the time between those looks. It only counts, so it does not tell whose packets they were.
+    for (d, pokes) in [(hill.clone(), 4u64), (dale.clone(), 2)] {
+        expect(traffic(d, "vpn0", "TX:")?.packets == pokes, "${d.name} never sent more by its VPN than the $pokes packets that were made up")?
+    }
+    for d in [hill, dale] { expect(is_silent_on(d, NEVER)?, "${d.name} sent nothing on its other networks, all the time")? }
+}
+
+/// The system leads to the VPN in the middle of a file that the hill sends.
+priv fn lead_caller_away(program: str, file: str, hill: Device, dale: Device, b: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, hako.Problem, Failed } {
+    for (what, change) in [
+        ("once a route leads there", "route add $DALE/32 dev vpn0"),
+        ("once a rule for UDP leads there", "rule add ipproto 17 dport 4001 lookup 77"),
+    ] {
+        send_led_away(program, file, hill, dale, b, what, change)?
+    }
+}
+
+priv fn send_led_away(program: str, file: str, hill: Device, dale: Device, b: std.sys.IoChild, what: str, change: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, hako.Problem, Failed } {
+    let before = received(dale)?
+    unsaved(dale) { =>
+        queue(program, hill, file, "dale")?
+        stays_off(hill, dale, b, what, change)?
+    }?
+    expect(gets(dale, before + 1, 30)?, "and the file arrives")?
+    expect(is_settled(hill, 30)?, "and the hill knows")?
+}
+
+/// The same for a reply that the dale hands to the hill, which only ever goes to the one that asks for it. It answers `small`,
+/// which is sent first.
+priv fn lead_reply_away(program: str, file: str, small: str, hill: Device, dale: Device, a: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, hako.Problem, Failed } {
+    let there = received(dale)?
+    queue(program, hill, small, "dale")?
+    expect(gets(dale, there + 1, 60)? && is_settled(hill, 30)?, "the dale gets a file to answer")?
+    let asked = newest(dale, small)?.id.clone()
+    let before = received(hill)?
+    unsaved(hill) { =>
+        let _ = hako.save_reply(dale.home, asked, file)?
+        stays_off(dale, hill, a, "once a rule leads its answers there", "rule add ipproto 17 sport 4000-4001 lookup 77")?
+    }?
+    expect(gets(hill, before + 1, 30)?, "and the reply arrives")?
+    expect(is_settled(dale, 30)?, "and the dale knows")?
+}
+
+/// A file is on its way between the two. Changes the routes of its sender, and later takes that back.
+priv fn stays_off(from: Device, to: Device, receiver: std.sys.IoChild, what: str, change: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Failed } {
+    let part = catch_part(to, receiver)?
+    let before = traffic(from, "vpn0", "TX:")?
+    let _ = run("in ${from.name} ip $change")?
+    go_on(receiver)?
+    // Its answers still get to the sender, which so has room to send. Hako and MiniP2P give up after 30 seconds, so this
+    // has to be over well before.
+    let .Some(still) = stands_still(to, 12) else {
+        fail Failed { why: "the file still came from ${from.name} over its old network $what" }
+    }
+    expect(still.name == part.name && still.size < LARGE, "a file from ${from.name} stops $what")?
+    only_others_leave(from, before, what)?
+    let _ = run("in ${from.name} ip ${change.replace(" add ", " del ")}")?
+    completes(to, part, "when that is over")?
+}
+
+/// The network of the hill is gone for a moment and back before the hill looks. This is only about the conversation, which
+/// would also go on without being tied to a network.
+priv fn blink(program: str, file: str, hill: Device, dale: Device, a: std.sys.IoChild, b: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, hako.Problem, Failed } {
+    let (before, gaps) = (received(dale)?, lines_with(hill, NO_NETWORK))
+    unsaved(dale) { =>
+        queue(program, hill, file, "dale")?
+        let part = catch_part(dale, b)?
+        halt(a)?
+        let _ = run("in hill ip link set eth0 down")?
+        expect(eth0_of(hill)?.contains("state DOWN"), "the network of the hill is down for a moment")?
+        bring_back(hill)?
+        go_on(a)?
+        go_on(b)?
+        completes(dale, part, "after that")?
+    }?
+    expect(lines_with(hill, NO_NETWORK) == gaps, "and it never said that it had no network")?
+    expect(gets(dale, before + 1, 30)? && is_settled(hill, 30)?, "and the file arrives, and the hill knows")?
+}
+
+/// The network of the hill is down for longer, and meanwhile Linux leads to the other device by the VPN. The hill may find
+/// out before it sends anything more, so this does not tell what kept it from using the VPN.
+priv fn go_down(program: str, file: str, hill: Device, dale: Device, b: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, hako.Problem, Failed } {
+    let before = received(dale)?
+    let _ = run("in hill ip route add $NET.0/24 dev vpn0 metric 5000")?
+    queue(program, hill, file, "dale")?
+    let _ = catch_part(dale, b)?
+    let sent = traffic(hill, "vpn0", "TX:")?
+    let _ = run("in hill ip link set eth0 down")?
+    std.sys.Clock.sleep(std.time.millis(4_000))
+    expect(eth0_of(hill)?.contains("state DOWN"), "the network of the hill is down for longer")?
+    only_others_leave(hill, sent, "while its own network is down")?
+    bring_back(hill)?
+    let _ = run("in hill ip route del $NET.0/24 dev vpn0 metric 5000")?
+    go_on(b)?
+    // The dale may have to give up the old conversation first, and the file may come in either one. Whether anything of it
+    // was sent twice is not looked at.
+    expect(gets(dale, before + 1, 120)?, "and the file arrives once it is back")?
+    expect(is_settled(hill, 60)?, "and the hill knows")?
+}
+
+/// The network of the hill is replaced by another one with the same name and address before the hill looks. What is tied to
+/// the old one stays closed for good, so the hill has to begin anew by itself.
+priv fn make_anew(program: str, file: str, hill: Device, dale: Device, a: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Failed } {
+    let there = "on the local network at /ip4/$HILL/"
+    let (gaps, places, before) = (lines_with(hill, NO_NETWORK), lines_with(hill, there), received(dale)?)
+    let old = eth0_of(hill)?.split(":")[0].clone()
+    halt(a)?
+    for line in [
+        "ip link del hill-0", "ip link add hill-0 type veth peer name eth0 netns $SPACES/hill", "ip link set hill-0 master br0 up",
+        "in hill ip addr add $HILL/24 dev eth0",
+    ] {
+        let _ = run(line)?
+    }
+    bring_back(hill)?
+    expect(eth0_of(hill)?.split(":")[0] != old, "the hill has another network with the same name and address")?
+    go_on(a)?
+    // It picks a port each time, so this is a new line.
+    expect(says_again(hill, there, places, 30), "the hill begins anew on it")?
+    expect(lines_with(hill, NO_NETWORK) == gaps, "and it never said that it had no network")?
+    queue(program, hill, file, "dale")?
+    expect(gets(dale, before + 1, 90)?, "and a file arrives")?
+}
+
+/// After it began anew the hill is tied to its network as before. This has a rule for UDP and no route, because the dale may
+/// still send to the hill's old port, and Linux's own answer to that would follow a route.
+priv fn stay_tied(program: str, file: str, hill: Device, dale: Device, b: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, hako.Problem, Failed } {
+    expect(is_settled(hill, 30)?, "and the hill knows")?
+    // As at the start, for a connection that MiniP2P may still replace.
+    std.sys.Clock.sleep(std.time.millis(7_000))
+    send_led_away(program, file, hill, dale, b, "once a rule leads there after it began anew", "rule add ipproto 17 dport 4001 lookup 77")?
+}
+
+/// The hill calls, and the system leads the answers of the dale to its VPN from the first one on. The hill makes one contact
+/// at a given address, so it looks for nobody and announces nothing.
+priv fn answer_caller(program: str, hill: Device, dale: Device)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, Failed } {
+    let call = "sync dale --at /ip4/$DALE/udp/4001/quic-v1 --listen /ip4/$HILL/udp/0/quic-v1"
+    // Otherwise it would get no answer in any case.
+    expect(says(dale, "on the local network at /ip4/$DALE/udp/4001/", 10), "the dale is there to be called")?
+    let failed = lines_with(hill, "could not reach dale (")
+    let _ = run("in dale ip rule add ipproto 17 sport 4000-4001 lookup 77")?
+    let sent = traffic(dale, "vpn0", "TX:")?
+    let (heard, said) = (traffic(dale, "eth0", "RX:")?, traffic(hill, "eth0", "TX:")?)
+    {
+        let c = start_with(program, hill, call)?
+        defer std.sys.IoChild.abort(move c)
+        expect(c.wait_within(90 * SECOND)? is .Some(.Code(3)) && lines_with(hill, "could not reach dale (") > failed, "the hill gets no answer once a rule leads the answers away")?
+    }
+    // No other program runs on the hill, though Linux itself may send a little. What came to the dale can be from others too,
+    // so this only shows that its network took in enough, and the call that works below shows that calls get there.
+    let calls = traffic(hill, "eth0", "TX:")?
+    let came = traffic(dale, "eth0", "RX:")?
+    expect(calls.packets >= said.packets + 3 && calls.bytes >= said.bytes + 3 * POKE_BYTES, "though it sent at least 3 packets, and as much as 3 first ones have")?
+    expect(came.packets - heard.packets >= calls.packets - said.packets, "and at least as many came to the dale, from whomever")?
+    only_others_leave(dale, sent, "when somebody calls")?
+    let _ = run("in dale ip rule del ipproto 17 sport 4000-4001 lookup 77")?
+    let c = start_with(program, hill, call)?
+    defer std.sys.IoChild.abort(move c)
+    expect(c.wait_within(90 * SECOND)? is .Some(.Code(0)), "and the dale answers again once that is over")?
+}
