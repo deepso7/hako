@@ -30,7 +30,7 @@ test "one packet is made up only on a device of the lab, between two places that
     assert !is_home(names, 0, 1) && !is_home(names, 1, 0) && !is_home(names, 2, 1) && !is_home(["lo", "eth0"], 1, 1)
     assert !is_home(["lo", "eth0", "vpn0", "enp3s0"], 1, 1) && !is_home([], 1, 1)
     for name in ["hill", "dale"] {
-        assert poke_from(name) is .Some(p) && p.ours != p.theirs && p.ours.starts_with("$NET.") && p.theirs.starts_with("$NET.")
+        assert poke_from(name) is .Some(p) && p.ours != p.theirs && p.ours.starts_with("$NET.") && p.theirs.starts_with("$NET.") && p.vpn.starts_with("10.99.0.")
     }
     for name in ["", "desk", "10.77.0.11", "8.8.8.8"] { assert poke_from(name).is_none() }
 }

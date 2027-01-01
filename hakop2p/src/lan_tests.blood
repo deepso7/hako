@@ -311,7 +311,7 @@ test "trouble with mDNS is told until it is over, and moves nobody" {
     assert lan.deaf == "" && !lan.stale
 }
 
-test "connections are held to an interface on Linux, and macOS goes on without that" {
+test "connections are held to an interface on Linux unless the system refuses, and macOS goes on without that" {
     provide { std.sys.Host, minip2p.Native } {
         for (name, there) in [(if std.os.target() is .Linux { "lo" } else { "lo0" }, true), ("hako-none", false)] {
             let config = minip2p.Config.new().with_listen(NOWHERE).with_protocol(PROTOCOL)
@@ -319,10 +319,14 @@ test "connections are held to an interface on Linux, and macOS goes on without t
                 minip2p.Endpoint.open_config(hold_to(move config, name))?.close()
                 .None
             } catch { e => .Some(e) }
-            if there || !(std.os.target() is .Linux) {
+            if !(std.os.target() is .Linux) {
                 assert refused.is_none()
+            } else if refused is .Some(e) {
+                // Not every system allows this for one that is there. The lab needs one that does.
+                assert e.cause == .InterfaceUnavailable && e.message.contains("`$name`")
+                assert e.message.contains("was not found") == !there
             } else {
-                assert refused is .Some(e) && e.cause == .InterfaceUnavailable && e.message.contains(name)
+                assert there
             }
         }
     }
