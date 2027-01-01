@@ -103,11 +103,12 @@ priv fn code_of(side: Side) -> str
 
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
 
-/// All that the folder knows about paired devices, byte for byte.
+/// All pairings in the folder, byte for byte. If there are none, the names of what devices said about themselves, so that
+/// "" means that nothing of a device was kept.
 priv fn pairs_text(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let out = ""
-    if !std.sys.Fs.exists("$home/pairs")? { return out }
-    for e in std.sys.Fs.list("$home/pairs")? { out.push("${e.name} ${std.text.from_utf8_lossy(std.sys.Fs.read("$home/pairs/${e.name}")?)}\n") }
+    if std.sys.Fs.exists("$home/pairs")? { for e in std.sys.Fs.list("$home/pairs")? { out.push("${e.name} ${std.text.from_utf8_lossy(std.sys.Fs.read("$home/pairs/${e.name}")?)}\n") } }
+    if out.is_empty() { for e in std.sys.Fs.list(home)? { if e.name.contains(".claims") { out.push("${e.name}\n") } } }
     out
 }
 
@@ -366,7 +367,7 @@ layer Meanwhile(home: str, path: str, nth: u64, what: str): std.sys.Fs needs { s
 }
 
 /// Pairs the desk with the box while `what` happens, as `accept` does or as a script does with `pair`. Answers why it
-/// failed, or "" if it did not.
+/// failed, or "" if it did not. What the box says about itself can be kept unless a folder is in its place.
 priv fn pair_meanwhile(desk: Side, box: Side, scripted: bool, path: str, nth: u64, what: str) -> str
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let home = desk.home.clone()
@@ -379,7 +380,9 @@ priv fn pair_meanwhile(desk: Side, box: Side, scripted: bool, path: str, nth: u6
                 assert_said(std.sys.Stdio.Capture.stdout_text()?.contains("Paired box"))?
             } else {
                 let mine = link_key(desk.key)
-                pair_confirmed(home, mine, card, Terms { name: "box", accept: true, collect: false }, look_first(home, mine, card, "box")?)?
+                let offer = Offer { card, platform: "linux", kind: "server", can: "files" }
+                let kept = pair_confirmed(home, mine, offer, Terms { name: "box", accept: true, collect: false }, look_first(home, mine, offer.card, "box")?)?
+                if kept == is_blocked(home) { fail hako.Problem { text: "it is wrong about what was kept" } }
             }
             ""
         } catch {
@@ -390,11 +393,24 @@ priv fn pair_meanwhile(desk: Side, box: Side, scripted: bool, path: str, nth: u6
     }
 }
 
+/// Puts a folder that is not empty where Hako keeps what the box says about itself, so that this cannot be saved.
+priv fn block_claims(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$home/box.claims")?
+    std.sys.Fs.write("$home/box.claims/mine", b"not Hako's")?
+}
+
+/// Whether that folder is there, just as it was made.
+priv fn is_blocked(home: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.list("$home/box.claims")?.len() == 1 && std.sys.Fs.read("$home/box.claims/mine")? == b"not Hako's" } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 priv fn assert_said(said: bool) fails { hako.Problem } { if !said { fail hako.Problem { text: "it did not say that it paired" } } }
 
 test "a key or ID that changes while a pairing is saved is told, and what another program saved then stays" {
     provide { std.sys.Host, minip2p.Native } {
-        for scripted in [false, true] {
+        for (scripted, stuck) in [(false, false), (false, true), (true, false)] {
             // `accept` looks at the key once more before it saves, and `pair` when it starts. After saving, both look again.
             for (path, nth, what, said) in [
                 ("lock", 1u64, "", ""),
@@ -416,11 +432,13 @@ test "a key or ID that changes while a pairing is saved is told, and what anothe
                         v: hako.LAYOUT, name: "box", id: box.id.clone(), identity: link_key(box.key), mine: next, collect: true,
                     })
                     std.sys.Fs.write("${desk.home}/next.pairing", std.bytes.of_str(theirs))?
+                    if stuck { block_claims(desk.home)? }
 
                     let went = pair_meanwhile(desk, box, scripted, "${desk.home}/$path", nth, what)?
+                    assert is_blocked(desk.home) == stuck
                     if said.starts_with("this folder") {
                         // The library looks at the ID while it holds the lock, and then saves nothing.
-                        assert went.contains(said) && !is_there("${desk.home}/pairs/box.json")
+                        assert went.contains(said) && !is_there("${desk.home}/pairs/box.json") && is_there("${desk.home}/box.claims") == stuck
                         return
                     }
                     if said.is_empty() { assert went.is_empty() } else { assert went.contains("this command saved box") && went.contains(said) }
@@ -434,6 +452,8 @@ test "a key or ID that changes while a pairing is saved is told, and what anothe
                         assert steps[0].contains("Only if the pairing there is not the one you want") && steps[1].contains("--allow")
                     }
                     let now = std.text.from_utf8_lossy(std.sys.Fs.read("${desk.home}/pairs/box.json")?)
+                    // What it said goes with the pairing that it was saved for, and with no other one.
+                    assert kept_claims(desk.home)?.is_some() == (!scripted && !stuck && !what.contains("other pairing"))
                     if what.contains("other pairing") { assert now == theirs } else { assert now.contains(desk.key) && now.contains(r#""accept":true"#) }
                     if what.is_empty() {
                         // Trouble with other records says nothing about this one.
@@ -709,11 +729,11 @@ test "after a disk error the user is told to look, because the device may be pai
             let _ = hako.init_home(home, "desk")?
             hako.upgrade_for_pairing(home)?
             let (mine, terms) = (link_key("KeyOfThisDevice"), Terms { name: "box", accept: false, collect: false })
-            let card = read_code(sample("linux", "server", "files", SAMPLE_ID, SAMPLE_KEY, "box"))?.card
-            let seen = look_first(home, mine, card, "box")?
+            let offer = read_code(sample("linux", "server", "files", SAMPLE_ID, SAMPLE_KEY, "box"))?
+            let seen = look_first(home, mine, offer.card, "box")?
             let why = provide { PairsUnflushed } {
                 try {
-                    save_seen(home, mine, card, terms, seen)?
+                    let _ = save_seen(home, mine, offer, terms, seen)?
                     "it was saved"
                 } catch {
                     hako.Problem { text, .. } => text

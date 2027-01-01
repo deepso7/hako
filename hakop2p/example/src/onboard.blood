@@ -35,11 +35,15 @@ priv fn is_kind(s: str) -> bool {
     s == "laptop" || s == "desktop" || s == "server" || s == "phone" || s == "tablet" || s == "other"
 }
 
+priv fn check_kind(kind: str) fails { hako.Problem } {
+    if !is_kind(kind) { fail hako.Problem { text: "--type takes laptop, desktop, server, phone, tablet or other" } }
+}
+
 priv fn is_platform(s: str) -> bool { s == "linux" || s == "macos" || s == "ios" || s == "android" }
 
 /// The code of `device`, which is this one, with its key `mine`. Everything in it is public.
 priv fn make_code(device: hako.Device, mine: hako.Identity, kind: str) -> str fails { hako.Problem } {
-    if !is_kind(kind) { fail hako.Problem { text: "--type takes laptop, desktop, server, phone, tablet or other" } }
+    check_kind(kind)?
     let platform = if std.os.target() is .MacOs { "macos" } else { "linux" }
     "$VERSION:$platform:$kind:files+replies:${device.id}:${mine.key}:${device.name}"
 }
@@ -107,11 +111,12 @@ priv fn who_text(id: str, key: str) -> str {
 }
 
 /// Asks for a code, shows what is in it, and pairs with that device once the user has compared it and agreed. Only
-/// for a device that has no pairing here yet: `pair` changes what one may do.
-priv fn accept_code(home: str, device: hako.Device, terms: Terms) -> u8
+/// for a device that has no pairing here yet: `pair` changes what one may do. `own_kind` is what this device says it is.
+priv fn accept_code(home: str, device: hako.Device, terms: Terms, own_kind: Option<str>) -> u8
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, Terminal }
     fails { std.sys.IoError, hako.Problem } {
     hako.check_device_name(terms.name)?
+    if own_kind is .Some(kind) { check_kind(kind)? }
     if device.v != hako.PAIRED_LAYOUT { fail hako.Problem { text: "run \"hako-paired setup --upgrade-folder\" first" } }
     need_terminal("accept")?
     let mine = hakop2p.identity_at(key_path(home))?
@@ -123,24 +128,29 @@ priv fn accept_code(home: str, device: hako.Device, terms: Terms) -> u8
     let offer = read_code(code)?
     let seen = look_first(home, mine, offer.card, terms.name)?
     // Made now and of what is shown, because once the device is paired nothing may fail or differ any more.
-    let answer = "Paired ${terms.name}, on this side only. On the other device, use accept with the code of this one:\n${make_code(seen.mine, mine, "other")?}\n${who_text(seen.mine.id, mine.key)}"
+    let hint = if own_kind.is_none() { "To say there what this device is, use the code from \"hako-paired code --type TYPE\" instead\n" } else { "" }
+    let answer = "Paired ${terms.name}, on this side only. On the other device, use accept with the code of this one:\n${make_code(seen.mine, mine, own_kind ?? "other")?}\n${who_text(seen.mine.id, mine.key)}$hint"
     if !confirm(review_text(home, mine, offer, terms, seen)?, "pair, if they are the same")? {
         complain("nothing was paired")
         return 1
     }
-    pair_confirmed(home, mine, offer.card, terms, seen)?
+    if !pair_confirmed(home, mine, offer, terms, seen)? {
+        complain("${terms.name} is paired. What it says about itself may not have been kept, so \"hako devices\" may not show it. Nothing else depends on that, so do not pair again for it")
+    }
     say(answer)
     0
 }
 
 /// Pairs as the user agreed to, and fails too if it was saved for a key or ID that this device does not have any more.
-priv fn pair_confirmed(home: str, mine: hako.Identity, card: hako.Card, terms: Terms, seen: hako.BeforePairing)
+/// Answers false if only what the device says about itself may not have been kept. Either way both are looked at again.
+priv fn pair_confirmed(home: str, mine: hako.Identity, offer: Offer, terms: Terms, seen: hako.BeforePairing) -> bool
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
     if hakop2p.identity_at(key_path(home))?.key != mine.key {
         fail hako.Problem { code: .Conflict, text: "the key of this device changed meanwhile. Nothing was paired" }
     }
-    save_seen(home, mine, card, terms, seen)?
+    let kept = save_seen(home, mine, offer, terms, seen)?
     check_own(home, seen.mine, mine, terms.name)?
+    kept
 }
 
 /// Whether this device still has the key and ID that `name` was just paired with. The library cannot tell
@@ -229,13 +239,16 @@ priv fn look_first(home: str, mine: hako.Identity, card: hako.Card, name: str) -
 }
 
 /// Saves the pairing if everything still is as the user saw it. Never tries again: what changed needs a new answer.
-priv fn save_seen(home: str, mine: hako.Identity, card: hako.Card, terms: Terms, seen: hako.BeforePairing)
+/// If it answers false, the pairing is saved all the same.
+priv fn save_seen(home: str, mine: hako.Identity, offer: Offer, terms: Terms, seen: hako.BeforePairing) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { hako.Problem } {
+    let card = offer.card
+    let words = hako.ClaimWords { platform: offer.platform.clone(), kind: offer.kind.clone(), can: offer.can.clone() }
     let consent = hako.Consent {
         name: terms.name.clone(), id: card.id.clone(), identity: card.identity.clone(), accept: terms.accept, collect: terms.collect,
     }
     try {
-        hako.pair_as_seen(home, mine, card, consent, seen)?
+        hako.pair_as_seen_claimed(home, mine, card, consent, seen, words)?
     } catch {
         hako.Problem { code, text } if code == .Conflict => {
             fail hako.Problem { code, text: "$text. That is not as it was shown. Start again to see what is there now. $LOOK_FIRST" }

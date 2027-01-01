@@ -30,6 +30,9 @@ pub enum Paired {
     Accept {
         /// What to call it here
         name: str
+        /// What to say this device is, in the code that this prints for the other one. The same words as for "code"
+        @cli.Command(value_name: "TYPE")
+        r#type: Option<str>
         /// What it may do here: "send" files to this device, "collect" the replies you save for it, or both. Nothing by default
         @cli.Command(value_name: "send,collect", delimiter: ",")
         allow: Vec<str>
@@ -187,9 +190,9 @@ priv fn run(command: Paired) -> u8
             std.sys.Stdio.eprintln("Compare these with what the other device shows before you type yes there:\n${who_text(device.id, mine.key).trim_end()}")
             0
         }
-        .Accept { name, allow } => {
+        .Accept { name, r#type, allow } => {
             let (accept, collect) = read_allow(allow)?
-            accept_code(home, device, Terms { name: name.clone(), accept, collect })?
+            accept_code(home, device, Terms { name: name.clone(), accept, collect }, r#type)?
         }
         .Pair { card, name, id, key, allow, held } => pair(home, device, card, allow, held ?? 0, hako.Consent {
             name: name.clone(), id: id.clone(), identity: hako.Identity { transport: hakop2p.TRANSPORT, key: key.clone() },

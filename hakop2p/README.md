@@ -51,7 +51,7 @@ hako-paired code --type laptop          # one line, for the other device
 The code is one line, such as `hakop2p1:linux:laptop:files+replies:ID:KEY:desk`. On each device, start `accept` and paste the code of the other one when it asks:
 
 ```sh
-hako-paired accept --name box --allow send,collect
+hako-paired accept --name box --type laptop --allow send,collect
 ```
 
 **Before you paste, look at what you copied:** exactly one line of plain text that starts with `hakop2p1:`, from the other device itself, with nothing after it. Never put a code into a command for the shell, which could run what is in it. `accept` throws away further lines that come with a paste, but only as far as it can. Lines of a paste that is long, slow or cut off, or that come after `accept` has ended or was killed, can still reach your shell, which may run them.
@@ -60,7 +60,8 @@ hako-paired accept --name box --allow send,collect
 
 - **Both sides accept.** Until then nothing travels. It can be done while `run` is running.
 - **Without `--allow` the other device may do nothing here.** You can still send files to it, if it allows that.
-- **The name, platform, type and abilities in a code are only claims.** You choose the name to use here, and the rest changes nothing.
+- **The name, platform, type and abilities in a code are only claims.** You choose the name to use here, and the rest changes nothing. `accept` keeps the platform, type and abilities with the date, in `NAME.claims` in the Hako folder, and `hako devices` shows them as what the device said, not proved. If that may have failed, `accept` says so. The device is paired all the same, so do not pair again for it. [What can become of that file](../README.md#letting-paired-devices-in) is said there.
+- **`accept --type` says what this device is,** in the code that it prints for the other one at the end. Without it that code has the type `other`, so use the one from `code --type` instead.
 - **`accept` is only for a device that is not paired here yet,** and changes no pairing. If files or replies for its ID are already here, it lists them, and you agree to exactly those. Files may then be sent to it, and it can collect the replies only with `collect`. What was saved for one key still goes to nobody else. If one cannot be read, it names that one and stops, because nobody can tell whom it is for.
 - **If the device is enrolled here already, `accept` shows how it is reached.** The pairing then counts for the same device, and what the enrolment does not allow this device to do is not done over the pairing either.
 - **If something changes while it asks, nothing is paired,** also if the device is enrolled, removed or set up differently meanwhile. Start again to see what is there now. `hako devices` shows what is paired and enrolled. In two cases the device may be paired although `accept` failed: after a disk error, and if the key or ID of this device changed while it saved, as told below. It says so, and where to look.
