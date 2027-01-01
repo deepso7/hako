@@ -506,9 +506,15 @@ priv fn pairing_names(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sy
 
 priv fn read_pairing(home: str, name: str) -> Option<Pairing>
     needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if read_stamped_pairing(home, name)? is .Some((p, _)) { .Some(p) } else { .None }
+}
+
+/// With what tells the very record that was read apart, see `read_stamped`.
+priv fn read_stamped_pairing(home: str, name: str) -> Option<(Pairing, Option<Stamp>)>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     check_device_name(name)?
     let path = "${pairing_dir(home)}/$name.json"
-    let .Some(text) = read_record(path)? else { return .None }
+    let .Some((text, stamp)) = read_stamped(path)? else { return .None }
     let p = try {
         std.json.decode<Pairing>(text)?
     } catch {
@@ -517,7 +523,7 @@ priv fn read_pairing(home: str, name: str) -> Option<Pairing>
     if p.v != LAYOUT || p.name != name || !is_id(p.id) || !is_identity(p.identity) || !is_identity(p.mine) {
         fail Problem { code: .Damaged, text: "$path is damaged" }
     }
-    .Some(p)
+    .Some((p, stamp))
 }
 
 /// Fails on any damaged record, so that pairing never misses a device it should have compared.

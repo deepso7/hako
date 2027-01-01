@@ -148,11 +148,12 @@ priv fn forget_claims(home: str, name: str) needs { std.sys.Fs } {
 }
 
 /// What the device in `p` said when this pairing was made, whatever it was allowed since. Counts only for the very record
-/// that `p` was read from, as far as a `Stamp` can tell. One that says the same and was made later, also by a program that
-/// knows no claims, is another one.
+/// that `p` was read from, which is `record`. One that says the same and was made later, also by a program that knows no
+/// claims, is another one.
 ///
-/// `record` has to be from before `p` was read. If the pairing was made anew since then, before or after it was read, its
-/// words are for another record, and there are none now.
+/// A `Stamp` tells them apart only as far as the disk does. A snapshot of it can keep both the number of a file and its
+/// time. And where times are coarse and numbers are used again, a pairing that an older program ended and made anew at once
+/// can have both of the old one.
 priv fn claims_of(home: str, p: Pairing, record: Option<Stamp>) -> Option<Claims> needs { std.sys.Fs } {
     let .Some(r) = read_claims(home, p) else { return .None }
     // Looked at last, so that they do not outlive their pairing either.

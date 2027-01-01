@@ -176,13 +176,13 @@ priv fn scan_devices(home: str, mine: Option<Identity>, mut missed: Vec<RecordNa
             []
         }
     }
-    // Of each pairing from before it was read. What a device said counts for no other record.
+    // Of the very records that are shown. What a device said counts for no other one.
     let stamps: std.Map<str, Option<Stamp>> = std.Map.new()
     for name in paired {
         let reason = try {
             if out.mine.v != PAIRED_LAYOUT { fail Problem { text: "this folder has not been upgraded for pairing" } }
-            stamps.insert(name.clone(), stamp_of(home, true, name))
-            if read_pairing(home, name)? is .Some(p) {
+            if read_stamped_pairing(home, name)? is .Some((p, stamp)) {
+                stamps.insert(name.clone(), stamp)
                 add_pairing(mut out, p, barred)
             } else {
                 missed.push(RecordName { name: name.clone(), paired: true, was_listed: true })
