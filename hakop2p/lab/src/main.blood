@@ -33,6 +33,10 @@ pub fn main() -> u8 {
                 forge(args[1], Claim { key: args[2].clone(), port: args[3].clone(), ips: args[4].clone(), seconds: if args[5] == "goodbye" { 0 } else { 120 } })?
                 return 0
             }
+            if args.len() == 2 && args[0] == "poke" {
+                poke(args[1])?
+                return 0
+            }
             if args.len() != 2 {
                 std.sys.Stdio.eprintln("usage: hakop2p-lab PATH-OF-HAKO-PAIRED PATH-OF-HAKOD")
                 return 2
@@ -62,7 +66,7 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn show_logs(root: str) needs { std.sys.Fs, std.sys.Stdio } {
-    for name in ["desk", "box", "thief", "north", "south", "east", "west"] {
+    for name in ["desk", "box", "thief", "north", "south", "east", "west", "hill", "dale"] {
         let text: Option<Vec<u8>> = try { std.sys.Fs.read("$root/$name.log")? }
         if text is .Some(t) { std.sys.Stdio.eprintln("$name said:\n${std.text.from_utf8_lossy(t)}") }
     }
@@ -264,8 +268,11 @@ priv fn listens_only(d: Device, ip: str) -> bool
 }
 
 /// Whether the device never sent or tried to send a packet on its other networks, and listens for mDNS on none.
-priv fn is_silent(d: Device) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    for name in OTHERS {
+priv fn is_silent(d: Device) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } { is_silent_on(d, OTHERS)? }
+
+/// As `is_silent`, for these networks. It listens for mDNS on none of the others either.
+priv fn is_silent_on(d: Device, names: [str]) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for name in names {
         let words = run("in ${d.name} ip -s -o link show dev $name")?.split("TX:")[1].split("\\")[1].split(" ").filter { w => !w.is_empty() }
         // Bytes, packets, errors and dropped.
         for i in 0..4 { if words[i] != "0" { return false } }
@@ -447,6 +454,7 @@ priv fn run_all(program: str, hakod: str, root: str)
     expect(a.wait_within(1)?.is_none(), "the desk ran all the time")?
     quiet_pair(program, root, file)?
     show_presence(program, hakod, root)?
+    hold_routes(program, root)?
     for d in [desk.clone(), box.clone(), thief.clone()] { expect(is_silent(d)?, "${d.name} sent nothing on its other networks, all the time")? }
     for d in [desk, box] { expect(log_of(d).lines().len() < 60, "the log of ${d.name} stays short")? }
 }

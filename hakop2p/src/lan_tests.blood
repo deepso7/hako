@@ -123,6 +123,22 @@ priv fn look_again(node: Shared<Mutex<Node>>)
     follow_lan(node)?
 }
 
+priv fn loopback() -> Link { link(if std.os.target() is .Linux { "lo" } else { "lo0" }, "127.0.0.1", true) }
+
+/// Puts loopback at a port that is taken in the place of the network that the node is about to move to, and answers
+/// which one that was. This machine could have its address, and then the node would announce itself there. So let a node
+/// move to a network only after this. It does not move while it is in use, nor look again while the clock stands.
+priv fn stand_in(node: Shared<Mutex<Node>>, port: u64) -> Option<Link> {
+    node.with_mutex { mut n =>
+        let .Some(lan) = n.lan.clone() else { return Option<Link>.None }
+        let was = lan.link.clone()
+        lan.link = .Some(loopback())
+        lan.port = port
+        n.lan = .Some(move lan)
+        was
+    }
+}
+
 test "a node without a usable network dials nobody, keeps its key and waits" {
     provide { std.sys.Host, minip2p.Native } {
         std.test.with_temp_dir("hakop2p") { root =>
@@ -134,7 +150,7 @@ test "a node without a usable network dials nobody, keeps its key and waits" {
             defer { let _ = Mutex.into_inner(move links) }
             let asked = Mutex.new(0u64)
             defer { let _ = Mutex.into_inner(move asked) }
-            provide { Pretend(links, asked) } {
+            provide { Pretend(links, asked), std.sys.Clock.Test } {
                 for bad in ["/ip4/127.0.0.1/udp/0/quic-v1", "/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/8.8.8.8/udp/1/quic-v1", ""] {
                     let opened: Option<()> = try { close_node(open_lan_node(path, .Some(bad.clone()))?) }
                     assert opened.is_none()
@@ -151,14 +167,50 @@ test "a node without a usable network dials nobody, keeps its key and waits" {
                 for _ in 0..50 { follow_lan(node)? }
                 assert asked.with({ mut n => n }) <= 2
 
-                // This machine cannot listen there, so the node stays where it was and tries again.
+                // It cannot listen there, so the node stays where it was and tries again.
+                let taken = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+                defer std.sys.Net.close_quiet(move taken)
+                let port = std.sys.Net.local_port(taken)?.to_u64()
                 links.with { mut l => l.push(link("eth0", "10.255.255.77", true)) }
                 for _ in 0..2 {
+                    assert enter(node)
                     look_again(node)?
+                    assert !enter(node) && stand_in(node, port) is .Some(l) && l.ip == "10.255.255.77"
+                    leave(node)
+                    follow_lan(node)?
                     assert lan_state(node).route.is_none() && lan_state(node).trouble is .Some(why) && why.contains("cannot use")
+                    assert node_route(node).starts_with("/ip4/127.0.0.1/")
                 }
                 assert node_identity(node).key == identity_at(path)?.key && trouble_with(path) == .Some(hako.Code.Conflict)
             }
+        }?
+    }
+}
+
+test "a contact does not deny a network that is there and cannot be used, and nothing else is used instead" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            make_key("$root/key")?
+            // Loopback stands for the network, and its port is taken.
+            let taken = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move taken)
+            let port = std.sys.Net.local_port(taken)?.to_u64()
+            let was = Lan { key_path: "$root/key", ip: .None, port, link: .Some(loopback()), stale: true }
+            let node = open_on("$root/key", NOWHERE, .Some(move was))?
+            defer close_node(move node)
+            node.with_mutex { mut n => move_node(mut n)? }
+            let lost: str = provide { AnyWay } {
+                try {
+                    let _ = dialable(node, "$FOUND/p2p/$BOX_KEY")?
+                    ""
+                } catch { hako.Lost { reason } => reason }
+            }
+            assert lost == "this device has no private network that it can use now"
+            // The cause itself is told by the node.
+            let now = lan_state(node)
+            assert now.route.is_none() && now.trouble is .Some(why) && why.starts_with("cannot use /ip4/127.0.0.1/udp/$port/quic-v1 now: ")
+            let at = node_route(node)
+            assert at.starts_with("/ip4/127.0.0.1/udp/") && at != "/ip4/127.0.0.1/udp/$port/quic-v1"
         }?
     }
 }
@@ -192,6 +244,96 @@ test "a node moves only when nobody holds a connection of the old endpoint" {
                 assert serve_next(node, home, 1_000_000)?.is_none() && node.with_mutex({ mut n => n.users }) == 0
             }
         }?
+    }
+}
+
+priv fn listener_failed(kind: minip2p.IoErrorKind) -> minip2p.EndpointEvent {
+    .Transport { event: .ListenerFailed { addr: b"", message: b"", error: .Io { kind } } }
+}
+
+priv fn note(node: Shared<Mutex<Node>>, event: minip2p.EndpointEvent) {
+    node.with_mutex { mut n =>
+        if n.lan.clone() is .Some(lan) {
+            note_event(mut lan, event)
+            n.lan = .Some(move lan)
+        }
+    }
+}
+
+test "a node leaves an endpoint whose interface was removed, and not one whose interface is down" {
+    provide { std.sys.Host, minip2p.Native } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            make_key("$root/key")?
+            // The node stays on loopback, which stands for its address.
+            let here = link("eth0", "10.255.255.77", true)
+            let links: Mutex<Vec<Link>> = Mutex.new([here.clone()])
+            defer { let _ = Mutex.into_inner(move links) }
+            let asked = Mutex.new(0u64)
+            defer { let _ = Mutex.into_inner(move asked) }
+            provide { Pretend(links, asked), std.sys.Clock.Test } {
+                // It has just looked at its networks.
+                let was = Lan { key_path: "$root/key", ip: .None, port: 0, link: .Some(here.clone()), looked: .Some(std.sys.Clock.now()) }
+                let node = open_on("$root/key", NOWHERE, .Some(move was))?
+                defer close_node(move node)
+                let before = node_route(node)
+                for e in [listener_failed(.NetworkUnreachable), listener_failed(.Other), .Transport { event: .ListenerRecovered { addr: b"" } }] {
+                    note(node, e)
+                    follow_lan(node)?
+                    assert node_route(node) == before && lan_state(node).route.is_some() && enter(node)
+                    leave(node)
+                }
+                assert asked.with({ mut n => n }) == 0
+
+                // One with the same name and address is there at the next look, which comes at once.
+                assert enter(node)
+                note(node, listener_failed(.NotFound))
+                assert lan_state(node).route.is_none() && !enter(node)
+                follow_lan(node)?
+                assert asked.with({ mut n => n }) == 1 && node_route(node) == before
+                let taken = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+                defer std.sys.Net.close_quiet(move taken)
+                assert !enter(node) && stand_in(node, std.sys.Net.local_port(taken)?.to_u64()) is .Some(l) && l.name == here.name && l.ip == here.ip
+                leave(node)
+                follow_lan(node)?
+                assert node_route(node) != before && lan_state(node).trouble is .Some(why) && why.contains("cannot use")
+            }
+        }?
+    }
+}
+
+test "trouble with mDNS is told until it is over, and moves nobody" {
+    let lan = Lan { key_path: "", ip: .None, port: 0, link: .None }
+    note_event(mut lan, .Discovery { event: .MdnsFailed { error: .SelectedAddressUnavailable { address: b"10.0.0.1" }, message: b"gone" } })
+    assert lan.deaf == ""
+    note_event(mut lan, .Discovery { event: .MdnsFailed { error: .Other { code: 99 }, message: b"no socket" } })
+    assert lan.deaf.contains("no socket") && !lan.stale
+    note_event(mut lan, .Discovery { event: .MdnsRecovered })
+    assert lan.deaf == "" && !lan.stale
+}
+
+test "connections are held to an interface on Linux unless the system refuses, and macOS goes on without that" {
+    provide { std.sys.Host, minip2p.Native } {
+        for (name, there) in [(if std.os.target() is .Linux { "lo" } else { "lo0" }, true), ("hako-none", false)] {
+            let config = minip2p.Config.new().with_listen(NOWHERE).with_protocol(PROTOCOL)
+            let refused: Option<minip2p.ConfigError> = try {
+                minip2p.Endpoint.open_config(hold_to(move config, name))?.close()
+                .None
+            } catch { e => .Some(e) }
+            if !(std.os.target() is .Linux) {
+                assert refused.is_none()
+            } else if refused is .Some(e) {
+                // Not every system allows this for one that is there, and only these two answers say so. The lab needs one
+                // that does.
+                let why: Vec<str> = if there {
+                    ["`$name`: bind socket to interface failed (permission denied)", "`$name` cannot be enforced on this platform: kernel does not support"]
+                } else {
+                    ["`$name` was not found"]
+                }
+                assert e.cause == .InterfaceUnavailable && why.any { w => e.message.contains(w) }
+            } else {
+                assert there
+            }
+        }
     }
 }
 
@@ -231,17 +373,22 @@ test "an address that another network has too is not used, and a node that has i
                 defer { let _ = Mutex.into_inner(move links) }
                 let asked = Mutex.new(0u64)
                 defer { let _ = Mutex.into_inner(move asked) }
-                provide { Pretend(links, asked) } {
+                provide { Pretend(links, asked), std.sys.Clock.Test } {
                     let was = Lan { key_path: "$root/key", ip: .None, port: 0, link: .Some(here.clone()) }
                     let node = open_on("$root/key", NOWHERE, .Some(move was))?
                     defer close_node(move node)
                     let before = node_route(node)
-                    assert lan_state(node).route.is_some()
+                    // It is in use, so it moves only once it is sure to have no network. This machine could have that one.
+                    assert lan_state(node).route.is_some() && enter(node)
+                    follow_lan(node)?
+                    let .Some(why) = lan_state(node).trouble else { fail hako.Problem { text: "no reason" } }
+                    assert why.contains(if other.name == "broken" { "cannot read" } else { "several networks of this device have" })
+                    assert node.with_mutex({ mut n => n.lan is .Some(lan) && lan.link.is_none() })
+                    leave(node)
                     follow_lan(node)?
                     // Its endpoint was replaced by one that only this machine can reach.
                     assert lan_state(node).route.is_none() && node_route(node) != before && node_route(node).starts_with("/ip4/127.0.0.1/")
-                    let .Some(why) = lan_state(node).trouble else { fail hako.Problem { text: "no reason" } }
-                    assert why.contains(if other.name == "broken" { "cannot read" } else { "several networks of this device have" })
+                    assert lan_state(node).trouble == .Some(why.clone())
                 }
             }
         }?
