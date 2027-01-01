@@ -45,14 +45,19 @@ On both devices, with `hako` from the same commit:
 ```sh
 hako init --name desk                   # "box" on the other one
 hako-paired setup --upgrade-folder      # older hako programs refuse the folder from then on
-hako-paired code --type laptop          # one line, for the other device
+hako-paired code --type laptop          # "server" on the other one. One line, for the other device
 ```
 
 The code is one line, such as `hakop2p1:linux:laptop:files+replies:ID:KEY:desk`. On each device, start `accept` and paste the code of the other one when it asks:
 
 ```sh
+# On the desk, which is a laptop. Paste the code of the box.
 hako-paired accept --name box --type laptop --allow send,collect
+# On the box, which is a server. Paste the code of the desk.
+hako-paired accept --name desk --type server --allow send,collect
 ```
+
+`--name` is what you call the other device here. `--type` says what this device is, for the other one.
 
 **Before you paste, look at what you copied:** exactly one line of plain text that starts with `hakop2p1:`, from the other device itself, with nothing after it. Never put a code into a command for the shell, which could run what is in it. `accept` throws away further lines that come with a paste, but only as far as it can. Lines of a paste that is long, slow or cut off, or that come after `accept` has ended or was killed, can still reach your shell, which may run them.
 
@@ -68,7 +73,7 @@ hako-paired accept --name box --type laptop --allow send,collect
 
 A code is plain text of at most 256 characters, so any program that draws QR codes can show it. Hako does not draw or scan them.
 
-**If the key of this device is replaced at the very moment that `accept` or `pair` saves,** the pairing can be saved for the old key. Both look again afterwards. If the key or ID has changed or cannot be read, they say so and exit `1`. They know what they saved and not what is there now, because another program may have replaced or ended it since, and so they take nothing back. If it still is there, a program that runs with the old key can go on using it. Before you change anything, look with `hako devices` at both keys of the pairing, this device's and the other one's, and with `hako` at everything that is kept. Stop programs that still run with the old key, and see to it that the right key is there. Only if the pairing is not the one you want, `pair` puts one for the key that is there in its place. That allows only what you give it with `--allow`, and nothing without it. Never let a script do this by itself.
+**If the key of this device is replaced at the very moment that `accept` or `pair` saves,** the pairing can be saved for the old key. Both look again afterwards. If the key or ID has changed or cannot be read, they say so and exit `1`. If what the other device says about itself may not have been kept either, `accept` adds that at the end. They know what they saved and not what is there now, because another program may have replaced or ended it since, and so they take nothing back. If it still is there, a program that runs with the old key can go on using it. Before you change anything, look with `hako devices` at both keys of the pairing, this device's and the other one's, and with `hako` at everything that is kept. Stop programs that still run with the old key, and see to it that the right key is there. Only if the pairing is not the one you want, `pair` puts one for the key that is there in its place. That allows only what you give it with `--allow`, and nothing without it. Never let a script do this by itself.
 
 #### In a script
 
