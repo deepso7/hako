@@ -1,0 +1,198 @@
+namespace hakop2p.lab
+
+// What others can see about paired devices while the real programs run, here between two more devices.
+
+priv fn state_of(at: Device, other: str) -> hako.RouteState
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    for d in hako.list_states(at.home, .None)?.known {
+        if d.device.name == other && d.paired is .Some(r) { return r }
+    }
+    fail hako.Problem { text: "$other is not listed" }
+}
+
+priv fn liveness(at: Device, other: str) -> hako.Liveness
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } { state_of(at, other)?.live }
+
+/// Whether what is known about `other` soon is one of `want`, and none of `never` until then.
+priv fn shows(at: Device, other: str, want: [hako.Liveness], never: [hako.Liveness], seconds: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    for _ in 0..seconds * 20 {
+        let now = liveness(at, other)?
+        if want.any({ r => r == now }) { return true }
+        if never.any({ r => r == now }) { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Contact every 5 seconds, so a device is recent for 15. That is longer than one dial that nobody answers, which takes
+/// 10, but not than such a dial and the waits around it.
+priv const PACE: str = "--every 5 --longest 5"
+priv const RECENT_SECONDS: u64 = 15
+priv const HERE: [hako.Liveness; 2] = [hako.Liveness.Recent, .Connected]
+
+priv fn is_here(l: hako.Liveness) -> bool { l == .Recent || l == .Connected }
+
+priv fn show_presence(program: str, hakod: str, root: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, hako.Problem, Failed } {
+    let (first, second) = (make_space("east")?, make_space("west")?)
+    defer std.sys.IoChild.abort(move first)
+    defer std.sys.IoChild.abort(move second)
+    plug_in("east", "7")?
+    plug_in("west", "8")?
+    let (east, west) = (set_up(program, root, "east")?, set_up(program, root, "west")?)
+    pair(program, east, west)?
+    pair(program, west, east)?
+    expect(liveness(east, "west")? == .Unknown, "nothing is known about a paired device while nobody looks")?
+    {
+        // Both look for each other and dial, also at the same time.
+        let e = start_with(program, east, "run --lan $PACE")?
+        defer std.sys.IoChild.abort(move e)
+        expect(shows(east, "west", [.Connecting, .Offline], HERE, 30)?, "a device that is not there is looked for")?
+        let w = start_with(program, west, "run --lan $PACE")?
+        defer std.sys.IoChild.abort(move w)
+        expect(shows(east, "west", HERE, [], 60)? && shows(west, "east", HERE, [], 60)?, "each shows that the other one answers, without an address given")?
+        stay_idle(east, "west")?
+        expect(true, "and it stays so while nothing is sent")?
+
+        let _ = run("in west ip link set eth0 down")?
+        expect(shows(east, "west", [.Offline], [], 90)?, "without its network the device is offline")?
+        let _ = run("in west ip link set eth0 up")?
+        let _ = run("in west ip route replace default via $NET.1")?
+        expect(shows(east, "west", HERE, [], 90)?, "and it is back with it")?
+    }
+    talk_long(program, "$root/file", east, west)?
+    left_behind(program, hakod, east, west)?
+    forged_presence(program, root, east, west)?
+}
+
+/// Watches for twice as long as one answer counts. So it takes new ones, and each of those makes the age smaller. Both
+/// sides dial here, and an answer may come from either contact, so this does not show that each of them keeps its pace.
+priv fn stay_idle(at: Device, other: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem, Failed } {
+    let (since, answers, age): (u64, u64, u64) = (std.sys.Clock.now(), 0, 0)
+    while std.sys.Clock.now() - since < 2 * RECENT_SECONDS * SECOND {
+        let now = state_of(at, other)?
+        if !is_here(now.live) {
+            fail Failed { why: "an idle device did not stay, after ${(std.sys.Clock.now() - since) / SECOND} s" }
+        }
+        let ago = now.ago_ns ?? 0
+        if ago < age { answers += 1 }
+        age = ago
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if answers < 3 { fail Failed { why: "an idle device stayed, but answered only $answers times" } }
+}
+
+/// Whether the device soon has begun to receive a file.
+priv fn has_stage(d: Device, seconds: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..seconds * 20 {
+        if !std.sys.Fs.list("${d.home}/tmp")?.is_empty() { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// The west has a whole file and cannot save it. So the conversation stays open, and is watched for 20 seconds. That is
+/// longer than the 15 for which a device is recent here. It shows neither a whole transfer nor the 45 seconds for which
+/// movement counts. The west only answers here, because a dial from there at the same moment could replace the very
+/// connection that is watched.
+priv fn talk_long(program: str, file: str, east: Device, west: Device)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, hako.Problem, Failed } {
+    let there = "/ip4/$NET.8/udp/4001/quic-v1"
+    let w = start_with(program, west, "serve --listen $there")?
+    defer std.sys.IoChild.abort(move w)
+    expect(says(west, "serving west at $there", 10), "the west only answers")?
+    let e = start_with(program, east, "run --listen /ip4/$NET.7/udp/4001/quic-v1 --peer west=$there $PACE")?
+    defer std.sys.IoChild.abort(move e)
+    expect(shows(east, "west", HERE, [], 60)?, "and the east reaches it where it was told to")?
+    let before = received(west)?
+    {
+        let lock = std.sys.Fs.open("${west.home}/lock", .Read)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .Exclusive)?
+        queue(program, east, file, "west")?
+        // From here on this is the conversation with the file, and not one before it.
+        expect(has_stage(west, 30)?, "a file is on its way")?
+        let since = std.sys.Clock.now()
+        while std.sys.Clock.now() - since < 20 * SECOND {
+            if liveness(east, "west")? != .Connected {
+                fail Failed { why: "a long conversation did not count to its end, only for ${(std.sys.Clock.now() - since) / SECOND} s" }
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        expect(received(west)? == before, "a device is connected for as long as that takes")?
+    }
+    expect(gets(west, before + 1, 30)?, "and the file arrives")?
+    expect(shows(east, "west", [.Recent], [.Offline, .Unknown], 20)?, "then it is one that answered a moment ago")?
+}
+
+/// hakod is killed, so that it can tell nobody, and `hako-paired` too.
+priv fn left_behind(program: str, hakod: str, east: Device, west: Device)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, hako.Problem, Failed } {
+    expect(liveness(east, "west")? == .Unknown, "nothing is claimed once the program is gone")?
+    let w = start_with(program, west, "run --lan $PACE")?
+    defer std.sys.IoChild.abort(move w)
+    let e = start_with(hakod, east, "--lan --hako-paired $program $PACE")?
+    defer std.sys.IoChild.abort(move e)
+    expect(shows(east, "west", HERE, [], 60)?, "hako-paired shows it too when hakod runs it")?
+    signal(e, 9)?
+    expect(falls_silent(east)? && liveness(east, "west")? == .Unknown, "and leaves neither itself nor a claim behind when hakod is killed")?
+    signal(w, 9)?
+    let again = start_with(program, east, "run --lan $PACE")?
+    defer std.sys.IoChild.abort(move again)
+    expect(shows(east, "west", [.Offline], HERE, 90)?, "a quick restart does not bring back a device that is gone")?
+}
+
+/// Why nobody was dialed. With any other reason somebody was.
+priv const NOT_DIALED: [str; 5] = [
+    "it was not found on this network", "the system does not go to it straight over this network",
+    "this device is not on a private network", "the network is changing", "the network changed",
+]
+
+/// How often the device's log says that it dialed `other` and did not get through. The same reason several times in a row
+/// is logged once, and nobody is dialed before an address is found.
+priv fn dials_in_vain(at: Device, other: str) -> u64 needs { std.sys.Fs } {
+    log_of(at).lines().filter({ l => l.contains("could not reach $other (") && !NOT_DIALED.any({ why => l.contains(why) }) }).len()
+}
+
+/// Anyone may say where a paired device is. That makes nobody look like it.
+priv fn forged_presence(program: str, root: str, east: Device, west: Device)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, hako.Problem, Failed } {
+    // It never runs, so nobody but a forger says where it is.
+    let absent = set_up(program, root, "absent")?
+    pair(program, east, absent)?
+    let w = start_with(program, west, "run --lan --listen /ip4/$NET.8/udp/4001/quic-v1 $PACE")?
+    defer std.sys.IoChild.abort(move w)
+    let e = start_with(program, east, "run --lan $PACE")?
+    defer std.sys.IoChild.abort(move e)
+    expect(shows(east, "west", HERE, [], 60)?, "the west answers")?
+    // It is offline already before anything is forged, so that alone would show nothing.
+    expect(says(east, "could not reach absent (it was not found on this network)", 60), "the absent device is not found")?
+    expect(shows(east, "absent", [.Offline], HERE, 60)? && dials_in_vain(east, "absent") == 0, "and nobody is dialed for it")?
+
+    // The west runs there, with a key of its own.
+    let me = std.sys.Fs.resolve("/proc/self/exe")?
+    let _ = run("in west $me forge $NET.8 ${absent.key} 4001 $NET.8 found")?
+    let since = std.sys.Clock.now()
+    while dials_in_vain(east, "absent") == 0 {
+        if std.sys.Clock.now() - since > 60 * SECOND { fail Failed { why: "the forged address was never dialed" } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    expect(true, "the forged address is dialed, and that fails")?
+    // The claim counts for two minutes, so it is dialed again and again meanwhile.
+    let after = std.sys.Clock.now()
+    while std.sys.Clock.now() - after < 2 * RECENT_SECONDS * SECOND {
+        if is_here(liveness(east, "absent")?) { fail Failed { why: "a forged address made somebody look like the absent device" } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let end = state_of(east, "absent")?
+    // A date would stay, so this also speaks for the time in which nobody looked.
+    expect(end.live == .Offline && end.last_seen.is_none(), "nobody looks like the absent device, and it was never seen")?
+    // Only that it is still seen, so a contact that fails in between does not matter here.
+    expect(shows(east, "west", HERE, [], 30)?, "and the west is still seen as itself")?
+}

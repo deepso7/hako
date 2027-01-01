@@ -810,3 +810,160 @@ test "pairings that cannot be read are said at once, end nothing, and count agai
         }?
     }
 }
+
+// What other programs can see meanwhile. Only one side dials in each of these, and only this machine is reached.
+
+/// Where nobody is.
+priv const NOBODY: str = "/ip4/127.0.0.1/udp/9/quic-v1"
+priv const HERE: [hako.Liveness; 2] = [hako.Liveness.Recent, .Connected]
+
+/// What is known at `home` about the paired device `other`.
+priv fn known(home: str, other: str) -> hako.RouteState
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    for d in hako.list_states(home, .None)?.known {
+        if d.device.name == other && d.paired is .Some(r) { return r }
+    }
+    fail hako.Problem { text: "$other is not listed" }
+}
+
+/// Whether what is known soon is one of `want`, and none of `never` until then.
+priv fn shows(home: str, other: str, want: [hako.Liveness], never: [hako.Liveness]) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    for _ in 0..1200 {
+        let now = known(home, other)?.live
+        if want.any({ l => l == now }) { return true }
+        if never.any({ l => l == now }) { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Whether there soon is a date for the device, and nothing more than that at any time.
+priv fn is_only_dated(home: str, other: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
+    for _ in 0..400 {
+        let now = known(home, other)?
+        if now.live != .Unknown { return false }
+        if now.last_seen.is_some() { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Where the program runs, as its first line says.
+priv fn route_of(mut c: std.sys.IoChild) -> str needs { std.sys.Clock } {
+    let said = std.bytes.Bytes.new()
+    if !hears(mut c, mut said, "\n", false) { return "" }
+    let parts = std.text.from_utf8_lossy(said).lines()[0].split(" at ")
+    parts[parts.len() - 1].clone()
+}
+
+test "a device that could not be reached is seen once it calls, and only for as long as the program runs" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = two_paired(root)?
+            // It never tries again by itself, so only a call can change what is known.
+            let args = ["run", "--listen", LOOPBACK, "--peer", "desk=$NOBODY", "--every", "300"]
+            assert known(box.home, "desk")?.live == .Unknown
+            {
+                let b = spawn_paired(box.home, args)?
+                defer finish(move b)
+                let at = route_of(mut b)
+                assert shows(box.home, "desk", [.Offline], HERE)? && known(box.home, "desk")?.last_seen.is_none()
+                assert run_paired(desk.home, send_args("sync", "box", at))?.code == 0
+                assert shows(box.home, "desk", HERE, [])? && known(box.home, "desk")?.last_seen.is_some()
+                // `sync` keeps no contact, so for the desk this is a date.
+                assert is_only_dated(desk.home, "box")?
+                assert stop(mut b)?.0 == 0
+            }
+            assert is_only_dated(box.home, "desk")?
+            // The next one starts without what the last one knew.
+            let again = spawn_paired(box.home, args)?
+            defer finish(move again)
+            assert shows(box.home, "desk", [.Offline], HERE)? && known(box.home, "desk")?.last_seen.is_some()
+        }?
+    }
+}
+
+test "a device that is contacted is seen by the one that runs, and serving leaves only a date" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = two_paired(root)?
+            while_serving(box.home) { at =>
+                let a = spawn_paired(desk.home, ["run", "--listen", LOOPBACK, "--peer", "box=$at", "--every", "300"])?
+                defer finish(move a)
+                assert shows(desk.home, "box", HERE, [])?
+                assert is_only_dated(box.home, "desk")?
+            }?
+            // Both were killed, which told nobody.
+            assert is_only_dated(desk.home, "box")? && is_only_dated(box.home, "desk")?
+        }?
+    }
+}
+
+test "a program works as always when another one keeps contact already, and what it finds out counts for that one" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = two_paired(root)?
+            let file = "$root/file"
+            std.sys.Fs.write(file, b"file")?
+            let other = hako.open_keeper(desk.home, .Some(link_key(desk.key)), 300, 600)
+            defer hako.close_keeper(move other)
+            assert hako.keeper_trouble(other).is_none()
+            while_serving(box.home) { at =>
+                let a = spawn_paired(desk.home, ["run", "--listen", LOOPBACK, "--peer", "box=$at", "--every", "300"])?
+                defer finish(move a)
+                let err = std.bytes.Bytes.new()
+                assert hears(mut a, mut err, "cannot tell other programs that this one keeps contact", true)
+                queue(desk.home, file, "box")?
+                assert holds(box.home, 1)? && is_settled(desk.home, 1)?
+                assert shows(desk.home, "box", HERE, [])?
+                assert stop(mut a)?.0 == 0
+            }?
+        }?
+    }
+}
+
+test "a warning at the start that nobody reads keeps no program from stopping" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("hakop2p") { root =>
+            let (desk, box) = two_paired(root)?
+            // Without this there is nothing to warn of.
+            let other = hako.open_keeper(desk.home, .Some(link_key(desk.key)), 300, 600)
+            defer hako.close_keeper(move other)
+            assert hako.keeper_trouble(other).is_none()
+            let log = "$root/log"
+            let make = std.sys.command("mkfifo")
+            std.sys.arg(mut make, log)
+            let _ = std.sys.Process.run(make)?
+            // Held open and never read, so a writer waits for ever.
+            let held = std.sys.Fs.open(log, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move held)
+            fill(log)?
+            // Only the warning is stuck, and then the first line too.
+            for both in [false, true] {
+                let cmd = std.sys.command("/bin/sh")
+                let script = if both { "exec \"$$@\" >\"$$0\" 2>&1" } else { "exec \"$$@\" 2>\"$$0\"" }
+                for a in ["-c", script, log.clone(), built("build/hako-paired")] { std.sys.arg(mut cmd, a) }
+                for a in ["run", "--listen", LOOPBACK, "--peer", "box=$NOBODY", "--until-eof"] { std.sys.arg(mut cmd, a) }
+                cmd.env = .Some(["HAKO_HOME=${desk.home}"])
+                let a = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+                defer std.sys.IoChild.abort(move a)
+                if !both {
+                    // It has said where it is, and answers callers only after the warning. So as long as that is stuck, a
+                    // paired device that calls gets no answer.
+                    let at = route_of(mut a)
+                    assert at.starts_with("/ip4/127.0.0.1/udp/")
+                    let unanswered = run_paired(box.home, send_args("sync", "desk", at))?
+                    assert unanswered.code == 3 && unanswered.err.contains("could not reach desk (")
+                }
+                assert a.wait_within(2 * SECOND)?.is_none()
+                let since = std.sys.Clock.now()
+                a.close_stdin()
+                assert a.wait_within(15 * SECOND)? is .Some(.Code(0))
+                // Something still held it up, or it would have stopped at once.
+                assert std.sys.Clock.now() - since > 5 * SECOND
+            }
+        }?
+    }
+}

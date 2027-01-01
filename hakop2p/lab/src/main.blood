@@ -62,7 +62,7 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn show_logs(root: str) needs { std.sys.Fs, std.sys.Stdio } {
-    for name in ["desk", "box", "thief", "north", "south"] {
+    for name in ["desk", "box", "thief", "north", "south", "east", "west"] {
         let text: Option<Vec<u8>> = try { std.sys.Fs.read("$root/$name.log")? }
         if text is .Some(t) { std.sys.Stdio.eprintln("$name said:\n${std.text.from_utf8_lossy(t)}") }
     }
@@ -446,6 +446,7 @@ priv fn run_all(program: str, hakod: str, root: str)
     supervise(program, hakod, file, desk, box)?
     expect(a.wait_within(1)?.is_none(), "the desk ran all the time")?
     quiet_pair(program, root, file)?
+    show_presence(program, hakod, root)?
     for d in [desk.clone(), box.clone(), thief.clone()] { expect(is_silent(d)?, "${d.name} sent nothing on its other networks, all the time")? }
     for d in [desk, box] { expect(log_of(d).lines().len() < 60, "the log of ${d.name} stays short")? }
 }
