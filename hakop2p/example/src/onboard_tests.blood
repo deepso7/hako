@@ -408,6 +408,8 @@ priv fn is_blocked(home: str) -> bool needs { std.sys.Fs } {
 
 priv fn assert_said(said: bool) fails { hako.Problem } { if !said { fail hako.Problem { text: "it did not say that it paired" } } }
 
+priv const NOT_KEPT: str = "Also, what box says about itself may not have been kept. That alone is no reason to pair again"
+
 test "a key or ID that changes while a pairing is saved is told, and what another program saved then stays" {
     provide { std.sys.Host, minip2p.Native } {
         for (scripted, stuck) in [(false, false), (false, true), (true, false)] {
@@ -436,6 +438,10 @@ test "a key or ID that changes while a pairing is saved is told, and what anothe
 
                     let went = pair_meanwhile(desk, box, scripted, "${desk.home}/$path", nth, what)?
                     assert is_blocked(desk.home) == stuck
+                    // What may not have been kept is told too, after what matters more, and only then.
+                    let saved = !said.is_empty() && !said.starts_with("this folder")
+                    assert went.contains(NOT_KEPT) == (stuck && saved)
+                    if stuck && saved { assert went.ends_with(NOT_KEPT) && went.split(NOT_KEPT)[0].contains(said) }
                     if said.starts_with("this folder") {
                         // The library looks at the ID while it holds the lock, and then saves nothing.
                         assert went.contains(said) && !is_there("${desk.home}/pairs/box.json") && is_there("${desk.home}/box.claims") == stuck

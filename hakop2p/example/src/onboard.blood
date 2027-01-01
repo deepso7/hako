@@ -142,14 +142,20 @@ priv fn accept_code(home: str, device: hako.Device, terms: Terms, own_kind: Opti
 }
 
 /// Pairs as the user agreed to, and fails too if it was saved for a key or ID that this device does not have any more.
-/// Answers false if only what the device says about itself may not have been kept. Either way both are looked at again.
+/// Answers false if only what the device says about itself may not have been kept. Either way both are looked at again, and
+/// a failure of that tells of the other one as well.
 priv fn pair_confirmed(home: str, mine: hako.Identity, offer: Offer, terms: Terms, seen: hako.BeforePairing) -> bool
     needs { minip2p.Native, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, hako.Problem } {
     if hakop2p.identity_at(key_path(home))?.key != mine.key {
         fail hako.Problem { code: .Conflict, text: "the key of this device changed meanwhile. Nothing was paired" }
     }
     let kept = save_seen(home, mine, offer, terms, seen)?
-    check_own(home, seen.mine, mine, terms.name)?
+    try { check_own(home, seen.mine, mine, terms.name)? } catch {
+        hako.Problem { code, text } if !kept => {
+            fail hako.Problem { code, text: "$text. Also, what ${terms.name} says about itself may not have been kept. That alone is no reason to pair again" }
+        }
+        e => fail e
+    }
     kept
 }
 
