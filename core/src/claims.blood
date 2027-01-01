@@ -13,6 +13,7 @@ priv const MAX_WORD: u64 = 32
 /// empty. If one of them is anything else, none of the three is kept: `pair_as_seen_claimed` answers false, and the device
 /// is paired all the same. Words that fit and that this version does not know are kept, for a later one that may.
 @derive(std.Json)
+@std.Json(deny_unknown_fields: true)
 pub struct ClaimWords {
     /// "linux", "macos", "ios" or "android". Anything else is `Platform.Unknown`.
     pub platform: str
@@ -58,7 +59,10 @@ pub struct Claims {
     pub at: std.time.Timestamp
 }
 
+/// One with a field that is not known here is not read at all, so a later version that adds one has to raise `v`. This
+/// version then shows nothing, and the next change of what the device may do removes the record.
 @derive(std.Json)
+@std.Json(deny_unknown_fields: true)
 priv struct ClaimRecord {
     v: u64
     name: str
@@ -162,11 +166,7 @@ priv fn claims_of(home: str, p: Pairing, record: Option<Stamp>) -> Option<Claims
     .Some(understand(r.words, at))
 }
 
-/// What is kept for the name, ID and keys in `p`. Anything that is damaged, or has another `v`, is nothing.
-///
-/// A field that is not known is passed over, and not kept when `carry_claims` writes the rest. A pairing with one is
-/// refused, because that could be a limit on what it allows. This allows nothing. So a later version may add what this one
-/// can do without, and has to raise `v` for what changes the meaning of the rest.
+/// What is kept for the name, ID and keys in `p`. Anything that is damaged or from another version is nothing.
 priv fn read_claims(home: str, p: Pairing) -> Option<ClaimRecord> needs { std.sys.Fs } {
     try {
         let .Some(text) = read_record(claims_path(home, p.name))? else { return .None }

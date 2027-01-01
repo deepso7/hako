@@ -893,29 +893,30 @@ test "what only the second look finds hides a device's words exactly if it would
     }
 }
 
-test "a field of a later version is passed over in what a device said, and another version is not read at all" {
-    for (from, to, shown) in [
-        ("{\"v\":1,", "{\"v\":1,\"trusted\":true,", true), ("\"words\":{", "\"words\":{\"accept\":\"yes\",", true),
-        ("{\"v\":1,", "{\"v\":2,", false), ("{\"v\":1,", "{\"v\":0,", false),
+test "words of another version, or with a field that is not known, are nothing, and go with the next change" {
+    for (from, to) in [
+        ("{\"v\":1,", "{\"v\":1,\"trusted\":true,"), ("\"words\":{", "\"words\":{\"accept\":\"yes\","),
+        ("{\"v\":1,", "{\"v\":2,"), ("{\"v\":1,", "{\"v\":0,"), ("{\"v\":1,", "{\"v\":2,\"trusted\":true,"),
     ] {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             old_desk()?
             upgrade_home("/desk")?
             assert pair_claimed(words_of("linux", "robot", "files+fly"))?
+            // Words that are not known are no such field. They are shown as unknown, and kept.
             let .Some(was) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is not paired" } }
+            assert change_code(was, false, true)?.is_none() && box_claims()? is .Some(c) && c.platform == .Linux && c.kind == .Unknown && c.files && c.more
             let good = std.sys.Fs.read_text(claims_path("/desk", "box"))?
+            assert good.contains("robot") && good.contains("files+fly")
             let text = good.replace(from, to)
             assert text != good
             put_text(claims_path("/desk", "box"), text)?
-            assert box_claims()?.is_some() == shown && ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotAllowed)
-            // Changing what the box may do keeps words that are not known, and drops a field that is not, or all of it.
-            assert change_code(was, false, true)?.is_none() && box_claims()?.is_some() == shown
-            if shown {
-                let now = std.sys.Fs.read_text(claims_path("/desk", "box"))?
-                assert now.contains("robot") && now.contains("files+fly") && !now.contains("trusted") && !now.contains("accept")
-            } else {
-                assert !std.sys.Fs.exists(claims_path("/desk", "box"))?
-            }
+            let d = known(list_devices("/desk", .None)?, "box", BOX)?
+            let .Some(p) = d.paired else { fail Problem { text: "the box is not paired" } }
+            assert d.claims.is_none() && p.collect && !p.accept
+            assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotAllowed)
+            // Looking at it changes nothing.
+            assert std.sys.Fs.read_text(claims_path("/desk", "box"))? == text
+            assert change_code(p, false, false)?.is_none() && box_claims()?.is_none() && !std.sys.Fs.exists(claims_path("/desk", "box"))?
         }
     }
 }
