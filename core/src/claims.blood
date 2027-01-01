@@ -144,11 +144,10 @@ priv fn carry_claims(home: str, now: Pairing, before: Option<Stamp>) needs { std
 priv fn forget_claims(home: str, name: str) needs { std.sys.Fs } {
     let path = claims_path(home, name)
     let _gone: Option<()> = try {
-        if read_record(path)? is .Some(text) {
-            if std.json.decode<ClaimOwner>(text)?.name != name { return }
-            std.sys.Fs.remove(path)?
-        }
-        // Also when it is gone already: the removal before this one may have failed to.
+        let .Some(text) = read_record(path)? else { return }
+        if std.json.decode<ClaimOwner>(text)?.name != name { return }
+        std.sys.Fs.remove(path)?
+        // If this fails, a power cut can bring them back. Then they count for nothing, as any that are left.
         sync_dir(home)?
     }
 }

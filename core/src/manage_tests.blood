@@ -1218,7 +1218,7 @@ test "one exclusive lock is held from the review of the held items until the pai
                 // Letting it collect hands over no files, so only the replies matter for that.
                 let flushes = if call == "change" { 2 } else { 3 }
                 assert code.is_none()
-                std.test.assert_eq("the steps of $call", notes, "lock\nreview\n${"flush receipt\n".repeat(flushes)}${peers}${folder}save\nflush pairing\nflush home\n${claims}unlock\n")
+                std.test.assert_eq("the steps of $call", notes, "lock\nreview\n${"flush receipt\n".repeat(flushes)}${peers}${folder}save\nflush pairing\n${claims}unlock\n")
             }
         }
     }
