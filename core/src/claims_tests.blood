@@ -921,6 +921,31 @@ test "words of another version, or with a field that is not known, are nothing, 
     }
 }
 
+test "a field that is not known is passed over only in what tells the pairing apart, and is not kept there" {
+    for (place, shown) in [
+        ("{\"v\":1,", false), ("\"identity\":{", false), ("\"mine\":{", false), ("\"words\":{", false), ("\"record\":{", true),
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let was = claimed_box()?
+            let good = std.sys.Fs.read_text(claims_path("/desk", "box"))?
+            let text = good.replace(place, "$place\"later\":1,")
+            assert text != good && text.len() == good.len() + 10
+            put_text(claims_path("/desk", "box"), text)?
+            assert box_claims()?.is_some() == shown && change_code(was, true, false)?.is_none() && box_claims()?.is_some() == shown
+            if shown { assert !std.sys.Fs.read_text(claims_path("/desk", "box"))?.contains("later") }
+            // All that is known there has to be there, and is compared.
+            if shown {
+                let now = std.sys.Fs.read_text(claims_path("/desk", "box"))?
+                for (from, to) in [("\"inode_hi\":", "\"inode_high\":"), ("\"inode\":", "\"inode\":1"), ("\"modified\":", "\"modified\":1")] {
+                    assert now.replace(from, to) != now
+                    put_text(claims_path("/desk", "box"), now.replace(from, to))?
+                    assert box_claims()?.is_none()
+                }
+            }
+        }
+    }
+}
+
 // On a real disk as well, because these are about what that does with links, names and open files.
 
 /// A Hako folder at `home` with the box paired there, and what it said. It may not send here, and is enrolled as one that

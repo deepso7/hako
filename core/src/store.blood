@@ -180,6 +180,7 @@ priv fn read_stamped(path: str) -> Option<(str, Option<Stamp>)> needs { std.sys.
     }
 }
 
+/// Replaces a small record so that a crash leaves the old text or the new text, never a mix.
 priv fn write_record(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let f = std.sys.AtomicFile.create(path, FILE_MODE)?
     let failed: Option<std.sys.IoError> = try {
