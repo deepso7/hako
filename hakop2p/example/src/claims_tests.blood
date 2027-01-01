@@ -17,10 +17,9 @@ priv fn printed_code(out: str) -> str {
     code
 }
 
-/// What a code has to say about this system, as a word and as what is read from it. It goes by what is on the disk, because
-/// the program goes by what it was built for.
-priv fn system_here() -> (str, hako.Platform) needs { std.sys.Fs } {
-    if is_there("/System/Library/CoreServices") { ("macos", .MacOs) } else { ("linux", .Linux) }
+/// What a code has to say about this system, as a word and as what is read from it.
+priv fn system_here() -> (str, hako.Platform) {
+    if std.os.target() is .Linux { ("linux", .Linux) } else { ("macos", .MacOs) }
 }
 
 test "both devices learn what the other one says it is, and it goes with the pairing" {
