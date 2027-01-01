@@ -116,9 +116,11 @@ pub fn pair_as_seen(home: str, mine: Identity, card: Card, consent: Consent, see
 /// As `pair_as_seen`, and keeps what the device said about itself, for `list_devices` to show. That is only a claim. It is
 /// not proved and allows nothing. All that `pair_as_seen` says holds here too, whatever this answers.
 ///
-/// **The device is paired also if this answers false.** Then only `words` could not be kept, or are not made of words. Do
-/// not pair again for that. They are kept in the same step as the pairing and for that alone: they go when it ends, and
-/// the same device paired again starts without them. After a disk error the pairing may be there without them.
+/// **If this answers false, the device is paired, and only `words` may not be kept.** They are not if one of them is not as
+/// `ClaimWords` says, or if they could not be saved. If only the last flush failed, they are there and shown, and a power
+/// cut may still take them. So say that they may be missing, never that they are, and do not pair again for that. They are
+/// saved in the same step as the pairing and for that alone: they go when it ends, and the same device paired again starts
+/// without them. If this fails with an error instead, the pairing may be there without them.
 pub fn pair_as_seen_claimed(
     home: str, mine: Identity, card: Card, consent: Consent, seen: BeforePairing, words: ClaimWords,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {

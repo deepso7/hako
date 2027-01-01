@@ -78,8 +78,10 @@ priv fn is_words(s: str) -> bool {
     true
 }
 
-/// Keeps the words of the device in `p`, whose record was saved under the same hold of the folder's lock. Answers whether
-/// they are kept. The pairing is there either way.
+/// Keeps the words of the device in `p`, whose record was saved under the same hold of the folder's lock. The pairing is
+/// there either way. Answers false if they may not be kept: they are no words, or could not be saved, or only the last flush
+/// failed. In that case they are there and count, and a power cut may still take them. They are not deleted for that,
+/// because they are right as long as they are there.
 priv fn keep_claims(home: str, p: Pairing, words: ClaimWords) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !are_words(words) { return false }
     let .Some(record) = stamp_of(home, true, p.name) else { return false }
@@ -103,7 +105,8 @@ priv fn write_claims(home: str, r: ClaimRecord) -> bool needs { std.sys.Fs } {
 
 /// Makes the words that were kept for the record `before` count for the one that has just replaced it, if both are the
 /// same pairing and only what the device may do is different. Forgets any other ones. The caller holds the folder's lock.
-/// If this fails, nothing counts any more, and that is all.
+/// If this fails, they count no more, or if only the last flush failed, they do until a power cut takes them. Neither
+/// changes what was saved about the pairing.
 priv fn carry_claims(home: str, now: Pairing, before: Option<Stamp>) needs { std.sys.Fs } {
     if before is .Some(old) && read_claims(home, now) is .Some(r) && r.record == old
         && stamp_of(home, true, now.name) is .Some(record) {

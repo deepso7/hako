@@ -183,6 +183,59 @@ test "words that cannot follow a change are gone, and the change is made" {
     }
 }
 
+test "words whose last flush failed may be lost, and are shown as long as they are there" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for saved in [false, true] {
+            old_desk()?
+            upgrade_home("/desk")?
+            // Both answer the same. In the one case nothing was saved, and in the other it was and only the flush failed.
+            let kept = if !saved {
+                provide { StuckClaims } { pair_claimed(words_of("linux", "server", "files"))? }
+            } else {
+                provide { Unflushable("/desk/claims") } { pair_claimed(words_of("linux", "server", "files"))? }
+            }
+            assert !kept && admit("/desk", box_guest())?.id == BOX && box_claims()?.is_some() == saved
+            if saved {
+                // Taking a permission back is done all the same, and leaves the words as unsure as before.
+                let .Some(was) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is not paired" } }
+                assert change_code(was, true, false)?.is_none() && ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none()
+                let .Some(wide) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is not paired" } }
+                provide { Unflushable("/desk/claims") } { assert change_code(wide, false, false)?.is_none() }
+                assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotAllowed) && box_claims()?.is_some()
+            }
+            std.sys.Fs.remove_tree("/desk")?
+        }
+    }
+}
+
+test "a power cut after words whose last flush failed leaves the pairing as it was saved, and the words whole or gone" {
+    let (stayed, lost): (u64, u64) = (0, 0)
+    for seed in 0..32 {
+        provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+            seed_box()?
+            upgrade_home("/box")?
+            let consent = Consent { accept: true, ..agree("desk", desk_card()) }
+            let seen = look_first("/box", identity_of(OWN_KEY), desk_card(), "desk")?
+            let words = words_of("linux", "server", "files")
+            provide { Unflushable("/box/claims") } {
+                assert !save_as_seen_claimed("/box", identity_of(OWN_KEY), desk_card(), consent, seen, .Some(words.clone()))?
+            }
+            assert read_pairing("/box", "desk")? is .Some(p) && claims_of("/box", p).is_some()
+            std.sim.Disk.crash(seed)
+            assert ask_code("/box", identity_of(KEY), DESK, .Accept)?.is_none()
+            let .Some(q) = read_pairing("/box", "desk")? else { fail Problem { text: "the desk is not paired" } }
+            if claims_of("/box", q) is .Some(c) {
+                assert c.platform == .Linux && c.kind == .Server && c.files
+                stayed += 1
+            } else {
+                lost += 1
+            }
+        }
+    }
+    // Both happen, so nobody may be told that they are kept, or that they are not.
+    assert stayed > 0 && lost > 0
+}
+
 test "nothing is kept for a pairing that could not be made as it was shown" {
     for what in [Meanwhile.OtherAllowed, .OtherName, .ItemSaved] {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
