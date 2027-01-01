@@ -841,15 +841,15 @@ test "what a device said is told once, after what it may do, and told again when
         std.sys.Fs.write("/home/device.json", std.bytes.of_str(std.json.encode(Device { v: PAIRED_LAYOUT, ..d })))?
         let claims = put_phone()?
         std.sys.Fs.make_dir_all("/home/claims")?
-        std.sys.Fs.write("/home/claims/phone.json", std.bytes.of_str(claims))?
+        std.sys.Fs.write("/home/claims/phone.claims", std.bytes.of_str(claims))?
         let said = "  said when paired on 2026-12-28, not proved: Android, phone, handles files, replies"
 
         let w = PresenceWatch.new("/home", .None)
         assert describe_events(w.poll()?) == phone_lines(said) && describe_events(w.poll()?).is_empty()
         // Nothing but the words is gone, and then back.
-        std.sys.Fs.remove("/home/claims/phone.json")?
+        std.sys.Fs.remove("/home/claims/phone.claims")?
         assert describe_events(w.poll()?) == phone_lines("") && describe_events(w.poll()?).is_empty()
-        std.sys.Fs.write("/home/claims/phone.json", std.bytes.of_str(claims))?
+        std.sys.Fs.write("/home/claims/phone.claims", std.bytes.of_str(claims))?
         assert describe_events(w.poll()?) == phone_lines(said)
 
         // Nothing of it without a pairing that can be read.

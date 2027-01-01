@@ -107,10 +107,10 @@ test "the same device paired again, or with another key, starts without what it 
                 "own key" => pair_box("NewKey", BOX, KEY, "box", false)?,
                 _ => std.sys.Fs.remove("/desk/pairs/box.json")?,
             }
-            assert std.sys.Fs.exists("/desk/claims/box.json")? == (how == "removed by an older program") && box_claims()?.is_none()
+            assert std.sys.Fs.exists(claims_path("/desk", "box"))? == (how == "removed by an older program") && box_claims()?.is_none()
             pair_box(OWN_KEY, BOX, KEY, "box", false)?
             // The pairing says the same as before, and nothing is left behind.
-            assert !std.sys.Fs.exists("/desk/claims/box.json")?
+            assert !std.sys.Fs.exists(claims_path("/desk", "box"))?
             assert std.sys.Fs.read_text("/desk/pairs/box.json")? == before && box_claims()?.is_none()
         }
     }
@@ -133,7 +133,7 @@ test "words that could not be deleted count for no later pairing, and hold up no
     for (removed, again) in [("ended", "new words"), ("ended", "no words"), ("removed", "new words"), ("removed", "no words"), ("older", "no words"), ("older", "older")] {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let was = claimed_box()?
-            let (pairing, words) = (std.sys.Fs.read_text("/desk/pairs/box.json")?, std.sys.Fs.read_text("/desk/claims/box.json")?)
+            let (pairing, words) = (std.sys.Fs.read_text("/desk/pairs/box.json")?, std.sys.Fs.read_text(claims_path("/desk", "box"))?)
             provide { StuckClaims } {
                 match removed {
                     "ended" => drop_pairing("/desk", "box", .Some(was))?,
@@ -146,7 +146,7 @@ test "words that could not be deleted count for no later pairing, and hold up no
                     _ => write_record("/desk/pairs/box.json", pairing)?,
                 }
                 // The very same pairing, with the very same old words beside it.
-                assert std.sys.Fs.read_text("/desk/pairs/box.json")? == pairing && std.sys.Fs.read_text("/desk/claims/box.json")? == words
+                assert std.sys.Fs.read_text("/desk/pairs/box.json")? == pairing && std.sys.Fs.read_text(claims_path("/desk", "box"))? == words
                 assert box_claims()?.is_none() && admit("/desk", box_guest())?.id == BOX
                 let .Some(p) = read_pairing("/desk", "box")? else { fail Problem { text: "the box is not paired" } }
                 // Changing what it may do does not take the old words along.
@@ -155,7 +155,7 @@ test "words that could not be deleted count for no later pairing, and hold up no
             }
             // Nor once the folder can be changed again.
             pair_box(OWN_KEY, BOX, KEY, "box", false)?
-            assert box_claims()?.is_none() && !std.sys.Fs.exists("/desk/claims/box.json")?
+            assert box_claims()?.is_none() && !std.sys.Fs.exists(claims_path("/desk", "box"))?
         }
     }
 }
@@ -266,7 +266,7 @@ test "nothing is kept for a pairing that could not be made as it was shown" {
 test "damaged words, or those of another pairing, are nothing and decide nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let was = claimed_box()?
-        let good = std.sys.Fs.read_text("/desk/claims/box.json")?
+        let good = std.sys.Fs.read_text(claims_path("/desk", "box"))?
         let bad = [
             "", "{", good.replace(r#""v":1"#, r#""v":2"#), good.replace("linux", "\\u001b[2J"), good.replace("linux", "Linux"),
             good.replace(r#""name":"box""#, r#""name":"far""#), good.replace(BOX, REPLY), good.replace(KEY, OTHER_KEY), good.replace(OWN_KEY, "NewKey"),
@@ -274,19 +274,19 @@ test "damaged words, or those of another pairing, are nothing and decide nothing
         ]
         for text in bad {
             assert text != good
-            put_text("/desk/claims/box.json", text)?
+            put_text(claims_path("/desk", "box"), text)?
             let all = list_devices("/desk", .None)?
             assert box_claims()?.is_none() && all.unusable.is_empty() && all.known.len() == 1 && all.known[0].clashes.is_empty()
             assert ask_code("/desk", identity_of(KEY), BOX, .Accept)? is .Some(.NotAllowed)
         }
         // A disk that cannot read or remove them does not matter for anything else.
-        put_text("/desk/claims/box.json", good)?
-        provide { Unreadable("/desk/claims/box.json") } {
+        put_text(claims_path("/desk", "box"), good)?
+        provide { Unreadable(claims_path("/desk", "box")) } {
             assert box_claims()?.is_none() && change_code(was, true, false)?.is_none() && ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none()
         }
         // They could not follow the change, so they were dropped.
-        assert !std.sys.Fs.exists("/desk/claims/box.json")?
-        std.sys.Fs.make_dir_all("/desk/claims/box.json/x")?
+        assert !std.sys.Fs.exists(claims_path("/desk", "box"))?
+        std.sys.Fs.make_dir_all("${claims_path("/desk", "box")}/x")?
         assert end_code("box", .Some(was))?.is_none() && pairing_names("/desk")?.is_empty()
         assert !pair_claimed(words_of("linux", "server", "files"))? && admit("/desk", box_guest())?.id == BOX
         assert remove_code("box")?.is_none()
@@ -449,20 +449,20 @@ test "the new claims folder is flushed before anything is saved in it" {
 test "a subscriber that saw the pairing alone still hears what the device said" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let was = claimed_box()?
-        let good = std.sys.Fs.read_text("/desk/claims/box.json")?
-        std.sys.Fs.remove("/desk/claims/box.json")?
+        let good = std.sys.Fs.read_text(claims_path("/desk", "box"))?
+        std.sys.Fs.remove(claims_path("/desk", "box"))?
         let w = PresenceWatch.new("/desk", .None)
         assert w.poll()?.len() == 1 && w.poll()?.is_empty()
-        put_text("/desk/claims/box.json", good)?
+        put_text(claims_path("/desk", "box"), good)?
         let news = w.poll()?
         assert news.len() == 1 && news[0] is .Changed(d) && d.device.claims is .Some(c) && c.platform == .Linux
         assert w.poll()?.is_empty()
         // The same words, said on another day.
-        put_text("/desk/claims/box.json", std.json.encode(ClaimRecord { at: "2031-01-01T00:00:00Z", ..std.json.decode<ClaimRecord>(good)? }))?
+        put_text(claims_path("/desk", "box"), std.json.encode(ClaimRecord { at: "2031-01-01T00:00:00Z", ..std.json.decode<ClaimRecord>(good)? }))?
         let later = w.poll()?
         assert later.len() == 1 && later[0] is .Changed(l) && l.device.claims is .Some(c) && c.platform == .Linux && w.poll()?.is_empty()
         // Unreadable for a moment, and then as before.
-        provide { Unreadable("/desk/claims/box.json") } {
+        provide { Unreadable(claims_path("/desk", "box")) } {
             let gone = w.poll()?
             assert gone.len() == 1 && gone[0] is .Changed(g) && g.device.claims.is_none() && w.poll()?.is_empty()
         }
@@ -509,7 +509,7 @@ test "nothing that a device said is shown while its pairing cannot be listed, an
                     std.sys.IoError { .. } => true
                     _ => ?
                 }
-                assert failed && std.sys.Fs.exists("/desk/claims/box.json")?
+                assert failed && std.sys.Fs.exists(claims_path("/desk", "box"))?
             }
             let back = w.poll()?
             assert back.len() == 1 && back[0] is .Changed(b) && b.device.claims.is_some()
@@ -536,7 +536,7 @@ test "a claims folder or an enrolment folder that cannot be listed holds up noth
             assert end_code("box", .Some(was))?.is_none() && pairing_names("/desk")?.is_empty()
         }
         // It could not be deleted, and still counts for no other pairing.
-        assert std.sys.Fs.exists("/desk/claims/box.json")?
+        assert std.sys.Fs.exists(claims_path("/desk", "box"))?
         provide { Unlistable("/desk/claims", .Denied) } {
             pair_box(OWN_KEY, BOX, KEY, "box", false)?
             assert box_claims()?.is_none()
@@ -757,7 +757,7 @@ test "a device that is told by its name and ID alone has no words, and only the 
             let bare = told_as(news, BOX)?
             assert news.len() == 1 && is_bare(bare) && bare.device.claims.is_none()
             // What it said is on the disk all the same.
-            assert std.sys.Fs.exists("/desk/claims/box.json")? && w.poll()?.is_empty() && trouble_of(w) == "box enrolment unusable"
+            assert std.sys.Fs.exists(claims_path("/desk", "box"))? && w.poll()?.is_empty() && trouble_of(w) == "box enrolment unusable"
 
             std.sys.Fs.remove_tree("/desk/pairs")?
             std.sys.Fs.rename("/desk/away", "/desk/pairs")?
@@ -786,7 +786,7 @@ test "a device that is enrolled just as its pairing ends keeps nothing that it s
         }
         let next = told_as(w.poll()?, BOX)?
         assert next.device.enrolled.is_some() && next.paired.is_none() && next.device.claims.is_none()
-        assert std.sys.Fs.exists("/desk/claims/box.json")? && w.poll()?.is_empty()
+        assert std.sys.Fs.exists(claims_path("/desk", "box"))? && w.poll()?.is_empty()
     }
 }
 
@@ -884,6 +884,147 @@ test "what only the second look finds hides a device's words exactly if it would
                 assert listed.clashes == clashes && listed.claims.is_some() == clashes.is_empty()
                 if !clashes.is_empty() { assert told_as(w.poll()?, FAR)?.device.clashes == clashes }
             }
+        }
+    }
+}
+
+/// What is in the folders that decide what a device may do, and in the Hako folder itself.
+priv fn deciding_records() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    for dir in ["/desk", "/desk/pairs", "/desk/peers"] {
+        if !std.sys.Fs.exists(dir)? { continue }
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(dir)? { if e.kind is .File { names.push(e.name.clone()) } }
+        names.sort_by { a, b => a.cmp(b) }
+        for name in names { out.push("$dir/$name ${std.sys.Fs.read_text("$dir/$name") ?? "?"}\n") }
+    }
+    out
+}
+
+priv enum BadClaims {
+    /// `claims/` is a link to where this path leads.
+    LinkTo { to: str }
+    /// It is a file.
+    PlainFile
+    /// Nobody can tell what it is.
+    Hidden
+}
+
+/// Nobody can tell what is at `path`.
+layer Hidden(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(at: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if at == path { fail std.sys.io(.Denied, at) }
+        std.sys.Fs.stat(at)?
+    }
+    ..
+}
+
+/// Pairs, changes and ends as a program would, with an enrolment that forbids all. Answers the records after each step.
+priv fn live_through(words: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Problem } {
+    let out: Vec<str> = []
+    let own = identity_of(OWN_KEY)
+    if words {
+        assert !pair_claimed(words_of("linux", "server", "files"))?
+    } else {
+        save_as_seen("/desk", own, box_card(), agree("box", box_card()), look_at_box()?)?
+    }
+    out.push(deciding_records()?)
+    for (accept, collect) in [(true, true), (true, false), (false, false)] {
+        let .Some(p) = read_pairing("/desk", "box")? else { fail Problem { text: "the pairing is gone" } }
+        let code = change_code(p, accept, collect)?
+        assert code.is_none() && box_claims()?.is_none()
+        assert ask_code("/desk", identity_of(KEY), BOX, .Accept)?.is_none() == accept && ask_code("/desk", identity_of(KEY), BOX, .Collect)?.is_none() == collect
+        let d = known(list_devices("/desk", .Some(own.clone()))?, "box", BOX)?
+        assert d.enrolled.is_some() && !d.may_send && !d.may_collect
+        out.push(deciding_records()?)
+    }
+    save_reviewed_pairing("/desk", own, box_card(), agree("box", box_card()), [ITEM])?
+    out.push(deciding_records()?)
+    drop_pairing("/desk", "box", read_pairing("/desk", "box")?)?
+    out.push(deciding_records()?)
+    pair_box(OWN_KEY, BOX, KEY, "box", false)?
+    out.push(deciding_records()?)
+    remove_peer("/desk", "box")?
+    out.push(deciding_records()?)
+    out
+}
+
+test "a claims folder that is a link, a file or unknown changes no record and no right, and nothing behind it is touched" {
+    let want = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        old_desk()?
+        upgrade_home("/desk")?
+        save_peer("/desk", Peer { send: false, back: false, ..known_as("box", BOX) })?
+        live_through(false)?
+    }
+    for bad in [
+        BadClaims.LinkTo("/desk/pairs"), .LinkTo("pairs"), .LinkTo("/desk/peers"), .LinkTo("/desk"), .LinkTo("/far"), .LinkTo("/nowhere"),
+        .PlainFile, .Hidden,
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            // Words that would count if the link was followed.
+            let _ = claimed_box()?
+            std.sys.Fs.rename("/desk/claims", "/far")?
+            let far = std.sys.Fs.list("/far")?[0].name.clone()
+            let kept = std.sys.Fs.read_text("/far/$far")?
+            match bad {
+                .LinkTo(to) => std.sys.Fs.symlink(to, "/desk/claims")?,
+                .PlainFile => put_text("/desk/claims", "mine")?,
+                .Hidden => std.sys.Fs.make_dir_all("/desk/claims")?,
+            }
+            let got = provide { Hidden(if bad is .Hidden { "/desk/claims" } else { "" }) } {
+                assert box_claims()?.is_none()
+                drop_pairing("/desk", "box", read_pairing("/desk", "box")?)?
+                save_peer("/desk", Peer { send: false, back: false, ..known_as("box", BOX) })?
+                live_through(true)?
+            }
+            for i in 0..want.len() { std.test.assert_eq("the records after step $i", got[i].replace("/desk/claims mine\n", ""), want[i]) }
+            assert std.sys.Fs.list("/far")?.len() == 1 && std.sys.Fs.read_text("/far/$far")? == kept && !std.sys.Fs.exists("/nowhere")?
+            if bad is .PlainFile { assert std.sys.Fs.read_text("/desk/claims")? == "mine" }
+        }
+    }
+}
+
+/// Another program puts a link to `to` in the place of `claims/` right after that was found to be a folder.
+layer LinkedAfterLook(to: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path == "/desk/claims" && st.kind is .Dir {
+            std.sys.Fs.rename(path, "/far")?
+            std.sys.Fs.symlink(to, path)?
+        }
+        st
+    }
+    ..
+}
+
+/// The records without anything that is called as what a device said is.
+priv fn without_words(records: str) -> Vec<str> { [l.clone() for l in records.lines() if !l.split(" ")[0].ends_with(".claims")] }
+
+test "a claims folder that becomes a link right after it was looked at takes no record with it" {
+    for to in ["/desk/pairs", "/desk/peers", "/desk"] {
+        for what in ["pair", "change", "end", "remove", "list"] {
+            let after: Vec<Vec<str>> = []
+            for linked in [false, true] {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    let _ = claimed_box()?
+                    save_peer("/desk", Peer { send: false, back: false, ..known_as("far", FAR) })?
+                    // So that each of them has a record that is called like the box, or like the folder itself.
+                    if what != "pair" { save_peer("/desk", Peer { send: false, back: false, ..known_as("box", BOX) })? }
+                    if what == "pair" { drop_pairing("/desk", "box", read_pairing("/desk", "box")?)? }
+                    let was = read_pairing("/desk", "box")?
+                    provide { LinkedAfterLook(if linked { to } else { "/far" }) } {
+                        match what {
+                            "pair" => { let _ = pair_claimed(words_of("linux", "server", "files"))? }
+                            "change" => { if was is .Some(p) { assert change_code(p, true, false)?.is_none() } }
+                            "end" => drop_pairing("/desk", "box", was)?,
+                            "remove" => remove_peer("/desk", "box")?,
+                            _ => { let _ = list_devices("/desk", .None)? }
+                        }
+                    }
+                    after.push(without_words(deciding_records()?))
+                }
+            }
+            std.test.assert_eq("the records after $what with a link to $to", std.text.join(after[1], "\n"), std.text.join(after[0], "\n"))
         }
     }
 }

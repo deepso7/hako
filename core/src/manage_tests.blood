@@ -1132,7 +1132,7 @@ layer LockWatched: std.sys.Fs needs { std.sys.Fs } {
     fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         std.sys.Fs.rename_os(from, to)?
         if to.display_safe() == "/desk/pairs/box.json" { note_step("save")? }
-        if to.display_safe() == "/desk/claims/box.json" { note_step("save claims")? }
+        if to.display_safe() == claims_path("/desk", "box") { note_step("save claims")? }
     }
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
         std.sys.Fs.sync_dir_os(dir)?
