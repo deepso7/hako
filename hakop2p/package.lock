@@ -4,8 +4,8 @@ Lock {
       name: "hako"
       url: "https://github.com/deepso7/hako.git"
       version: "0.1.0"
-      commit: "21a6a223183d124020eaf632cf2476bf105db2c5"
-      hash: "blake3:73f5ba9b066bc4f3a294cc55e98df9822d17893d15cc66550f818ad1a31c999e"
+      commit: "f68844f0f363b17c25a1ceae47e1fc2b8131caf4"
+      hash: "blake3:7ffba59c3df937f6fbe3f7a7a6ebd259d97dbca683fade69e746acdecf5ce872"
       path: "core"
       caps: [.Clock, .Fs, .Process, .Random]
     }
