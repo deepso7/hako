@@ -213,6 +213,9 @@ test "the other end of a socket still reads when it will send nothing more" {
         assert has_reader(ours.borrow().raw_fd())
         // As Bun does right away with the output of a program that it starts.
         std.sys.Net.shutdown_write(theirs)?
+        // The end is here before the looks, which would show nothing without it.
+        let end = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_some(ours, mut end)? == 0
         for _ in 0..100 { assert has_reader(ours.borrow().raw_fd()) }
         std.sys.Fs.write_all(ours, b"still read")?
         let got = std.bytes.Bytes.new()
@@ -322,6 +325,27 @@ test "watching tells which way to a device cannot be read, and never that it was
     }
 }
 
+/// Waits until the system knows that the other side refused what was written to `fd`, or for 10 seconds, and returns each
+/// event until then. Reads nothing and does not ask for the error, as that would take it away. Only changes are told,
+/// because a socket has room for more all the time until then. It is not `has_reader`, so the one cannot hide what is
+/// wrong with the other.
+priv fn events_until_refused(fd: i32) -> Vec<std.sys.PollEvent> needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable).with(.Edge))?
+    let until = std.sys.Clock.now() + 10_000_000_000
+    let (seen, ready): (Vec<std.sys.PollEvent>, Vec<std.sys.PollEvent>) = ([], [])
+    while !is_refused(seen) {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(until - now))?
+        for e in ready { seen.push(e) }
+    }
+    seen
+}
+
+priv fn is_refused(seen: [std.sys.PollEvent]) -> bool { seen.any { e => e.hangup || e.error } }
+
 test "a closed end shows at once on this machine, and over TCP only once something was written" {
     provide { std.sys.Host } {
         let (ours, theirs) = std.sys.Unix.pair()?
@@ -335,11 +359,15 @@ test "a closed end shows at once on this machine, and over TCP only once somethi
         let far = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
         defer std.sys.Net.close_quiet(move far)
         std.sys.Net.close_quiet(move std.sys.Net.accept(door)?)
+        // The end is here, and nothing was refused yet.
+        let none = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_some(far, mut none)? == 0
         for _ in 0..100 { assert has_reader(far.borrow().raw_fd()) }
         std.sys.Fs.write_all(far, b"anyone?")?
-        // Ends once the other side has refused it.
-        let none = std.bytes.Bytes.new()
-        let _refused = try std.sys.Fs.read_some(far, mut none)
+        // Another read would not wait for the refusal, because the end is there already.
+        let seen = events_until_refused(far.borrow().raw_fd())?
+        std.test.assert_eq("the system told of the refusal, after $seen", is_refused(seen), true)
+        // One look, right away: what the system knows, this has to say.
         assert !has_reader(far.borrow().raw_fd())
     }
 }
