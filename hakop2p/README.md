@@ -40,12 +40,17 @@ Then check, build and test as above, without building the testkit again: the cop
 
 `example/` is `hako-paired`, a small program that uses the package. It works on the same folder as `hako`, which still makes the folder, lists items, saves replies and removes devices. You start it yourself, except that [`hakod --lan`](../README.md#with-paired-devices-too) runs it for you.
 
-On both devices, with `hako` from the same commit:
+With `hako` from the same commit on both devices:
 
 ```sh
-hako init --name desk                   # "box" on the other one
+# On the desk, which is a laptop.
+hako init --name desk
 hako-paired setup --upgrade-folder      # older hako programs refuse the folder from then on
-hako-paired code --type laptop          # "server" on the other one. One line, for the other device
+hako-paired code --type laptop          # one line, for the box
+# On the box, which is a server.
+hako init --name box
+hako-paired setup --upgrade-folder
+hako-paired code --type server          # one line, for the desk
 ```
 
 The code is one line, such as `hakop2p1:linux:laptop:files+replies:ID:KEY:desk`. On each device, start `accept` and paste the code of the other one when it asks:
